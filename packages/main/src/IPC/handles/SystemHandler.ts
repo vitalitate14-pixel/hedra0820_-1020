@@ -26,7 +26,6 @@ import {
 } from '@main/helpers/bookmarksTemplate';
 
 import { getAccountMeta, setAccountMeta, removeAccountMeta } from '@main/helpers/metaStore';
-// import { arrangeAllChromeWindowsByEmails } from '../../helpers/windowArrangeHelper';
 
 const localOpenMap: Record<number, number> = {};
 

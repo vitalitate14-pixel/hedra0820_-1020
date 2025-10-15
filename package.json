@@ -1,7 +1,7 @@
 {
   "name": "electron-playwright-auto-login-to-hedrax11",
   "description": "Electron + Playwright + Auto Login to Hedra",
-  "version": "0.4.1xy",
+  "version": "0.4.3",
   "private": true,
   "author": "CarlJin",
   "main": "packages/main/dist/index.cjs",

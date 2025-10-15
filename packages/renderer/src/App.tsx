@@ -69,11 +69,6 @@ export default function App() {
         if (s.fieldTagBg !== undefined) document.body.style.setProperty('--field-tag-bg', s.fieldTagBg || '');
         if (s.fieldTagText !== undefined) document.body.style.setProperty('--field-tag-text', s.fieldTagText || '');
         if (s.fieldTagBorder !== undefined) document.body.style.setProperty('--field-tag-border', s.fieldTagBorder || '');
-        // Optionals if present in future
-        // if (s.btnHeight != null) setButtonStyle({ height: s.btnHeight });
-        // if (s.btnRadius != null) setButtonStyle({ radius: s.btnRadius });
-        // if (s.menuSelectedBg || s.menuHoverBg || s.menuSelectedColor) setMenuColors({ selectedBg: s.menuSelectedBg, hoverBg: s.menuHoverBg, selectedColor: s.menuSelectedColor });
-        // if (s.avatarSize != null || s.badgeSize != null) setAvatarBadge({ avatar: s.avatarSize, badge: s.badgeSize });
       } catch {}
     })();
   // eslint-disable-next-line react-hooks/exhaustive-deps

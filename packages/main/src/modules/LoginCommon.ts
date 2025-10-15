@@ -251,7 +251,6 @@ export async function launchBrowserSession(
     }
   } */
 
-  // >>>>>>>>>>>>>> WORKAROUND TO MAKE chrome.downloads.onDeterminingFilename WORK
   const session = await context.newCDPSession(page);
   session.on('Browser.downloadProgress', (event) => {
     if (event.state === 'completed' && event.filePath) {
@@ -262,8 +261,6 @@ export async function launchBrowserSession(
     behavior: 'default',
     eventsEnabled: true,
   });
-  // <<<<<<<<<<<<<<
-
   const closeBrowser = async () => {
     try {
       browserProcess.kill();

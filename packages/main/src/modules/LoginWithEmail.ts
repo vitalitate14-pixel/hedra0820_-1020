@@ -82,13 +82,10 @@ async function performLoginWithEmail(
   await deleteCookieConfirm();
 
   // 先输入账号密码
-//  const emailInput = await page.$('input[placeholder="E-mail"]');
- const firstNameInput = await page.$('input[name="first_name"]');
+  const firstNameInput = await page.$('input[name="first_name"]');
   await firstNameInput?.fill(generateFirstName());
   const lastNameInput = await page.$('input[name="last_name"]');
   await lastNameInput?.fill(generateLastName());
-
- // const emailInput = await page.$('input[placeholder="Your email address"]');
 
   const emailInput = await page.$(
     'input[placeholder="Your email address"],input[placeholder="您的邮箱地址"]',
@@ -97,18 +94,13 @@ async function performLoginWithEmail(
   await emailInput?.fill(loginEmail);
 
 
-  //const passwordInput = await page.$('input[placeholder="Password"]');
-  //await passwordInput?.fill(loginPassword);
- // const confirmPasswordInput = await page.$('input[placeholder="Confirm password"]');
-//  await confirmPasswordInput?.fill(loginPassword);
-
   await sleep(1);
   // 点击 使用 email登入
   await clickBySelector('_create-account-button');
 
 
-// 输入密码
-await page.waitForSelector('input[name="password"]', {
+  // 输入密码
+  await page.waitForSelector('input[name="password"]', {
     timeout: 30_000,
   });
   const passwordInput = await page.$('input[name="password"]');
@@ -138,12 +130,6 @@ await page.waitForSelector('input[name="password"]', {
     const iframeLocator = page.frameLocator('iframe').locator('input[name="code"]');
     await iframeLocator.first().waitFor({ state: 'attached', timeout: timeoutMs - half });
   };
-
-
-
-
-
-
 
 
 
@@ -219,10 +205,6 @@ await page.waitForSelector('input[name="password"]', {
     console.log('验证码输入框已显示');
   }
 
-  // await page.waitForSelector('input[placeholder="Enter verification code"]', {
-  //   timeout: 30_000,
-  // });
-
   // 在页面顶部注入一个提示div
   await page.evaluate(
     (loginEmail) => {
@@ -254,29 +236,16 @@ await page.waitForSelector('input[name="password"]', {
     let isLoginPage = false;
     while (!isLoginPage) {
       try {
-        // const res = await page.waitForURL('https://www.hedra.com/login?auth_state=confirmed', {
-         
-         const res = await page.waitForURL('https://www.hedra.com/app/home', {
-
-        timeout: 1_000,
+        const res = await page.waitForURL('https://www.hedra.com/app/home', {
+          timeout: 1_000,
         });
         isLoginPage = true;
 
         await sleep(1);
         await deleteCookieConfirm();
-
-        // // 输入密码登入
-        // const passwordInput = await page.$('input[placeholder="Password"]');
-        // await passwordInput?.fill(loginPassword);
-        // await sleep(1);
-        // await clickBySelector('_sign-in-with-email');
-
-        // await page.waitForURL('https://www.hedra.com/app/home');
-
-        // await sleep(2);
- await page.waitForSelector('.lucide-circle', {
-         timeout: 30_000,
-       });
+        await page.waitForSelector('.lucide-circle', {
+          timeout: 30_000,
+        });
         // 同意所有条款
         const checkboxes = await page.$$('.lucide-circle');
         await deleteCookieConfirm();

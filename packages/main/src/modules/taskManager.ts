@@ -10,7 +10,6 @@ import { IPC } from '@main/IPC';
 import { BrowserSession } from '@main/modules/LoginCommon';
 import { loginWithEmail } from './LoginWithEmail';
 import { spawnFallbackOpen, isPidAlive } from '@main/helpers/chromeOperator';
-// import { arrangeAllChromeWindowsByEmails } from '@main/helpers/windowArrangeHelper';
 
 let oldUpdate: Array<{
   id: number;

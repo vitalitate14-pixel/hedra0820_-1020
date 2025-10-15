@@ -2684,15 +2684,20 @@ export default function Accounts() {
             ⊕
           </Button>
         </Tooltip>
+        
       </div>
     )
   }, (prevProps, nextProps) => {
+
     // 只比较关键属性，避免不必要的重新渲染
     return prevProps.id === nextProps.id && 
            prevProps.compact === nextProps.compact &&
            JSON.stringify(prevProps.tags) === JSON.stringify(nextProps.tags);
   });
 
+
+
+  
   const isActionsMenuOpenRef = useRef(false);
 
   const OpenBrowserButton = useMemo(() => ({ id, groupName }: { id: number; groupName?: string }) => {

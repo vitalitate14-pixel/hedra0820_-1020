@@ -3,9 +3,19 @@ import { Page, ElementHandle } from 'playwright-core';
 // 选择器定义
 export const selectors: Record<string, Array<string>> = {
   '_cky-consent-container': ['.cky-consent-container'],
-  '_sign-in-with-google': ["//*[contains(text(),'Sign in with Google')]"],
-  '_sign-in-with-email': ["//*[contains(text(),'Sign in with e-mail')]"],
-  '_create-account-button': ["//button[contains(text(),'Create an account')]"],
+  //'_sign-in-with-google': ["//*[contains(text(),'Sign in with Google')]"],
+// '_sign-in-with-google': ["//*[contains(text(),'Continue with Google')]"],
+
+
+
+ // '_sign-in-with-email': ["//*[contains(text(),'Sign in with e-mail')]"],
+ '_sign-in-with-google': [
+   "//*[contains(text(),'Continue with Google') or contains(text(),'使用 Google 继续')]",
+ ],
+
+  //'_create-account-button': ["//button[contains(text(),'Create an account')]"],
+'_create-account-button': ["button[type='submit']"],
+
   'try-other-login-methods': [
     "//span[contains(text(),'Try another way') or contains(text(),'其他登录方式') or contains(text(),'其他登入方式')]",
   ],

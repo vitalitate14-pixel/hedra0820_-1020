@@ -121,3 +121,33 @@ export function sanitizePathString(str: string) {
   // 替换非字母数字字符、斜杠和破折号
   return str.replace(/[^a-zA-Z0-9/-]/g, '');
 }
+
+
+
+
+// 生成英文常见的 firstName
+export function generateFirstName(): string {
+  // 常见英文名，可根据需要扩展
+  const firstNames = [
+    'James', 'John', 'Robert', 'Michael', 'William', 'David', 'Richard',
+    'Joseph', 'Thomas', 'Charles', 'Christopher', 'Daniel', 'Matthew', 'Anthony',
+    'Mark', 'Donald', 'Steven', 'Paul', 'Andrew', 'Joshua', 'Mary', 'Patricia',
+    'Jennifer', 'Linda', 'Elizabeth', 'Barbara', 'Susan', 'Jessica', 'Sarah',
+    'Karen', 'Nancy', 'Lisa', 'Margaret', 'Betty', 'Sandra', 'Ashley', 'Kimberly',
+    'Emily', 'Donna'
+  ];
+  return firstNames[Math.floor(Math.random() * firstNames.length)];
+}
+
+// 生成英文常见的 lastName
+export function generateLastName(): string {
+  // 常见英文姓氏，可根据需要扩展
+  const lastNames = [
+    'Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Garcia', 'Miller', 'Davis',
+    'Rodriguez', 'Martinez', 'Hernandez', 'Lopez', 'Gonzalez', 'Wilson', 'Anderson',
+    'Thomas', 'Taylor', 'Moore', 'Jackson', 'Martin', 'Lee', 'Perez', 'Thompson',
+    'White', 'Harris', 'Sanchez', 'Clark', 'Ramirez', 'Lewis', 'Robinson', 'Walker',
+    'Young', 'Allen', 'King', 'Wright', 'Scott', 'Torres', 'Nguyen', 'Hill', 'Flores'
+  ];
+  return lastNames[Math.floor(Math.random() * lastNames.length)];
+}

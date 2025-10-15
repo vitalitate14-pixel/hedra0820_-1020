@@ -29,11 +29,9 @@ export default function GroupTags() {
   function addRow() { setRows(prev => [...prev, { key: String(Date.now()), name: '', url: '' }]); }
   function delRow(key: string) { setRows(prev => prev.filter(r => r.key !== key)); }
   function clearAll() { setRows([]); }
-  // 新的拖拽处理函数
   const handleDragEnd = React.useCallback((result: any) => {
     const { destination, source } = result;
-    
-    // 没有拖拽到有效位置或拖拽到相同位置
+
     if (!destination || destination.index === source.index) return;
     
     setRows(prev => {
@@ -56,7 +54,6 @@ export default function GroupTags() {
     } finally { setSaving(false); }
   }
 
-  // 自动保存（防抖），避免忘记点击保存导致为空
   React.useEffect(() => {
     const t = setTimeout(() => {
       try {
@@ -70,7 +67,6 @@ export default function GroupTags() {
     return () => clearTimeout(t);
   }, [rows]);
 
-  // 更新行数据的辅助函数
   const updateRow = (index: number, field: 'name' | 'url', value: string) => {
     setRows(prev => {
       const next = [...prev];

@@ -55,21 +55,6 @@ export default function App() {
       try {
         const s = await (window as any).db?.Settings?.getSettings?.();
         if (!s) return;
-        // 优先应用用户选择的样式预设（如存在），否则逐项应用
-        if (s.stylePreset && s.stylePresetConfig) {
-          const cfg = s.stylePresetConfig;
-          if (cfg.fontSize != null) setFontSize(cfg.fontSize);
-          if (cfg.primaryColor) setPrimaryColor(cfg.primaryColor);
-          if (cfg.borderWidth != null) setBorderWidth(cfg.borderWidth);
-          if (cfg.contentMaxWidth != null) setContentMaxWidth(cfg.contentMaxWidth);
-          if (cfg.radiusBase != null) setRadiusBase(cfg.radiusBase);
-          if (cfg.spacingBase != null) setSpacingBase(cfg.spacingBase);
-          if (cfg.rowHeight != null) setTableDensity({ rowHeight: cfg.rowHeight });
-          if (cfg.tagBg || cfg.tagText || cfg.tagBorder) setTagColors({ bg: cfg.tagBg, text: cfg.tagText, border: cfg.tagBorder });
-          if (cfg.highlightBg || cfg.highlightText) setHighlightColors({ bg: cfg.highlightBg, text: cfg.highlightText });
-          if (cfg.groupTagBg || cfg.groupTagText || cfg.groupTagBorder) setGroupTagColors({ bg: cfg.groupTagBg, text: cfg.groupTagText, border: cfg.groupTagBorder });
-          return;
-        }
         if (s.fontSize != null) setFontSize(s.fontSize);
         if (s.primaryColor) setPrimaryColor(s.primaryColor);
         if (s.borderWidth != null) setBorderWidth(s.borderWidth);
@@ -77,9 +62,13 @@ export default function App() {
         if (s.radiusBase != null) setRadiusBase(s.radiusBase);
         if (s.spacingBase != null) setSpacingBase(s.spacingBase);
         if (s.rowHeight != null) setTableDensity({ rowHeight: s.rowHeight });
+        if (s.rowHeightCompact != null) document.body.style.setProperty('--row-height-compact', `${s.rowHeightCompact}px`);
         if (s.tagBg || s.tagText || s.tagBorder) setTagColors({ bg: s.tagBg, text: s.tagText, border: s.tagBorder });
         if (s.highlightBg || s.highlightText) setHighlightColors({ bg: s.highlightBg, text: s.highlightText });
         if (s.groupTagBg || s.groupTagText || s.groupTagBorder) setGroupTagColors({ bg: s.groupTagBg, text: s.groupTagText, border: s.groupTagBorder });
+        if (s.fieldTagBg !== undefined) document.body.style.setProperty('--field-tag-bg', s.fieldTagBg || '');
+        if (s.fieldTagText !== undefined) document.body.style.setProperty('--field-tag-text', s.fieldTagText || '');
+        if (s.fieldTagBorder !== undefined) document.body.style.setProperty('--field-tag-border', s.fieldTagBorder || '');
         // Optionals if present in future
         // if (s.btnHeight != null) setButtonStyle({ height: s.btnHeight });
         // if (s.btnRadius != null) setButtonStyle({ radius: s.btnRadius });

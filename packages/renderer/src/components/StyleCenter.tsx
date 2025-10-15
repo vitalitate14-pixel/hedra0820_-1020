@@ -1,14 +1,18 @@
-import { App, InputNumber, Space, ColorPicker, Drawer, Divider, Button as AntdButton, Select } from 'antd';
-import React, { useEffect, useMemo, useState } from 'react';
+import { App, InputNumber, Space, ColorPicker, Drawer, Divider, Button as AntdButton, Modal, Input } from 'antd';
+import React, { useEffect, useState } from 'react';
 import useThemeStore from '@renderer/store/theme';
 import Router from '@renderer/router';
 import { RouterNameEnum } from '@renderer/enums';
 
+const MAX_PAGE_SIZE = 500;
+const SETTINGS_EVENT = 'APP_SETTINGS_UPDATED';
+
 type StyleConfig = Partial<{
-  fontSize: number; borderWidth: number; contentMaxWidth: number; radiusBase: number; spacingBase: number; primaryColor: string;
+  fontSize: number; borderWidth: number; contentMaxWidth: number; radiusBase: number; spacingBase: number; primaryColor: string; defaultPageSize: number;
   tagBg: string; tagText: string; tagBorder: string; highlightBg: string; highlightText: string;
   groupTagBg: string; groupTagText: string; groupTagBorder: string;
-  rowHeight: number; cellPaddingY: number; btnHeight: number; btnRadius: number; btnShadow: string; menuSelectedBg: string; menuHoverBg: string; menuSelectedColor: string; avatarSize: number; badgeSize: number;
+  rowHeight: number; rowHeightCompact: number; cellPaddingY: number; btnHeight: number; btnRadius: number; btnShadow: string; menuSelectedBg: string; menuHoverBg: string; menuSelectedColor: string; avatarSize: number; badgeSize: number;
+  fieldTagBg: string; fieldTagText: string; fieldTagBorder: string;
 }>;
 
 export default function StyleCenter() {
@@ -47,27 +51,17 @@ export default function StyleCenter() {
   const [menuSelectedColor, setMenuSelectedColor] = useState<string | undefined>(undefined);
   const [avatarSize, setAvatarSize] = useState<number | undefined>(undefined);
   const [badgeSize, setBadgeSize] = useState<number | undefined>(undefined);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportContent, setExportContent] = useState('');
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importContent, setImportContent] = useState('');
+  const [isImporting, setIsImporting] = useState(false);
 
-  const [presetName, setPresetName] = useState('');
-  const [presets, setPresets] = useState<Record<string, StyleConfig>>({});
-  const [selectedPreset, setSelectedPreset] = useState<string | undefined>(undefined);
-
-  function readPresets() {
-    try { const raw = localStorage.getItem('__STYLE_PRESETS__') || '{}'; return JSON.parse(raw) || {}; } catch { return {}; }
-  }
-  function writePresets(obj: Record<string, StyleConfig>) {
-    try { localStorage.setItem('__STYLE_PRESETS__', JSON.stringify(obj)); } catch {}
-  }
-
-  useEffect(() => { setPresets(readPresets()); }, []);
-  useEffect(() => {
-    (async () => {
-      try {
-        const s = await window.db.Settings.getSettings();
-        if (s?.stylePreset) setSelectedPreset(s.stylePreset);
-      } catch {}
-    })();
-  }, []);
+  const notifySettingsChange = (patch: Record<string, any> = {}) => {
+    try {
+      window.dispatchEvent(new CustomEvent(SETTINGS_EVENT, { detail: patch || null }));
+    } catch {}
+  };
 
   useEffect(() => {
     (window as any).openStyleCenter = () => setOpen(true);
@@ -91,7 +85,7 @@ export default function StyleCenter() {
         setDefaultPageSize(s?.defaultPageSize ?? 45);
         setPrimaryColorState(s?.primaryColor ?? '#1890ff');
         setBorderWidthState(s?.borderWidth ?? 1);
-        setContentMaxWidthState(s?.contentMaxWidth ?? 1300);
+        setContentMaxWidthState(s?.contentMaxWidth ?? 1400);
         if (s?.primaryColor) setPrimaryColor(s.primaryColor);
         if (s?.borderWidth) setBorderWidth(s.borderWidth);
         if (s?.contentMaxWidth) setContentMaxWidth(s.contentMaxWidth);
@@ -159,6 +153,7 @@ export default function StyleCenter() {
       radiusBase: radiusBase ?? readPx('--radius-base'),
       spacingBase: spacingBase ?? readPx('--spacing-base'),
       primaryColor: primaryColor ?? readStr('--color-primary'),
+      defaultPageSize: defaultPageSize,
 
       tagBg: tagBg ?? readStr('--tag-bg'),
       tagText: tagText ?? readStr('--tag-text'),
@@ -171,6 +166,7 @@ export default function StyleCenter() {
       groupTagBorder: groupTagBorder ?? readStr('--group-tag-border'),
 
       rowHeight: rowHeight ?? readPx('--table-row-height'),
+      rowHeightCompact: rowHeightCompact ?? readPx('--row-height-compact'),
       cellPaddingY: cellPaddingY ?? readPx('--table-cell-padding-y'),
       btnHeight: btnHeight ?? readPx('--btn-height'),
       btnRadius: btnRadius ?? readPx('--btn-radius'),
@@ -180,6 +176,9 @@ export default function StyleCenter() {
       menuSelectedColor: menuSelectedColor ?? readStr('--menu-selected-color'),
       avatarSize: avatarSize ?? readPx('--avatar-size'),
       badgeSize: badgeSize ?? readPx('--badge-size'),
+      fieldTagBg: fieldTagBg ?? readStr('--field-tag-bg'),
+      fieldTagText: fieldTagText ?? readStr('--field-tag-text'),
+      fieldTagBorder: fieldTagBorder ?? readStr('--field-tag-border'),
     };
     return cfg;
   }
@@ -191,15 +190,20 @@ export default function StyleCenter() {
     if (cfg.radiusBase != null) { setRadiusBaseState(cfg.radiusBase); setRadiusBase(cfg.radiusBase); }
     if (cfg.spacingBase != null) { setSpacingBaseState(cfg.spacingBase); setSpacingBase(cfg.spacingBase); }
     if (cfg.primaryColor) { setPrimaryColorState(cfg.primaryColor); setPrimaryColor(cfg.primaryColor); }
+    if (cfg.defaultPageSize != null) {
+      const limited = Math.min(Math.max(1, Math.floor(cfg.defaultPageSize)), MAX_PAGE_SIZE);
+      setDefaultPageSize(limited);
+    }
 
     if (cfg.tagBg || cfg.tagText || cfg.tagBorder) { setTagColors({ bg: cfg.tagBg, text: cfg.tagText, border: cfg.tagBorder }); setTagBg(cfg.tagBg); setTagText(cfg.tagText); setTagBorder(cfg.tagBorder); }
     if (cfg.highlightBg || cfg.highlightText) { setHighlightColors({ bg: cfg.highlightBg, text: cfg.highlightText }); setHlBg(cfg.highlightBg); setHlText(cfg.highlightText); }
     if (cfg.groupTagBg || cfg.groupTagText || cfg.groupTagBorder) { setGroupTagColors({ bg: cfg.groupTagBg, text: cfg.groupTagText, border: cfg.groupTagBorder }); setGroupTagBg(cfg.groupTagBg); setGroupTagText(cfg.groupTagText); setGroupTagBorder(cfg.groupTagBorder); }
-    if (fieldTagBg) document.body.style.setProperty('--field-tag-bg', fieldTagBg);
-    if (fieldTagText) document.body.style.setProperty('--field-tag-text', fieldTagText);
-    if (fieldTagBorder) document.body.style.setProperty('--field-tag-border', fieldTagBorder);
+    if (cfg.fieldTagBg !== undefined) { setFieldTagBg(cfg.fieldTagBg); document.body.style.setProperty('--field-tag-bg', cfg.fieldTagBg ?? ''); }
+    if (cfg.fieldTagText !== undefined) { setFieldTagText(cfg.fieldTagText); document.body.style.setProperty('--field-tag-text', cfg.fieldTagText ?? ''); }
+    if (cfg.fieldTagBorder !== undefined) { setFieldTagBorder(cfg.fieldTagBorder); document.body.style.setProperty('--field-tag-border', cfg.fieldTagBorder ?? ''); }
 
     if (cfg.rowHeight != null) { setRowHeight(cfg.rowHeight); document.body.style.setProperty('--row-height-regular', `${cfg.rowHeight}px`); }
+    if (cfg.rowHeightCompact != null) { setRowHeightCompact(cfg.rowHeightCompact); document.body.style.setProperty('--row-height-compact', `${cfg.rowHeightCompact}px`); }
     if (cfg.cellPaddingY != null) { setCellPaddingY(cfg.cellPaddingY); setTableDensity({ cellPaddingY: cfg.cellPaddingY }); }
     if (cfg.btnHeight != null) { setBtnHeight(cfg.btnHeight); setButtonStyle({ height: cfg.btnHeight }); }
     if (cfg.btnRadius != null) { setBtnRadius(cfg.btnRadius); setButtonStyle({ radius: cfg.btnRadius }); }
@@ -214,12 +218,12 @@ export default function StyleCenter() {
       '--fs-base','--color-primary','--border-width','--content-max-width','--radius-base','--spacing-base',
       '--tag-bg','--tag-text','--tag-border','--highlight-bg','--highlight-text',
       '--group-tag-bg','--group-tag-text','--group-tag-border',
-      '--table-row-height','--table-cell-padding-y','--btn-height','--btn-radius','--btn-shadow',
+      '--table-row-height','--row-height-compact','--table-cell-padding-y','--btn-height','--btn-radius','--btn-shadow',
       '--menu-selected-bg','--menu-hover-bg','--menu-selected-color','--avatar-size','--badge-size',
       '--field-tag-bg','--field-tag-text','--field-tag-border'
     ];
     keys.forEach((k) => document.body.style.removeProperty(k));
-    const defaults = { fontSize: 12, primaryColor: '#1890ff', borderWidth: 1, contentMaxWidth: 1400, radiusBase: 8, spacingBase: 8, rowHeight: 34 };
+    const defaults = { fontSize: 12, primaryColor: '#1890ff', borderWidth: 1, contentMaxWidth: 1400, radiusBase: 8, spacingBase: 8, rowHeight: 34, rowHeightCompact: 32, defaultPageSize: 45 };
     try {
       window.db.Settings.updateSettings({
         ...defaults,
@@ -228,6 +232,7 @@ export default function StyleCenter() {
         groupTagBg: null, groupTagText: null, groupTagBorder: null,
         fieldTagBg: null, fieldTagText: null, fieldTagBorder: null,
       } as any);
+      notifySettingsChange(defaults);
     } catch {}
     setFontSize(defaults.fontSize); setGlobalFontSize(defaults.fontSize);
     setPrimaryColorState(defaults.primaryColor); setPrimaryColor(defaults.primaryColor);
@@ -236,6 +241,8 @@ export default function StyleCenter() {
     setRadiusBaseState(defaults.radiusBase); setRadiusBase(defaults.radiusBase);
     setSpacingBaseState(defaults.spacingBase); setSpacingBase(defaults.spacingBase);
     setRowHeight(defaults.rowHeight); setTableDensity({ rowHeight: defaults.rowHeight, cellPaddingY: 6 }); setCellPaddingY(6);
+    setRowHeightCompact(defaults.rowHeightCompact); document.body.style.setProperty('--row-height-compact', `${defaults.rowHeightCompact}px`);
+    setDefaultPageSize(defaults.defaultPageSize);
     setTagColors({}); setTagBg(undefined); setTagText(undefined); setTagBorder(undefined);
     setHighlightColors({}); setHlBg(undefined); setHlText(undefined);
     setGroupTagColors({}); setGroupTagBg(undefined); setGroupTagText(undefined); setGroupTagBorder(undefined);
@@ -248,38 +255,107 @@ export default function StyleCenter() {
   async function saveDisplaySettings(patch: Partial<{ fontSize: number; rowHeight: number; defaultPageSize: number; primaryColor: string; borderWidth: number; contentMaxWidth: number; radiusBase: number; spacingBase: number; tagBg: string; tagText: string; tagBorder: string; highlightBg: string; highlightText: string; groupTagBg: string; groupTagText: string; groupTagBorder: string }>) {
     try {
       await window.db.Settings.updateSettings(patch as any);
+      notifySettingsChange(patch);
       message.success('显示设置已保存');
     } catch (e) {
       message.error(String(e));
     }
   }
 
-  const footerNode = (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'flex-end' }}>
-      <span>预设名：</span>
-      <input value={presetName} onChange={(e) => setPresetName(e.target.value)} placeholder="输入名称后保存为预设" style={{ width: 220 }} />
-      <AntdButton type="primary" onClick={() => {
-        const name = (presetName || '').trim(); if (!name) return message.warning('请输入预设名');
-        const next = { ...presets, [name]: collectCurrentConfig() };
-        setPresets(next); writePresets(next);
-        setSelectedPreset(name);
-        try { window.db.Settings.updateSettings({ stylePreset: name, stylePresetConfig: next[name] } as any); } catch {}
-        message.success('样式预设已保存');
-      }}>保存为预设</AntdButton>
-      {selectedPreset && presets[selectedPreset] && (
-        <AntdButton onClick={() => {
-          const name = String(selectedPreset);
-          const next = { ...presets, [name]: collectCurrentConfig() };
-          setPresets(next); writePresets(next);
-          try { window.db.Settings.updateSettings({ stylePreset: name, stylePresetConfig: next[name] } as any); } catch {}
-          message.success('当前设置已覆盖到预设');
-        }}>覆盖当前预设</AntdButton>
-      )}
-    </div>
-  );
+  const allowedSettingKeys = [
+    'fontSize',
+    'borderWidth',
+    'contentMaxWidth',
+    'radiusBase',
+    'spacingBase',
+    'primaryColor',
+    'defaultPageSize',
+    'tagBg',
+    'tagText',
+    'tagBorder',
+    'highlightBg',
+    'highlightText',
+    'groupTagBg',
+    'groupTagText',
+    'groupTagBorder',
+    'rowHeight',
+    'rowHeightCompact',
+    'cellPaddingY',
+    'btnHeight',
+    'btnRadius',
+    'btnShadow',
+    'menuSelectedBg',
+    'menuHoverBg',
+    'menuSelectedColor',
+    'avatarSize',
+    'badgeSize',
+    'fieldTagBg',
+    'fieldTagText',
+    'fieldTagBorder',
+  ] as const;
+  type AllowedSettingKey = typeof allowedSettingKeys[number];
+
+  const filterSettings = (input: any): Partial<Record<AllowedSettingKey, any>> => {
+    if (!input || typeof input !== 'object') return {};
+    const next: Partial<Record<AllowedSettingKey, any>> = {};
+    allowedSettingKeys.forEach((key) => {
+      const value = input[key];
+      if (value !== undefined) {
+        next[key] = value;
+      }
+    });
+    return next;
+  };
+
+  const openExportModal = () => {
+    try {
+      const cfg = filterSettings(collectCurrentConfig());
+      setExportContent(JSON.stringify(cfg, null, 2));
+      setExportModalOpen(true);
+    } catch (error) {
+      message.error((error as Error)?.message || '导出失败');
+    }
+  };
+
+  const copyExportContent = async () => {
+    if (!exportContent) return;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(exportContent);
+      } else if (window?.IPC) {
+        await window.IPC.send('writeToClipboard', exportContent);
+      } else {
+        throw new Error('无法访问剪贴板');
+      }
+      message.success('已复制到剪贴板');
+    } catch (error) {
+      message.error((error as Error)?.message || '复制失败，请手动选择文本复制');
+    }
+  };
+
+  const handleImportConfirm = async () => {
+    try {
+      setIsImporting(true);
+      const parsed = JSON.parse(importContent || '{}');
+      const filtered = filterSettings(parsed);
+      if (!Object.keys(filtered).length) {
+        throw new Error('未识别到有效设置字段');
+      }
+      applyConfig(filtered);
+      await window.db.Settings.updateSettings(filtered as any);
+      notifySettingsChange(filtered);
+      message.success('样式配置已导入');
+      setImportContent('');
+      setImportModalOpen(false);
+    } catch (error) {
+      message.error((error as Error)?.message || '导入失败，请检查内容格式');
+    } finally {
+      setIsImporting(false);
+    }
+  };
 
   return (
-    <Drawer width={720} title="样式中心" open={open} onClose={() => { setOpen(false); }} destroyOnClose={false} footer={footerNode}>
+    <Drawer width={720} title="样式中心" open={open} onClose={() => { setOpen(false); }} destroyOnClose={false}>
       <Space direction="vertical" style={{ width: '100%' }}>
         {(() => {
           const ControlItem = (props: { label: string; children: React.ReactNode }) => (
@@ -292,42 +368,12 @@ export default function StyleCenter() {
           (window as any).__SC_ControlItem = ControlItem;
           return null;
         })()}
-        <Space>
+        <Space wrap align="center">
           <AntdButton onClick={restoreDefaults}>恢复默认</AntdButton>
+          <AntdButton onClick={openExportModal}>导出样式</AntdButton>
+          <AntdButton onClick={() => { setImportContent(''); setImportModalOpen(true); }}>导入样式</AntdButton>
           <Divider type="vertical" />
           <AntdButton type="link" onClick={() => { setOpen(true); Router.navigate(`/${RouterNameEnum.ACCOUNTS}`); }}>切换到账号管理</AntdButton>
-          <Divider type="vertical" />
-          <span>预设：</span>
-          <Select
-            style={{ width: 200 }}
-            placeholder="选择样式预设"
-            value={selectedPreset}
-            onChange={async (val) => {
-              setSelectedPreset(val);
-              const cfg = presets[val];
-              if (cfg) {
-                applyConfig(cfg);
-                try { await window.db.Settings.updateSettings({ stylePreset: val, stylePresetConfig: cfg } as any); } catch {}
-              } else {
-                try { await window.db.Settings.updateSettings({ stylePreset: val ?? null } as any); } catch {}
-              }
-            }}
-            options={Object.keys(presets).map((k) => ({ label: k, value: k }))}
-            allowClear
-            onClear={async () => {
-              setSelectedPreset(undefined);
-              try { await window.db.Settings.updateSettings({ stylePreset: null } as any); } catch {}
-            }}
-          />
-          <Divider type="vertical" />
-        </Space>
-        <Space wrap>
-          {Object.keys(presets).length ? Object.keys(presets).map((k) => (
-            <Space key={k}>
-              <AntdButton onClick={() => applyConfig(presets[k])}>应用「{k}」</AntdButton>
-              <AntdButton danger onClick={() => { const copy = { ...presets }; delete copy[k]; setPresets(copy); writePresets(copy); }}>删除</AntdButton>
-            </Space>
-          )) : <span className={"text-subtle"}>暂无预设，设置好样式后输入名称并点击“保存为预设”</span>}
         </Space>
 
         <Divider>常用</Divider>
@@ -343,8 +389,22 @@ export default function StyleCenter() {
               const n = Number(v);
               setRowHeightCompact(n);
               document.body.style.setProperty('--row-height-compact', `${n}px`);
-              try { window.db.Settings.updateSettings({ rowHeightCompact: n } as any); } catch {}
+              try { window.db.Settings.updateSettings({ rowHeightCompact: n } as any); notifySettingsChange({ rowHeightCompact: n }); } catch {}
             }} />
+          ) })}
+          {(window as any).__SC_ControlItem({ label: '默认每页：', children: (
+            <InputNumber
+              min={1}
+              max={MAX_PAGE_SIZE}
+              value={defaultPageSize}
+              onChange={(v) => {
+                const raw = Number(v);
+                if (Number.isNaN(raw) || raw <= 0) return;
+                const limited = Math.min(Math.floor(raw), MAX_PAGE_SIZE);
+                setDefaultPageSize(limited);
+                saveDisplaySettings({ defaultPageSize: limited });
+              }}
+            />
           ) })}
           
       
@@ -403,8 +463,42 @@ export default function StyleCenter() {
         </Space>
 
       </Space>
+      <Modal
+        width={560}
+        title="导出样式配置"
+        open={exportModalOpen}
+        onCancel={() => setExportModalOpen(false)}
+        footer={[
+          <AntdButton key="close" onClick={() => setExportModalOpen(false)}>关闭</AntdButton>,
+          <AntdButton key="copy" type="primary" onClick={copyExportContent}>复制到剪贴板</AntdButton>,
+        ]}
+      >
+        <Input.TextArea value={exportContent} rows={12} readOnly style={{ fontFamily: 'monospace' }} />
+        <div style={{ marginTop: 8 }} className="text-subtle">
+          可将上述 JSON 保存到安全位置，后续通过“导入样式”快速恢复。
+        </div>
+      </Modal>
+      <Modal
+        width={560}
+        title="导入样式配置"
+        open={importModalOpen}
+        onCancel={() => setImportModalOpen(false)}
+        onOk={handleImportConfirm}
+        confirmLoading={isImporting}
+        okText="导入"
+        cancelText="取消"
+      >
+        <Input.TextArea
+          value={importContent}
+          onChange={(e) => setImportContent(e.target.value)}
+          rows={12}
+          placeholder="粘贴通过“导出样式”得到的 JSON"
+          style={{ fontFamily: 'monospace' }}
+        />
+        <div style={{ marginTop: 8 }} className="text-subtle">
+          导入后会立即覆盖当前显示设置，请确保来源可信。
+        </div>
+      </Modal>
     </Drawer>
   );
 }
-
-

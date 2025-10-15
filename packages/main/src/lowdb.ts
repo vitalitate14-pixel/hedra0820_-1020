@@ -24,8 +24,6 @@ lowDb
       autoArrange: false,
       gridCols: 2,
       gridRows: 2,
-      stylePreset: null,
-      stylePresetConfig: null,
     },
   })
   .write();

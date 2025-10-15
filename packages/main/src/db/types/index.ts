@@ -24,9 +24,6 @@ export type SettingsType = {
   contentMaxWidth?: number;   // 页面最大内容宽度（px）
   radiusBase?: number;        // 基础圆角（px）
   spacingBase?: number;       // 基础间距（px）
-  // 样式预设选择
-  stylePreset?: string | null;           // 选择的预设名（可空）
-  stylePresetConfig?: any | null;        // 预设对应的配置快照（兜底）
   // 可选标签/高亮颜色
   tagBg?: string;
   tagText?: string;
@@ -37,4 +34,17 @@ export type SettingsType = {
   groupTagBg?: string;
   groupTagText?: string;
   groupTagBorder?: string;
+  // 其他样式设置
+  fieldTagBg?: string | null;
+  fieldTagText?: string | null;
+  fieldTagBorder?: string | null;
+  cellPaddingY?: number;
+  btnHeight?: number;
+  btnRadius?: number;
+  btnShadow?: string;
+  menuSelectedBg?: string;
+  menuHoverBg?: string;
+  menuSelectedColor?: string;
+  avatarSize?: number;
+  badgeSize?: number;
 };

@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect, useCallback, useRef, ReactElement,
 import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd';
 import { useDBSWR } from '@renderer/hooks/useDBSWR';
 import {
-  Table, Input, Flex, Space, Tag, Spin, message, Button, Modal, Switch, Checkbox,
+  Table, Input, InputNumber, Flex, Space, Tag, Spin, message, Button, Modal, Switch, Checkbox,
   Tooltip, Divider, Select, Typography, Popover, Dropdown, App, Avatar
 } from 'antd';
 import type { ColumnsType, TableRowSelection } from 'antd/es/table/interface';
@@ -27,6 +27,8 @@ const { Paragraph } = Typography;
 
 const statusColors = { waiting: 'default', running: 'processing', waiting_for_action: 'warning', error: 'error', success: 'success' } as const;
 const statusText = { waiting: '等待中', running: '运行中', waiting_for_action: '等待操作', error: '错误', success: '成功' } as const;
+const DEFAULT_PAGE_SIZES = [10, 20, 45, 80, 100, 200];
+const MAX_PAGE_SIZE = 500;
 
 interface AccountData {
   id: number;
@@ -366,6 +368,13 @@ export default function Accounts() {
 
   const { data, isLoading, mutate } = useDBSWR<'Account', 'getAllAccounts'>(['Account.getAllAccounts']);
   const { data: settings, mutate: mutateSettings } = useDBSWR<'Settings', 'getSettings'>(['Settings.getSettings']);
+  useEffect(() => {
+    const handler = ((_: Event) => { mutateSettings(); }) as EventListener;
+    window.addEventListener('APP_SETTINGS_UPDATED', handler);
+    return () => {
+      window.removeEventListener('APP_SETTINGS_UPDATED', handler);
+    };
+  }, [mutateSettings]);
 
   const allIds = useMemo(() => (data || []).map((a: AccountData) => a.id), [data]);
 
@@ -568,8 +577,8 @@ export default function Accounts() {
   }, [groupedIndex, collapsed, openMap]);
 
   // 左右分栏分组模式：使用稳定的状态管理
-  const GroupSplitLayout = React.useMemo(() => {
-    return function GroupSplitLayoutInner() {
+  const GroupSplitLayout = React.useMemo<React.FC<{ candidateBk: string[]; candidateGrp: string[]; defaultPageSize?: number }>>(() => {
+    return function GroupSplitLayoutInner({ candidateBk, candidateGrp, defaultPageSize }: { candidateBk: string[]; candidateGrp: string[]; defaultPageSize?: number }) {
       const containerRef = scrollContainerRef;
       const [selectedGroup, setSelectedGroup] = useState<string>(() => {
         // 从localStorage读取上次选择的分组，默认为'全部'
@@ -592,7 +601,50 @@ export default function Accounts() {
         } catch {}
       }, [currentPage]);
       
-      const [pageSize, setPageSize] = useState(45);
+      const computedDefaultPageSize = useMemo(() => {
+        const fromSettings = Number(defaultPageSize);
+        const fallback = 45;
+        if (!Number.isFinite(fromSettings) || fromSettings <= 0) return fallback;
+        return Math.min(Math.max(1, Math.floor(fromSettings)), MAX_PAGE_SIZE);
+      }, [defaultPageSize]);
+      const [pageSize, setPageSize] = useState(computedDefaultPageSize);
+      const [customPageSize, setCustomPageSize] = useState<number | null>(null);
+      useEffect(() => {
+        setPageSize(computedDefaultPageSize);
+        setCurrentPage(0);
+      }, [computedDefaultPageSize]);
+
+      const pageSizeOptions = useMemo(() => {
+        const set = new Set<number>(DEFAULT_PAGE_SIZES);
+        set.add(pageSize);
+        return Array.from(set)
+          .sort((a, b) => a - b)
+          .map((value) => ({ label: `${value}条`, value }));
+      }, [pageSize]);
+      const applyCustomPageSize = useCallback(() => {
+        if (customPageSize == null || Number.isNaN(customPageSize)) {
+          appMessage.warning('请输入自定义条数');
+          return;
+        }
+        const sanitized = Math.floor(customPageSize);
+        if (sanitized <= 0) {
+          appMessage.warning('请输入大于 0 的条数');
+          return;
+        }
+        const limited = Math.min(sanitized, MAX_PAGE_SIZE);
+        if (limited !== sanitized) {
+          appMessage.info(`每页最多支持 ${MAX_PAGE_SIZE} 条，已自动调整至 ${limited} 条`);
+        }
+        setPageSize(limited);
+        setCurrentPage(0);
+        setCustomPageSize(null);
+      }, [customPageSize, appMessage, setCurrentPage]);
+      const handleCustomPageKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          applyCustomPageSize();
+        }
+      }, [applyCustomPageSize]);
       const [sysProfiles, setSysProfiles] = useState<Array<{ directory: string; name?: string; gaiaName?: string; userName?: string; avatarUrl?: string; email?: string }>>([]);
       const [sysSelected, setSysSelected] = useState<Record<string, boolean>>({});
       const [sysStates, setSysStates] = useState<Record<string, boolean>>({});
@@ -966,17 +1018,19 @@ export default function Accounts() {
       
       // 当总页数变化时，调整当前页码
       useEffect(() => {
+        if (userType === 'system') return;
         if (totalPages > 0 && currentPage >= totalPages) {
           setCurrentPage(totalPages - 1);
         }
-      }, [totalPages, currentPage]);
+      }, [userType, totalPages, currentPage]);
       
       // 当页面大小变化时，调整当前页码
       useEffect(() => {
+        if (userType === 'system') return;
         if (totalPages > 0 && currentPage >= totalPages) {
           setCurrentPage(totalPages - 1);
         }
-      }, [pageSize, totalPages, currentPage]);
+      }, [userType, pageSize, totalPages, currentPage]);
       
       // 获取当前页数据
       const currentPageData = useMemo(() => {
@@ -1080,6 +1134,13 @@ export default function Accounts() {
         const end = start + pageSize;
         return sysFiltered.slice(start, end);
       }, [sysFiltered, currentPage, pageSize]);
+      useEffect(() => {
+        if (!isSysGroup) return;
+        const last = Math.max(0, sysTotalPages - 1);
+        if (currentPage > last) {
+          setCurrentPage(last);
+        }
+      }, [isSysGroup, sysTotalPages, currentPage]);
 
       // 恢复滚动位置
       useEffect(() => {
@@ -1496,17 +1557,23 @@ export default function Accounts() {
                   <span className={"fs-12 text-muted"}>每页显示：</span>
                   <Select
                     value={pageSize}
-                    onChange={setPageSize}
-                    style={{ width: 80 }}
+                    onChange={(value) => { setPageSize(value); setCurrentPage(0); }}
+                    style={{ width: 96 }}
                     size="small"
-                  >
-                    <Select.Option value={10}>10条</Select.Option>
-                    <Select.Option value={20}>20条</Select.Option>
-                    <Select.Option value={45}>45条</Select.Option>
-                    <Select.Option value={80}>80条</Select.Option>
-                    <Select.Option value={100}>100条</Select.Option>
-                    <Select.Option value={200}>200条</Select.Option>
-                  </Select>
+                    options={pageSizeOptions}
+                  />
+                  <InputNumber
+                    size="small"
+                    style={{ width: 92 }}
+                    min={1}
+                    max={MAX_PAGE_SIZE}
+                    controls={false}
+                    placeholder="自定义"
+                    value={customPageSize ?? undefined}
+                    onChange={(value) => setCustomPageSize(value == null ? null : value)}
+                    onKeyDown={handleCustomPageKeyDown}
+                  />
+                  <Button size="small" onClick={applyCustomPageSize}>应用</Button>
                 </Space>
                 
                 {/* 当前页面选择操作 */}
@@ -1723,21 +1790,27 @@ export default function Accounts() {
                   <Button 
                     size="small" 
                     disabled={currentPage === 0}
-                    onClick={() => setCurrentPage(currentPage - 1)}
+                    onClick={() => setCurrentPage((prev) => Math.max(0, prev - 1))}
                   >
                     上一页
                   </Button>
                   <Button 
                     size="small" 
-                    disabled={currentPage === totalPages - 1}
-                    onClick={() => setCurrentPage(currentPage + 1)}
+                    disabled={isSysGroup ? currentPage >= sysTotalPages - 1 : currentPage >= totalPages - 1}
+                    onClick={() => setCurrentPage((prev) => {
+                      const last = (isSysGroup ? sysTotalPages : totalPages) - 1;
+                      return prev >= last ? Math.max(0, last) : prev + 1;
+                    })}
                   >
                     下一页
                   </Button>
                   <Button 
                     size="small" 
-                    disabled={currentPage === totalPages - 1}
-                    onClick={() => setCurrentPage(totalPages - 1)}
+                    disabled={isSysGroup ? currentPage >= sysTotalPages - 1 : currentPage >= totalPages - 1}
+                    onClick={() => {
+                      const last = (isSysGroup ? sysTotalPages : totalPages) - 1;
+                      setCurrentPage(Math.max(0, last));
+                    }}
                   >
                     末页
                   </Button>
@@ -3550,7 +3623,7 @@ export default function Accounts() {
       </Flex>
       <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         {viewMode === 'group' ? (
-          <GroupSplitLayout />
+          <GroupSplitLayout candidateBk={candidateBk} candidateGrp={candidateGrp} defaultPageSize={settings?.defaultPageSize} />
         ) : (
           // 列表模式：支持拖拽排序
           <DragDropContext onDragEnd={handleDragEnd}>

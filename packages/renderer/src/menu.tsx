@@ -1,4 +1,4 @@
-import { FolderOpenOutlined, HomeOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
+import { HomeOutlined, SettingOutlined } from '@ant-design/icons';
 import { RouterNameEnum } from '@renderer/enums';
 import { MenuProps } from 'antd';
 
@@ -15,14 +15,4 @@ export default [
     icon: <SettingOutlined />,
     label: '设置',
   },
- // {
-   // key: RouterNameEnum.SYSTEM_PROFILES,
-   // icon: <UserOutlined />,
-   // label: '系统用户',
-  //},
-  
-   // key: RouterNameEnum.DOWNLOAD_HISTORY,
-    //icon: <FolderOpenOutlined />,
-   // label: '下载历史',
- // },
 ] as MenuItem[];

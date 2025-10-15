@@ -89,6 +89,7 @@ export default function AddAccountsModal(props: { onSuccess?: () => void }) {
       <Button
         type="primary"
         onClick={() => setOpen(true)}
+        className="add-account-btn"
         icon={<PlusOutlined />}
       >
         添加账号

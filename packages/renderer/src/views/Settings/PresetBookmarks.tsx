@@ -14,7 +14,6 @@ export default function PresetBookmarks() {
   const [loading, setLoading] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
 
-  // 读取模板 -> 展示为可编辑表格
   async function loadTemplate() {
     setLoading(true);
     try {
@@ -39,7 +38,6 @@ export default function PresetBookmarks() {
     loadTemplate();
   }, []);
 
-  // 保存到模板 Bookmarks 文件
   async function handleSave() {
     setSaving(true);
     try {
@@ -57,7 +55,6 @@ export default function PresetBookmarks() {
     }
   }
 
-  // 从浏览器导出的文件导入（支持 HTML / JSON）
   async function handleImport() {
     try {
       const r: any = await IPC.send('importPresetBookmarks');
@@ -72,7 +69,6 @@ export default function PresetBookmarks() {
     }
   }
 
-  // 新增/删除/清空
   function addRow() {
     const k = String(Date.now());
     setEntries((prev) => [...prev, { key: k, name: '', url: '' }]);
@@ -84,11 +80,9 @@ export default function PresetBookmarks() {
     setEntries([]);
   }
 
-  // 新的拖拽处理函数
   const handleDragEnd = React.useCallback((result: any) => {
     const { destination, source } = result;
     
-    // 没有拖拽到有效位置或拖拽到相同位置
     if (!destination || destination.index === source.index) return;
     
     setEntries(prev => {
@@ -99,7 +93,6 @@ export default function PresetBookmarks() {
     });
   }, []);
 
-  // 更新条目的辅助函数
   const updateEntry = (index: number, field: 'name' | 'url', value: string) => {
     setEntries(prev => {
       const copy = [...prev];

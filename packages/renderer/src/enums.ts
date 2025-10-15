@@ -1,6 +1,5 @@
 export enum RouterNameEnum {
   SETTINGS = 'SETTINGS',
   ACCOUNTS = 'ACCOUNTS',
-  // DOWNLOAD_HISTORY removed
   SYSTEM_PROFILES = 'SYSTEM_PROFILES',
 }

@@ -1,0 +1,1 @@
+export const evdRemoteUrl = 'https://evdtest.pages.dev';

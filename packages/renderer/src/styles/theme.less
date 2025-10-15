@@ -1,0 +1,411 @@
+/* Centralized light/dark CSS variables and AntD sider trigger styles */
+
+/* Light theme variables */
+body[theme='light'] {
+  font-size: var(--fs-base);
+  --color-bg-container: #ffffff;
+  --color-bg-layout: #f0f2f5;
+  --color-text: #000000;
+  --text-strong: #444444;
+  --text-muted: #666666;
+  --text-subtle: #999999;
+
+  --color-border: #f0f0f0;
+  --color-border-weak: #eeeeee;
+
+  --color-primary: #1890ff;
+  --color-primary-weak: #e6f7ff;
+  --color-primary-weak-strong: #bae7ff;
+  --color-warning: #faad14;
+  --color-danger: #ff4d4f;
+
+  /* Tag and highlight colors */
+  --tag-bg: #f0f0f0;
+  --tag-text: #595959;
+  --tag-border: #d9d9d9;
+  --highlight-bg: #fffbe6;
+  --highlight-text: #ad6800;
+  /* Group tag dedicated colors */
+  --group-tag-bg: #e6f7ff;
+  --group-tag-text: #0958d9;
+  --group-tag-border: #bae7ff;
+
+  --sider-bg: #ffffff;
+  --header-bg: #ffffff;
+  --trigger-bg: #ffffff;
+  --trigger-color: #000000;
+  --sider-trigger-border-top: #f0f0f0;
+  --zero-width-trigger-border: #f0f0f0;
+  --trigger-hover-bg: #f5f5f5;
+
+  /* Layout/border config */
+  --border-width: 1px;
+  --content-max-width: 1200px;
+
+  /* Base scales */
+  --radius-base: 8px;
+  --spacing-base: 8px;
+  --space-1: var(--spacing-base);
+  --space-2: calc(var(--spacing-base) * 2);
+  --space-0_5: calc(var(--spacing-base) / 2);
+
+  /* Table / Button / Menu / Avatar defaults */
+  --row-height-regular: 40px; /* non-compact */
+  --row-height-compact: 32px; /* compact */
+  --table-row-height: var(--row-height-regular); /* backward compat */
+  --table-cell-padding-y: 6px;
+  --btn-height: 24px;
+  --btn-radius: 24px;
+  --btn-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  --menu-selected-bg: #e6f7ff;
+  --menu-hover-bg: #f5f5f5;
+  --menu-selected-color: #1677ff;
+  --avatar-size: 32px;
+  --badge-size: 18px;
+  /* Row selection */
+  --row-selected-bg: #e6f4ff;
+
+  /* Typography scale */
+  --fs-base: 14px; /* central font size; user-configurable */
+  --fs-10: calc(var(--fs-base) - 4px);
+  --fs-12: calc(var(--fs-base) - 2px);
+  --fs-14: var(--fs-base);
+  --fs-16: calc(var(--fs-base) + 2px);
+  --fs-18: calc(var(--fs-base) + 4px);
+  --fs-20: calc(var(--fs-base) + 6px);
+
+  /* Radius scale */
+  --radius-0: 0;
+  --radius-4: 4px;
+  --radius-6: 6px;
+  --radius-8: 8px;
+  --radius-12: 12px;
+  --radius-pill: 999px;
+}
+
+/* Dark theme variables */
+body[theme='dark'] {
+  font-size: var(--fs-base);
+  --color-bg-container: #1f1f1f;
+  --color-bg-layout: #141414;
+  --color-text: #ffffff;
+  --text-strong: #e6e6e6;
+  --text-muted: #bfbfbf;
+  --text-subtle: #999999;
+
+  --color-border: #303030;
+  --color-border-weak: #2a2a2a;
+
+  --color-primary: #177ddc;
+  --color-primary-weak: #112a45;
+  --color-primary-weak-strong: #15395b;
+  --color-warning: #d89614;
+  --color-danger: #a61d24;
+
+  /* Tag and highlight colors */
+  --tag-bg: #262626;
+  --tag-text: #bfbfbf;
+  --tag-border: #303030;
+  --highlight-bg: #262521;
+  --highlight-text: #d89614;
+  /* Group tag dedicated colors */
+  --group-tag-bg: #112a45;
+  --group-tag-text: #69b1ff;
+  --group-tag-border: #15395b;
+
+  --sider-bg: #1a1a1a;
+  --header-bg: #1a1a1a;
+  --trigger-bg: #1a1a1a;
+  --trigger-color: #ffffff;
+  --sider-trigger-border-top: #303030;
+  --zero-width-trigger-border: #303030;
+  --trigger-hover-bg: #2c2c2c;
+
+  /* Layout/border config */
+  --border-width: 1px;
+  --content-max-width: 1200px;
+
+  /* Base scales */
+  --radius-base: 8px;
+  --spacing-base: 8px;
+  --space-1: var(--spacing-base);
+  --space-2: calc(var(--spacing-base) * 2);
+  --space-0_5: calc(var(--spacing-base) / 2);
+
+  /* Table / Button / Menu / Avatar defaults */
+  --row-height-regular: 40px;
+  --row-height-compact: 32px;
+  --table-row-height: var(--row-height-regular);
+  --table-cell-padding-y: 6px;
+  --btn-height: 32px;
+  --btn-radius: 8px;
+  --btn-shadow: 0 1px 2px rgba(0,0,0,0.35);
+  --menu-selected-bg: #15395b;
+  --menu-hover-bg: #2c2c2c;
+  --menu-selected-color: #69b1ff;
+  --avatar-size: 32px;
+  --badge-size: 18px;
+  /* Row selection */
+  --row-selected-bg: #15395b;
+
+  /* Typography scale */
+  --fs-base: 14px; /* central font size; user-configurable */
+  --fs-10: calc(var(--fs-base) - 4px);
+  --fs-12: calc(var(--fs-base) - 2px);
+  --fs-14: var(--fs-base);
+  --fs-16: calc(var(--fs-base) + 2px);
+  --fs-18: calc(var(--fs-base) + 4px);
+  --fs-20: calc(var(--fs-base) + 6px);
+
+  /* Radius scale */
+  --radius-0: 0;
+  --radius-4: 4px;
+  --radius-6: 6px;
+  --radius-8: 8px;
+  --radius-12: 12px;
+  --radius-pill: 999px;
+}
+
+/* Ant Design sider trigger styles driven by CSS variables */
+.ant-layout-sider-trigger {
+  background: var(--trigger-bg) !important;
+  color: var(--trigger-color) !important;
+  border-top: var(--border-width) solid var(--sider-trigger-border-top) !important;
+  border-right: none !important;
+  transition: all 0.2s;
+}
+
+.ant-layout-sider-trigger:hover {
+  background: var(--trigger-hover-bg) !important;
+  color: var(--trigger-color) !important;
+}
+
+.ant-layout-sider-zero-width-trigger {
+  background: var(--trigger-bg) !important;
+  color: var(--trigger-color) !important;
+  border: var(--border-width) solid var(--zero-width-trigger-border) !important;
+  border-radius: 0 4px 4px 0 !important;
+}
+
+.ant-layout-sider-zero-width-trigger:hover {
+  background: var(--trigger-hover-bg) !important;
+  color: var(--trigger-color) !important;
+}
+
+/* Utility classes for consistent usage in TSX */
+.text-muted { color: var(--text-muted) !important; }
+.text-subtle { color: var(--text-subtle) !important; }
+.text-strong { color: var(--text-strong) !important; }
+.text-primary { color: var(--color-primary) !important; }
+.bg-primary-weak { background: var(--color-primary-weak) !important; }
+.bg-primary-weak-strong { background: var(--color-primary-weak-strong) !important; }
+.border-default { border-color: var(--color-border) !important; }
+.border-weak { border-color: var(--color-border-weak) !important; }
+
+/* Typography utilities */
+.fs-10 { font-size: var(--fs-10) !important; }
+.fs-12 { font-size: var(--fs-12) !important; }
+.fs-14 { font-size: var(--fs-14) !important; }
+.fs-16 { font-size: var(--fs-16) !important; }
+.fs-18 { font-size: var(--fs-18) !important; }
+.fs-20 { font-size: var(--fs-20) !important; }
+
+/* Radius utilities */
+.radius-0 { border-radius: var(--radius-0) !important; }
+.radius-4 { border-radius: var(--radius-4) !important; }
+.radius-6 { border-radius: var(--radius-6) !important; }
+.radius-8 { border-radius: var(--radius-8) !important; }
+.radius-12 { border-radius: var(--radius-12) !important; }
+.radius-pill { border-radius: var(--radius-pill) !important; }
+
+/* Base scale utilities */
+.radius-base { border-radius: var(--radius-base) !important; }
+.gap-base { gap: var(--spacing-base) !important; }
+.p-base { padding: var(--spacing-base) !important; }
+.px-1s { padding-left: var(--space-1) !important; padding-right: var(--space-1) !important; }
+.px-0_5s { padding-left: var(--space-0_5) !important; padding-right: var(--space-0_5) !important; }
+.px-2s { padding-left: var(--space-2) !important; padding-right: var(--space-2) !important; }
+.py-1s { padding-top: var(--space-1) !important; padding-bottom: var(--space-1) !important; }
+.py-0_5s { padding-top: var(--space-0_5) !important; padding-bottom: var(--space-0_5) !important; }
+
+/* Layout utilities */
+.flex { display: flex !important; }
+.items-center { align-items: center !important; }
+.justify-between { justify-content: space-between !important; }
+
+/* Border utilities */
+.border-b { border-bottom: var(--border-width) solid var(--color-border) !important; }
+.border-t { border-top: var(--border-width) solid var(--color-border) !important; }
+.border-b-weak { border-bottom: var(--border-width) solid var(--color-border-weak) !important; }
+.border-t-weak { border-top: var(--border-width) solid var(--color-border-weak) !important; }
+.border { border: var(--border-width) solid var(--color-border) !important; }
+.pt-base { padding-top: var(--spacing-base) !important; }
+.pr-base { padding-right: var(--spacing-base) !important; }
+.pb-base { padding-bottom: var(--spacing-base) !important; }
+.pl-base { padding-left: var(--spacing-base) !important; }
+
+/* Ant Design component fine-tunes (migrated from antd.less) */
+.ant-segmented-item:not(.ant-segmented-item-selected) {
+  opacity: 0.8;
+}
+
+.ant-segmented-item.ant-segmented-item-selected {
+  font-weight: bold;
+}
+
+.ant-table-wrapper
+  .ant-table.ant-table-small
+  .ant-table-tbody
+  .ant-table-wrapper:only-child
+  .ant-table {
+  margin-left: 0 !important;
+}
+
+.ant-table-expanded-row > .ant-table-cell {
+  background: var(--color-danger) !important;
+}
+
+/* Ant Tag default via variables */
+.ant-tag:not(.tag--group):not(.tag--field) {
+  background: var(--tag-bg) !important;
+  color: var(--tag-text) !important;
+  border-color: var(--tag-border) !important;
+}
+/* Ant Button defaults */
+.ant-btn {
+  height: var(--btn-height) !important;
+  border-radius: var(--btn-radius) !important;
+  box-shadow: var(--btn-shadow) !important;
+}
+
+/* Ant Menu interactions */
+.ant-menu-item-selected,
+.ant-menu-submenu-selected > .ant-menu-submenu-title {
+  background: var(--menu-selected-bg) !important;
+  color: var(--menu-selected-color) !important;
+}
+.ant-menu-item:hover,
+.ant-menu-submenu-title:hover {
+  background: var(--menu-hover-bg) !important;
+}
+
+/* Table density */
+.ant-table-tbody > tr { height: var(--table-row-height) !important; }
+.ant-table-tbody > tr > td { padding-top: var(--table-cell-padding-y) !important; padding-bottom: var(--table-cell-padding-y) !important; }
+.virt-list .v-row, .v-row { height: var(--table-row-height) !important; }
+.virt-list .v-row > * { padding-top: var(--table-cell-padding-y) !important; padding-bottom: var(--table-cell-padding-y) !important; }
+
+/* Unified row utility classes for list and group views */
+.app-row-regular {
+  height: var(--row-height-regular) !important;
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+  border-bottom: 1px solid #f0f0f0;
+  box-sizing: border-box;
+  will-change: auto;
+  contain: layout style;
+}
+.app-row-compact {
+  height: var(--row-height-compact) !important;
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+  border-bottom: 1px solid #f0f0f0;
+  box-sizing: border-box;
+  will-change: auto;
+  contain: layout style;
+}
+
+/* Avatar & Badge sizes */
+.ant-avatar { width: var(--avatar-size) !important; height: var(--avatar-size) !important; line-height: var(--avatar-size) !important; }
+.ant-badge-count, .ant-badge .ant-scroll-number { min-width: var(--badge-size) !important; height: var(--badge-size) !important; line-height: var(--badge-size) !important; }
+
+.ant-tag.tag--group {
+  background: var(--group-tag-bg) !important;
+  color: var(--group-tag-text) !important;
+  border-color: var(--group-tag-border) !important;
+}
+
+/* Dedicated style for account field tags (email/password/2FA), independent from style center */
+.ant-tag.tag--field {
+  background: var(--field-tag-bg, #e6f7ff) !important;
+  color: var(--field-tag-text, #0958d9) !important;
+  border-color: var(--field-tag-border, #91caff) !important;
+}
+
+/* Generic highlight utility */
+.bg-highlight { background: var(--highlight-bg) !important; }
+.text-highlight { color: var(--highlight-text) !important; }
+
+/* Apply base radius to common containers */
+.ant-card,
+.ant-modal .ant-modal-content,
+.ant-drawer .ant-drawer-content,
+.ant-select-selector,
+.ant-input,
+.ant-table,
+.ant-segmented,
+.ant-tabs-card .ant-tabs-card-content {
+  border-radius: var(--radius-base) !important;
+}
+
+
+/* Unified button utilities */
+.btn-plain {
+  /* neutral text-like button using current color */
+  padding: 0 6px !important;
+  height: var(--btn-height) !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+.btn-plain:hover {
+  background: var(--menu-hover-bg) !important;
+}
+.btn-danger-plain {
+  padding: 0 6px !important;
+  height: var(--btn-height) !important;
+  border: none !important;
+  background: transparent !important;
+  color: var(--color-danger) !important;
+  box-shadow: none !important;
+}
+.btn-danger-plain:hover {
+  background: rgba(255, 77, 79, 0.08) !important;
+}
+.btn-char {
+  /* compact single-character buttons */
+  min-width: 22px !important;
+  padding-left: 4px !important;
+  padding-right: 4px !important;
+  text-align: center !important;
+}
+.btn-compact {
+  height: 22px !important;
+  line-height: 22px !important;
+  padding: 0 4px !important;
+  border-radius: 4px !important;
+}
+
+/* Fixed status tag styles (independent from theme center) */
+.status-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  line-height: 16px;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid #d9d9d9;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.status-default { background-color: #fafafa; color: #595959; border-color: #d9d9d9; }
+.status-running { background-color: #e6f7ff; color: #0958d9; border-color: #91caff; }
+.status-waiting { background-color: #fff7e6; color: #d46b08; border-color: #ffd591; }
+.status-success { background-color: #f6ffed; color: #389e0d; border-color: #b7eb8f; }
+.status-success-open { background-color: #e8ffe6; color: #1a7f37; border-color: #9de49d; }
+.status-error { background-color: #f9f0ff; color: #722ed1; border-color: #d3adf7; }
+
+

@@ -54,7 +54,7 @@ export class AccountOperator {
 
   async deleteAccounts(ids: number[]): Promise<void> {
     await this.Repository.delete(ids);
-    taskManager.stopTaskByAccountIds(ids);
+    await taskManager.stopTaskByAccountIds(ids);
     IPC.send('accountDataChange');
   }
 

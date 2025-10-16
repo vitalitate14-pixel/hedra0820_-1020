@@ -20,6 +20,10 @@ import isEqual from 'lodash/isEqual';
 import totp from "totp-generator";
 import { ORD_PREFIX, isHiddenOrdTag, stripOrdTags, getOrderFromMeta, ensureOrdTag } from '@renderer/utils/tags';
 import { AccountMeta } from '@main/helpers/metaStore';
+import NativeNoteEditor from './components/NativeNoteEditor';
+import CombinedStatusTag from './components/CombinedStatusTag';
+import { GROUP_TAG_STORAGE_KEY } from './constants';
+import { useGroupManager } from './hooks/useGroupManager';
 // 不再单独渲染 SystemProfiles 组件，而是复用相同面板
 
 const { Search } = Input;
@@ -29,7 +33,6 @@ const statusColors = { waiting: 'default', running: 'processing', waiting_for_ac
 const statusText = { waiting: '等待中', running: '运行中', waiting_for_action: '等待操作', error: '错误', success: '成功' } as const;
 const DEFAULT_PAGE_SIZES = [10, 20, 45, 80, 100, 200];
 const MAX_PAGE_SIZE = 500;
-
 interface AccountData {
   id: number;
   email: string;
@@ -80,6 +83,9 @@ export default function Accounts() {
   const saveTimers = useRef<Record<number, any>>({}); // 备注自动保存的防抖
   const editingStates = useRef<Record<string, boolean>>({}); // 编辑状态，避免重新渲染
   const isAnyNoteEditingRef = useRef(false); // 使用ref避免重新渲染
+  const handleNoteEditingChange = useCallback((editing: boolean) => {
+    isAnyNoteEditingRef.current = editing;
+  }, []);
 
   // 清理定时器
   useEffect(() => {
@@ -89,117 +95,6 @@ export default function Accounts() {
       });
     };
   }, []);
-
-  // 原生HTML输入框组件，支持回车退出和点击外部退出
-  const NativeNoteEditor = ({ id, value, onSave, placeholder = "点击编辑备注" }: {
-    id: string | number;
-    value: string;
-    onSave: (val: string) => void;
-    placeholder?: string;
-  }) => {
-    const inputRef = useRef<HTMLInputElement>(null);
-    const isEditingRef = useRef(false);
-    const containerRef = useRef<HTMLDivElement>(null);
-
-    // 初始化输入框值，只在非编辑状态下更新
-    useEffect(() => {
-      if (inputRef.current && !isEditingRef.current) {
-        inputRef.current.value = value;
-      }
-    }, [value]);
-
-    // 点击外部退出编辑 - 使用更简单的方法
-    useEffect(() => {
-      const handleClickOutside = (event: MouseEvent) => {
-        if (isEditingRef.current && containerRef.current && !containerRef.current.contains(event.target as Node)) {
-          console.log('点击外部，退出编辑');
-          exitEdit();
-        }
-      };
-
-      // 始终添加事件监听器，在handleClickOutside内部检查编辑状态
-      document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []); // 空依赖数组，只在组件挂载时设置一次
-
-    const handleChange = () => {
-      // 输入过程中不进行任何保存操作，只在完成编辑时保存
-      // 这样可以允许用户慢慢输入，不用担心输入慢导致的问题
-    };
-
-    const handleFocus = () => {
-      isEditingRef.current = true;
-      isAnyNoteEditingRef.current = true; // 设置全局编辑状态
-      if (inputRef.current) {
-        inputRef.current.style.backgroundColor = '#fff';
-        inputRef.current.style.border = '1px solid #d9d9d9';
-        // 确保输入框获得焦点
-        inputRef.current.focus();
-      }
-    };
-
-    const handleKeyDown = (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        exitEdit();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        // 取消编辑，恢复原值
-        if (inputRef.current) {
-          inputRef.current.value = value;
-        }
-        exitEdit();
-      }
-    };
-
-    const exitEdit = () => {
-      if (!isEditingRef.current) return; // 防止重复调用
-      
-      console.log('退出编辑，保存数据:', inputRef.current?.value);
-      
-      isEditingRef.current = false;
-      isAnyNoteEditingRef.current = false; // 清除全局编辑状态
-      
-      if (inputRef.current) {
-        // 先保存数据
-        onSave(inputRef.current.value);
-        
-        // 然后更新样式
-        inputRef.current.style.backgroundColor = 'transparent';
-        inputRef.current.style.border = 'none';
-        
-        // 最后失去焦点
-        inputRef.current.blur();
-      }
-    };
-
-    return (
-      <div ref={containerRef} style={{ display: 'inline-block', width: '100%' }}>
-        <input
-          ref={inputRef}
-          type="text"
-          placeholder={placeholder}
-          defaultValue={value}
-          onChange={handleChange}
-          onFocus={handleFocus}
-          onKeyDown={handleKeyDown}
-          style={{ 
-            maxWidth: '300px', 
-            minWidth: 0, 
-            height: '24px',
-            fontSize: '12px',
-            border: 'none',
-            boxShadow: 'none',
-            backgroundColor: 'transparent',
-            padding: '0 4px',
-            outline: 'none',
-            fontFamily: 'inherit',
-            width: '100%'
-          }}
-        />
-      </div>
-    );
-  };
 
   // —— 标签筛选与拖拽排序相关 ——
 
@@ -233,7 +128,7 @@ export default function Accounts() {
       // 设置页分组标签（localStorage）
       let grpArr: string[] = [];
       try {
-        const raw = localStorage.getItem('__GROUP_TAGS__') || '[]';
+        const raw = localStorage.getItem(GROUP_TAG_STORAGE_KEY) || '[]';
         grpArr = (JSON.parse(raw || '[]') || []).filter(Boolean).map(String);
       } catch {}
       setCandidateBk(Array.from(bkSet).sort());
@@ -245,7 +140,9 @@ export default function Accounts() {
     }
   }
   const selectedRef = useRef<number[]>([]);
-  useEffect(() => { selectedRef.current = selectedRowKeys.map(Number);   }, [selectedRowKeysState]);
+  useEffect(() => {
+    selectedRef.current = selectedRowKeysState.map(Number);
+  }, [selectedRowKeysState]);
 
   // —— 分组视图（基于本地分组标签）——
   const [viewMode, setViewMode] = useState<'list'|'group'>(() => 'group');
@@ -351,20 +248,10 @@ export default function Accounts() {
     setCollapsed(next);
     try { setGroupCollapse(next); } catch {}
   }
-  function readGroups(): string[] {
-    try { return (JSON.parse(localStorage.getItem('__GROUP_TAGS__') || '[]') || []).filter(Boolean).map(String); } catch { return []; }
-  }
-  function stripOrdTagsLocal(arr?: any[]) { return stripOrdTags(arr); }
-  function inGroup(acc: any, groupName: string) {
-    const tags = stripOrdTagsLocal(metaMap[acc.id]?.tags || []);
-    return Array.isArray(tags) && tags.includes(groupName);
-  }
-  // 分组索引与渲染数据在 filteredData 定义后再声明（见下）
+  const { readGroups, writeGroups, groupList, groupSet, getAccountTags, isAccountInNamedGroup } =
+    useGroupManager(metaMap, { storageKey: GROUP_TAG_STORAGE_KEY });
 
-  // 分组顺序写入
-  function writeGroups(arr: string[]) {
-    try { localStorage.setItem('__GROUP_TAGS__', JSON.stringify(arr)); } catch {}
-  }
+  // 分组索引与渲染数据在 filteredData 定义后再声明（见下）
 
   const { data, isLoading, mutate } = useDBSWR<'Account', 'getAllAccounts'>(['Account.getAllAccounts']);
   const { data: settings, mutate: mutateSettings } = useDBSWR<'Settings', 'getSettings'>(['Settings.getSettings']);
@@ -528,6 +415,34 @@ export default function Accounts() {
     return arr;
   }, [filteredData, sortOrder]);
 
+  const getGroupMemberIds = useCallback(
+    (groupName: string, base: AccountData[] = sortedData) => {
+      if (!base?.length) return [];
+      if (groupName === '全部') {
+        return base.map((acc) => acc.id);
+      }
+      return base.filter((acc) => isAccountInNamedGroup(acc.id, groupName)).map((acc) => acc.id);
+    },
+    [sortedData, isAccountInNamedGroup],
+  );
+
+  const getGroupMemberCount = useCallback(
+    (groupName: string, base: AccountData[] = sortedData) => getGroupMemberIds(groupName, base).length,
+    [getGroupMemberIds],
+  );
+
+  const updateSelectionByGroup = useCallback(
+    (groupName: string, updater: (groupIds: number[], current: number[]) => number[]) => {
+      const groupIds = getGroupMemberIds(groupName);
+      setSelectedRowKeys((prev) => {
+        const current = prev.map(Number);
+        const next = updater(groupIds, current);
+        return Array.from(new Set(next)).map((id) => id as React.Key);
+      });
+    },
+    [getGroupMemberIds, setSelectedRowKeys],
+  );
+
   // 标签候选集合
   const allTags = useMemo(() => {
     const set = new Set<string>();
@@ -537,32 +452,45 @@ export default function Accounts() {
 
   // —— 分组索引与渲染（依赖 filteredData 与 metaMap），放在 filteredData 定义之后 ——
   const groupedIndex = useMemo(() => {
-    const groups = readGroups();
     const byGroup: Record<string, number[]> = {};
-    const tagSetOf: Record<number, Set<string>> = {};
-    const makeSet = (id: number) => (tagSetOf[id] ||= new Set(stripOrdTags(metaMap[id]?.tags || [])));
+    const tagCache = new Map<number, Set<string>>();
+    const tagsOf = (id: number) => {
+      let cached = tagCache.get(id);
+      if (!cached) {
+        cached = new Set(getAccountTags(id));
+        tagCache.set(id, cached);
+      }
+      return cached;
+    };
 
     const base = sortedData;
-    for (const name of groups) byGroup[name] = [];
-    const allIds: number[] = [];
-    for (const acc of base) {
-      const id = acc.id;
-      allIds.push(id);
-      const tags = makeSet(id);
-      for (const g of groups) if (tags.has(g)) byGroup[g].push(id);
+    for (const name of groupList) {
+      byGroup[name] = [];
     }
-    const union = new Set<number>();
-    for (const g of groups) for (const id of byGroup[g]) union.add(id);
-    const rest: number[] = [];
-    for (const id of allIds) if (!union.has(id)) rest.push(id);
+
+    const assigned = new Set<number>();
+    for (const acc of base) {
+      const tagSet = tagsOf(acc.id);
+      let matched = false;
+      for (const groupName of groupList) {
+        if (tagSet.has(groupName)) {
+          byGroup[groupName].push(acc.id);
+          matched = true;
+        }
+      }
+      if (matched) {
+        assigned.add(acc.id);
+      }
+    }
+
+    const rest: number[] = base.filter((acc) => !assigned.has(acc.id)).map((acc) => acc.id);
 
     return { byGroup, rest, baseMap: Object.fromEntries(base.map((a: any) => [a.id, a])) as Record<number, any> };
-  }, [sortedData, metaMap]);
+  }, [sortedData, groupList, getAccountTags]);
 
   const groupedRows = useMemo(() => {
-    const groups = readGroups();
     const out: any[] = [];
-    for (const name of groups) {
+    for (const name of groupList) {
       const ids = groupedIndex.byGroup[name] || [];
       const isCol = !!collapsed[name];
       out.push({ __group: true, key: `grp:${name}`, name, count: ids.length, collapsed: isCol });
@@ -574,7 +502,7 @@ export default function Accounts() {
     out.push({ __group: true, key: `grp:${restName}`, name: restName, count: restIds.length, collapsed: restCol });
     if (!restCol) out.push(...restIds.map((id) => ({ ...(groupedIndex.baseMap[id] || { id }), __rowKey: `${id}#${restName}` })));
     return out;
-  }, [groupedIndex, collapsed, openMap]);
+  }, [groupedIndex, collapsed, openMap, groupList]);
 
   // 左右分栏分组模式：使用稳定的状态管理
   const GroupSplitLayout = React.useMemo<React.FC<{ candidateBk: string[]; candidateGrp: string[]; defaultPageSize?: number }>>(() => {
@@ -668,14 +596,14 @@ export default function Accounts() {
       const [quickDetailMap, setQuickDetailMap] = useState<Record<string, string>>({});
       useEffect(() => {
         if (!quickGroupModalVisible) return;
+        const groups = readGroups();
         try {
-          const groups = readGroups();
           setQuickGroups(groups);
           const raw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
           const detail = raw ? JSON.parse(raw) : {};
           setQuickDetailMap(detail || {});
         } catch {
-          setQuickGroups(readGroups());
+          setQuickGroups(groups);
           setQuickDetailMap({});
         }
       }, [quickGroupModalVisible, forceRefresh]);
@@ -702,8 +630,7 @@ export default function Accounts() {
         if (!destination || destination.index === source.index) return;
         
         // 获取当前分组列表（排除'全部'和'未分组'）
-        const groups = readGroups();
-        const newGroups = Array.from(groups);
+        const newGroups = [...groupList];
         
         // 调整索引：allGroups中'全部'在索引0，所以自定义分组的索引需要减1
         const adjustedSourceIndex = source.index - 1;
@@ -725,7 +652,7 @@ export default function Accounts() {
         setForceRefresh(prev => prev + 1);
         
         appMessage.success('分组顺序已更新');
-      }, []);
+      }, [groupList]);
       
       // 稳定的分组切换函数
       const handleGroupChange = useCallback((group: string) => {
@@ -773,15 +700,10 @@ export default function Accounts() {
         if (defaultUrl && defaultUrl.trim() && nextType === 'auto') {
           // 延迟执行，确保状态更新完成
           setTimeout(() => {
-            const filteredData = pureGroup === '全部' 
-              ? (sortedData || [])
-              : pureGroup === '未分组'
-                ? (sortedData || []).filter((item: any) => 
-                    !stripOrdTags(metaMap[item.id]?.tags || []).some(t => readGroups().includes(t))
-                  )
-                : (sortedData || []).filter((item: any) => 
-                    stripOrdTags(metaMap[item.id]?.tags || []).includes(pureGroup)
-                  );
+            const filteredData =
+              pureGroup === '全部'
+                ? sortedData || []
+                : (sortedData || []).filter((item) => isAccountInNamedGroup(item.id, pureGroup));
             
             if (filteredData.length > 0) {
               // 找到第一个匹配的账号并打开
@@ -836,7 +758,7 @@ export default function Accounts() {
         }
         
         if (groupModalType === 'create') {
-          const groups = readGroups();
+          const groups = [...groupList];
           if (groups.includes(groupModalValue.trim())) {
             appMessage.warning('分组已存在！');
             return;
@@ -846,7 +768,7 @@ export default function Accounts() {
           // 移除不必要的状态更新，避免重新渲染
           appMessage.success('分组创建成功');
         } else if (groupModalType === 'rename') {
-          const groups = readGroups();
+          const groups = [...groupList];
           const index = groups.indexOf(currentGroupName);
           if (index !== -1) {
             const oldGroupName = currentGroupName;
@@ -977,41 +899,41 @@ export default function Accounts() {
       
       // 仅显示有成员的分组（保留“全部”“未分组”）
       const autoGroupsUsed = useMemo(() => {
-        const groups = readGroups();
         const counts: Record<string, number> = {};
-        (sortedData || []).forEach((item: any) => {
-          const tags = stripOrdTags(metaMap[item.id]?.tags || []);
-          groups.forEach(g => { if (tags.includes(g)) counts[g] = (counts[g] || 0) + 1; });
+        (sortedData || []).forEach((item) => {
+          getAccountTags(item.id).forEach((tag) => {
+            if (groupSet.has(tag)) {
+              counts[tag] = (counts[tag] || 0) + 1;
+            }
+          });
         });
-        return groups.filter(g => (counts[g] || 0) > 0);
-      }, [sortedData, metaMap, forceRefresh]);
+        return groupList.filter((g) => (counts[g] || 0) > 0);
+      }, [sortedData, getAccountTags, groupList, groupSet, forceRefresh]);
+
       const sysGroupsUsed = useMemo(() => {
-        const groups = readGroups();
         const counts: Record<string, number> = {};
-        (sysProfiles || []).forEach(p => {
-          const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
-          groups.forEach(g => { if (tags.includes(g)) counts[g] = (counts[g] || 0) + 1; });
+        (sysProfiles || []).forEach((profile) => {
+          const tags = (sysMeta[profile.directory]?.tags || []).filter((tag) => !isHiddenOrdTag(tag));
+          tags.forEach((tag) => {
+            if (groupSet.has(tag)) {
+              counts[tag] = (counts[tag] || 0) + 1;
+            }
+          });
         });
-        return groups.filter(g => (counts[g] || 0) > 0);
-      }, [sysProfiles, sysMeta, forceRefresh]);
+        return groupList.filter((g) => (counts[g] || 0) > 0);
+      }, [sysProfiles, sysMeta, groupList, groupSet, forceRefresh]);
       
       // 根据选中的分组过滤数据
       const filteredData = useMemo(() => {
-        if (selectedGroup === '全部') {
-          return sortedData || [];
-        } else if (selectedGroup === '未分组') {
-          return (sortedData || []).filter((item: any) => 
-            !stripOrdTags(metaMap[item.id]?.tags || []).some(t => readGroups().includes(t))
-          );
-        } else if (selectedGroup === '系统用户') {
+        if (selectedGroup === '系统用户') {
           // 系统用户不参与账号过滤，由右侧面板单独渲染
           return [] as any[];
-        } else {
-          return (sortedData || []).filter((item: any) => 
-            stripOrdTags(metaMap[item.id]?.tags || []).includes(selectedGroup)
-          );
         }
-      }, [selectedGroup, sortedData, metaMap]);
+        if (selectedGroup === '全部') {
+          return sortedData || [];
+        }
+        return (sortedData || []).filter((item) => isAccountInNamedGroup(item.id, selectedGroup));
+      }, [selectedGroup, sortedData, isAccountInNamedGroup]);
       
       // 计算总页数
       const totalPages = Math.ceil(filteredData.length / pageSize);
@@ -1054,7 +976,7 @@ export default function Accounts() {
         return () => { 
           el.removeEventListener('scroll', onScroll); 
         };
-      }, []);
+      }, [groupModalType, groupModalValue, appMessage, groupList, currentGroupName, writeGroups]);
 
       // 系统用户数据加载与状态轮询
       useEffect(() => {
@@ -1116,17 +1038,16 @@ export default function Accounts() {
         if (userType !== 'system') return sysProfiles;
         if (selectedGroup === '全部') return sysProfiles;
         if (selectedGroup === '未分组') {
-          const names = readGroups();
-          return (sysProfiles || []).filter(p => {
-            const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
-            return !tags.some(t => names.includes(t));
+          return (sysProfiles || []).filter((profile) => {
+            const tags = (sysMeta[profile.directory]?.tags || []).filter((tag) => !isHiddenOrdTag(tag));
+            return !tags.some((tag) => groupSet.has(tag));
           });
         }
-        return (sysProfiles || []).filter(p => {
-          const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
+        return (sysProfiles || []).filter((profile) => {
+          const tags = (sysMeta[profile.directory]?.tags || []).filter((tag) => !isHiddenOrdTag(tag));
           return tags.includes(selectedGroup);
         });
-      }, [userType, selectedGroup, sysProfiles, sysMeta]);
+      }, [userType, selectedGroup, sysProfiles, sysMeta, groupSet]);
       const sysTotal = sysFiltered.length;
       const sysTotalPages = Math.ceil(sysTotal / pageSize) || 1;
       const sysCurrentPageData = React.useMemo(() => {
@@ -1154,7 +1075,7 @@ export default function Accounts() {
 
       const onHeaderDrop = useCallback((from: string, to: string) => {
         if (!from || !to || from === to) return;
-        const arr = readGroups();
+        const arr = [...groupList];
         const iFrom = arr.indexOf(from);
         const iTo = arr.indexOf(to);
         if (iFrom === -1 || iTo === -1) return;
@@ -1162,7 +1083,7 @@ export default function Accounts() {
         arr.splice(iTo, 0, from);
         writeGroups(arr);
         setMetaMap((prev) => ({ ...prev }));
-      }, []);
+      }, [groupList, writeGroups]);
 
       const onToggleSelect = useCallback((id: number, checked: boolean) => {
         // 简单直接的状态更新
@@ -1208,29 +1129,37 @@ export default function Accounts() {
                 {(isCol ? '▸' : '▾') + ' ' + name + '（' + item.count + '）' + (isCol ? ' 👊' : ' 🖐️')}
               </div>
               <Space onClick={(ev) => ev.stopPropagation()}>
-                <Button size="small" onClick={() => {
-                  const ids = (sortedData || []).filter((a: any) => (name === '未分组' ? !stripOrdTags(metaMap[a.id]?.tags || []).some(t => readGroups().includes(t)) : stripOrdTags(metaMap[a.id]?.tags || []).includes(name))).map((a: any) => a.id);
-                  setSelectedRowKeys(prev => {
-                    const set = new Set(prev.map(Number));
-                  ids.forEach((id: number) => set.add(id));
-                    return Array.from(set);
-                  });
-                }}>本组全选</Button>
-                <Button size="small" onClick={() => {
-                  const ids = (sortedData || []).filter((a: any) => (name === '未分组' ? !stripOrdTags(metaMap[a.id]?.tags || []).some(t => readGroups().includes(t)) : stripOrdTags(metaMap[a.id]?.tags || []).includes(name))).map((a: any) => a.id);
-                  setSelectedRowKeys(prev => {
-                    const cur = new Set(prev.map(Number));
-                    const keep = prev.map(Number).filter(id => !ids.includes(id));
-                  const toggleAdd = ids.filter(id => !cur.has(id));
-                    return keep.concat(toggleAdd);
-                  });
-                }}>本组反选</Button>
-                <Button size="small" onClick={() => {
-                  const ids = (sortedData || []).filter((a: any) => (name === '未分组' ? !stripOrdTags(metaMap[a.id]?.tags || []).some(t => readGroups().includes(t)) : stripOrdTags(metaMap[a.id]?.tags || []).includes(name))).map((a: any) => a.id);
-                  setSelectedRowKeys(prev => 
-                    prev.map(Number).filter(id => !ids.includes(id))
-                  );
-                }}>清除选择</Button>
+                <Button
+                  size="small"
+                  onClick={() =>
+                    updateSelectionByGroup(name, (ids, prev) => [...prev, ...ids])
+                  }
+                >
+                  本组全选
+                </Button>
+                <Button
+                  size="small"
+                  onClick={() =>
+                    updateSelectionByGroup(name, (ids, prev) => {
+                      const current = new Set(prev);
+                      const keep = prev.filter((id) => !ids.includes(id));
+                      const toggleAdd = ids.filter((id) => !current.has(id));
+                      return [...keep, ...toggleAdd];
+                    })
+                  }
+                >
+                  本组反选
+                </Button>
+                <Button
+                  size="small"
+                  onClick={() =>
+                    updateSelectionByGroup(name, (ids, prev) =>
+                      prev.filter((id) => !ids.includes(id)),
+                    )
+                  }
+                >
+                  清除选择
+                </Button>
               </Space>
             </div>
           );
@@ -1318,11 +1247,9 @@ export default function Accounts() {
                   {(provided, snapshot) => (
                     <div ref={provided.innerRef} {...provided.droppableProps} style={{ display: collapseAuto ? 'none' : 'block' }}>
                       {(['全部', ...autoGroupsUsed, '未分组']).map((group, index) => {
-                const count = group === '全部' 
+                const count = group === '全部'
                   ? (sortedData || []).length
-                  : group === '未分组'
-                            ? (sortedData || []).filter((item: any) => !stripOrdTags(metaMap[item.id]?.tags || []).some(t => readGroups().includes(t))).length
-                            : (sortedData || []).filter((item: any) => stripOrdTags(metaMap[item.id]?.tags || []).includes(group)).length;
+                  : getGroupMemberCount(group);
                         const isDraggable = group !== '全部' && group !== '未分组';
                         const key = `auto#${group}`;
                         const itemBody = (
@@ -1354,7 +1281,7 @@ export default function Accounts() {
                                         title: '确认删除',
                                         content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
                                         onOk: async () => {
-                                          const groups = readGroups();
+                                          const groups = [...groupList];
                                           const index = groups.indexOf(group);
                                           if (index !== -1) {
                                             groups.splice(index, 1);
@@ -1427,8 +1354,7 @@ export default function Accounts() {
               <DragDropContext onDragEnd={(result: any) => {
                 const { destination, source } = result;
                 if (!destination || destination.index === source.index) return;
-                const groups = readGroups();
-                const arr = Array.from(groups);
+                const arr = [...groupList];
                 const moved = arr.splice(source.index, 1);
                 arr.splice(destination.index, 0, moved[0]);
                 writeGroups(arr);
@@ -1444,8 +1370,7 @@ export default function Accounts() {
                           : group === '未分组'
                             ? (sysProfiles || []).filter((p) => {
                                 const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
-                                const names = readGroups();
-                                return !tags.some(t => names.includes(t));
+                                return !tags.some((t) => groupSet.has(t));
                               }).length
                             : (sysProfiles || []).filter((p) => {
                                 const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
@@ -1476,7 +1401,7 @@ export default function Accounts() {
                                             title: '确认删除',
                                             content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
                                             onOk: async () => {
-                                              const groups = readGroups();
+                                              const groups = [...groupList];
                                               const index = groups.indexOf(group);
                                               if (index !== -1) {
                                                 groups.splice(index, 1);
@@ -1915,6 +1840,7 @@ export default function Accounts() {
                   <NativeNoteEditor
                     id={item.directory}
                     value={sysMeta[item.directory]?.note || ''}
+                    onEditingChange={handleNoteEditingChange}
                     onSave={async (val) => {
                       try {
                         await IPC.send('setSystemProfileMeta', { 
@@ -2023,7 +1949,7 @@ export default function Accounts() {
                 <Input value={quickGroupName} onChange={(e) => setQuickGroupName(e.target.value)} placeholder={'输入新分组名称'} onPressEnter={async () => {
                   const name = (quickGroupName || '').trim();
                   if (!name) { appMessage.warning('请输入分组名称'); return; }
-                  const groups = readGroups();
+                  const groups = [...groupList];
                   if (groups.includes(name)) { appMessage.warning('分组已存在'); return; }
                   groups.push(name);
                   writeGroups(groups);
@@ -2034,7 +1960,7 @@ export default function Accounts() {
                 <Button type="primary" onClick={async () => {
                   const name = (quickGroupName || '').trim();
                   if (!name) { appMessage.warning('请输入分组名称'); return; }
-                  const groups = readGroups();
+                  const groups = [...groupList];
                   if (groups.includes(name)) { appMessage.warning('分组已存在'); return; }
                   groups.push(name);
                   writeGroups(groups);
@@ -2142,7 +2068,22 @@ export default function Accounts() {
         </div>
       );
     };
-  }, [groupedRows, isCompact, collapsed, sortedData, metaMap, selectedRowKeys, userType]);
+  }, [
+    groupedRows,
+    isCompact,
+    collapsed,
+    sortedData,
+    metaMap,
+    selectedRowKeys,
+    userType,
+    groupList,
+    groupSet,
+    writeGroups,
+    getGroupMemberCount,
+    isAccountInNamedGroup,
+    getAccountTags,
+    updateSelectionByGroup,
+  ]);
 
   // 当前选中账号的可删除标签（去隐藏）
   const selectedRemovableTags = useMemo(() => {
@@ -2624,24 +2565,8 @@ export default function Accounts() {
            prevProps.rec.twoFactorCode === nextProps.rec.twoFactorCode;
   });
 
-  const CombinedStatusTag = React.memo(function CombinedStatusTag({ id, status }: { id: number, status: keyof typeof statusColors }) {
-    const opened = !!openMap[id];
-    const text = `${statusText[status] || status} · ${opened ? '✅已打开✅' : '未打开'}`;
-    let cls = 'status-tag status-default';
-    if (status === 'success' && opened) cls = 'status-tag status-success-open';
-    else if (status === 'success' && !opened) cls = 'status-tag status-success';
-    else if (status === 'error') cls = 'status-tag status-error';
-    else if (status === 'running') cls = 'status-tag status-running';
-    else if (status === 'waiting_for_action') cls = 'status-tag status-waiting';
-    return <span className={cls} title={'账号运行状态'}>{text}</span>;
-  }, (prevProps, nextProps) => {
-    return prevProps.id === nextProps.id && 
-           prevProps.status === nextProps.status &&
-           openMap[prevProps.id] === openMap[nextProps.id];
-  });
-
   // 分组标签列表 - 每次都重新读取以确保最新数据
-  const groupTagsCache = readGroups();
+  const groupTagsCache = groupList;
   
   // 缓存标签样式，避免重复计算
   const tagStyleCache = useMemo(() => {
@@ -2872,7 +2797,11 @@ export default function Accounts() {
             <BaseInfo rec={rec} />
           </Space>
           <div style={{ flexShrink: 0, minWidth: 'fit-content' }}>
-            <CombinedStatusTag id={rec.id} status={rec.status} />
+            <CombinedStatusTag
+              status={rec.status}
+              label={statusText[rec.status]}
+              opened={!!openMap[rec.id]}
+            />
           </div>
         </Flex>
 
@@ -2885,6 +2814,7 @@ export default function Accounts() {
               <NativeNoteEditor
                 id={rec.id}
                 value={meta.note || ''}
+                onEditingChange={handleNoteEditingChange}
                 onSave={async (val) => {
                   try {
                     await IPC.send('setAccountMeta', { 
@@ -2932,6 +2862,7 @@ export default function Accounts() {
             <NativeNoteEditor
               id={rec.id}
               value={meta.note || ''}
+              onEditingChange={handleNoteEditingChange}
               onSave={async (val) => {
                 try {
                   await IPC.send('setAccountMeta', { 
@@ -2955,7 +2886,11 @@ export default function Accounts() {
           </Space>
 
           <Space size={0} style={{ flexShrink: 0, minWidth: 'fit-content' }}>
-            <CombinedStatusTag {...rec} />
+            <CombinedStatusTag
+              status={rec.status}
+              label={statusText[rec.status]}
+              opened={!!openMap[rec.id]}
+            />
             <OpenBrowserButton id={rec.id} groupName={(rec as any).__rowKey ? String((rec as any).__rowKey).split('#')[1] : undefined} />
             <CloseBrowserButton id={rec.id} />
             <RowActions id={rec.id} />
@@ -2977,25 +2912,20 @@ export default function Accounts() {
             count={rec.count}
             collapsed={isCol}
             onToggleCollapse={(n, col) => { const next = { ...collapsed, [n]: !col }; saveCollapse(next); }}
-            onSelectAll={(n) => {
-              const ids = (filteredData || []).filter((a: any) => (n === '未分组' ? !stripOrdTags(metaMap[a.id]?.tags || []).some(t => readGroups().includes(t)) : stripOrdTags(metaMap[a.id]?.tags || []).includes(n))).map((a: any) => a.id);
-              const set = new Set(selectedRowKeys.map(Number));
-              ids.forEach((id: number) => set.add(id));
-              setSelectedRowKeys(Array.from(set));
-            }}
-            onInvert={(n) => {
-              const ids = (filteredData || []).filter((a: any) => (n === '未分组' ? !stripOrdTags(metaMap[a.id]?.tags || []).some(t => readGroups().includes(t)) : stripOrdTags(metaMap[a.id]?.tags || []).includes(n))).map((a: any) => a.id);
-              const cur = new Set(selectedRowKeys.map(Number));
-              const keep = selectedRowKeys.map(Number).filter(id => !ids.includes(id));
-              const toggleAdd = ids.filter(id => !cur.has(id));
-              setSelectedRowKeys(keep.concat(toggleAdd));
-            }}
-            onClear={(n) => {
-              const ids = (filteredData || []).filter((a: any) => (n === '未分组' ? !stripOrdTags(metaMap[a.id]?.tags || []).some(t => readGroups().includes(t)) : stripOrdTags(metaMap[a.id]?.tags || []).includes(n))).map((a: any) => a.id);
-              setSelectedRowKeys(selectedRowKeys.map(Number).filter(id => !ids.includes(id)));
-            }}
+            onSelectAll={(n) => updateSelectionByGroup(n, (ids, prev) => [...prev, ...ids])}
+            onInvert={(n) =>
+              updateSelectionByGroup(n, (ids, prev) => {
+                const current = new Set(prev);
+                const keep = prev.filter((id) => !ids.includes(id));
+                const toggleAdd = ids.filter((id) => !current.has(id));
+                return [...keep, ...toggleAdd];
+              })
+            }
+            onClear={(n) =>
+              updateSelectionByGroup(n, (ids, prev) => prev.filter((id) => !ids.includes(id)))
+            }
             onHeaderDrop={(from, to) => {
-              const arr = readGroups();
+              const arr = [...groupList];
               const iFrom = arr.indexOf(from);
               const iTo = arr.indexOf(to);
               if (iFrom === -1 || iTo === -1) return;

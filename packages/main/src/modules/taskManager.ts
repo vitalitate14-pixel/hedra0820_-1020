@@ -2,7 +2,7 @@ import { renderLog } from '@main/helpers/LogsHelper';
 import { db } from '@main/db/DBServer';
 import { AccountStatusEnum } from '@main/db/types';
 import { Account } from '@main/db/entity';
-import { sample, uniqBy, isEqual } from 'lodash';
+import { sample, uniqBy } from 'lodash';
 import { loginWithGoogle } from './LoginWIthGoogle';
 import { killChromeBrowserByWindowname } from '@main/helpers/browserKillHelper';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
@@ -10,11 +10,6 @@ import { IPC } from '@main/IPC';
 import { BrowserSession } from '@main/modules/LoginCommon';
 import { loginWithEmail } from './LoginWithEmail';
 import { spawnFallbackOpen, isPidAlive } from '@main/helpers/chromeOperator';
-
-let oldUpdate: Array<{
-  id: number;
-  status: AccountStatusEnum;
-}> = [];
 
 export class TaskManager {
   private accountMap: Map<
@@ -28,6 +23,10 @@ export class TaskManager {
       type: 'google' | 'email';
     }
   > = new Map();
+
+  private lastSyncedStatuses: Map<Account['id'], AccountStatusEnum> = new Map();
+
+  private disposingIds: Set<Account['id']> = new Set();
 
   private simpleAccountMap: Map<
     Account['id'],
@@ -59,12 +58,15 @@ export class TaskManager {
           status: AccountStatusEnum.WAITING,
         })),
       );
+      accounts.forEach((account) =>
+        this.lastSyncedStatuses.set(account.id, AccountStatusEnum.WAITING),
+      );
 
       // 如果 accounts 存在就关闭下
       for (const account of accounts) {
         const accountInfo = this.accountMap.get(account.id);
         if (accountInfo) {
-          accountInfo.browserSession?.closeBrowser();
+          await this.disposeAccount(account.id);
         }
 
         const getMaxOrder = Array.from(this.accountMap.values()).reduce((max, accountInfo) => {
@@ -86,21 +88,17 @@ export class TaskManager {
     }
   }
 
+  private removeAccountFromMap(id: number) {
+    this.accountMap.delete(id);
+    this.lastSyncedStatuses.delete(id);
+  }
+
   /**
    * 根据数组中的ID停止任务
    * @param ids 账号ID数组
    */
-  public stopTaskByAccountIds(ids: number[]) {
-    for (const id of ids) {
-      const accountInfo = this.accountMap.get(id);
-      if (accountInfo) {
-        accountInfo.browserSession?.closeBrowser();
-        accountInfo.browserSession?.process.kill('SIGKILL');
-        accountInfo.browserSession?.process.kill('SIGTERM');
-        killChromeBrowserByWindowname(btoa(accountInfo.account.email).replace(/=/g, ''));
-        this.accountMap.delete(id);
-      }
-    }
+  public async stopTaskByAccountIds(ids: number[]) {
+    await Promise.all(ids.map((id) => this.disposeAccount(id)));
   }
 
   /**
@@ -134,7 +132,7 @@ export class TaskManager {
       .map((account) => account.account.id);
 
     for (const id of successAccountIds) {
-      this.accountMap.delete(id);
+      this.removeAccountFromMap(id);
     }
   }
 
@@ -148,28 +146,19 @@ export class TaskManager {
 
       for (const accountInfo of accountsInfo) {
         if (accountInfo.status === AccountStatusEnum.RUNNING) {
-          accountInfo.browserSession?.closeBrowser();
-          accountInfo.browserSession?.process.kill('SIGKILL');
-          accountInfo.browserSession?.process.kill('SIGTERM');
-          killChromeBrowserByWindowname(btoa(accountInfo.account.email).replace(/=/g, ''));
-          this.accountMap.delete(accountInfo.account.id);
-          db.Account.updateAccount(accountInfo.account.id, {
-            status: AccountStatusEnum.ERROR,
-            logs: '运行中账号被清理',
+          await this.disposeAccount(accountInfo.account.id, {
+            markStatus: {
+              status: AccountStatusEnum.ERROR,
+              logs: '运行中账号被清理',
+            },
           });
-        } else if (accountInfo.status === AccountStatusEnum.WAITING) {
-          this.accountMap.delete(accountInfo.account.id);
-        } else if (accountInfo.status === AccountStatusEnum.ERROR) {
-          this.accountMap.delete(accountInfo.account.id);
-        } else if (accountInfo.status === AccountStatusEnum.SUCCESS) {
-          this.accountMap.delete(accountInfo.account.id);
+          continue;
         }
 
         if (isCompalateCleanUp) {
-          console.log('关闭浏览器');
-          killChromeBrowserByWindowname(btoa(accountInfo.account.email).replace(/=/g, ''));
-          accountInfo.browserSession?.closeBrowser();
-          accountInfo.browserSession?.process.kill('SIGTERM');
+          await this.disposeAccount(accountInfo.account.id);
+        } else {
+          this.removeAccountFromMap(accountInfo.account.id);
         }
       }
     } catch (error) {
@@ -287,13 +276,11 @@ export class TaskManager {
       status: AccountStatusEnum.RUNNING,
     });
 
-    let closeBrowserFn = () => {};
-
     try {
       console.log(type);
       
       const browserSession = await (type === 'google' ? loginWithGoogle : loginWithEmail)(account, {
-        onWaitingForActions: () => {
+        onWaitingForActions: async () => {
           const accountInfo = this.accountMap.get(account.id);
           if (!accountInfo) {
             return;
@@ -302,11 +289,12 @@ export class TaskManager {
             ...accountInfo,
             status: AccountStatusEnum.WAITING_FOR_ACTION,
           });
-          db.Account.updateAccount(account.id, {
+          await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.WAITING_FOR_ACTION,
           });
+          this.lastSyncedStatuses.set(account.id, AccountStatusEnum.WAITING_FOR_ACTION);
         },
-        onSuccess: () => {
+        onSuccess: async () => {
           const accountInfo = this.accountMap.get(account.id);
           if (!accountInfo) {
             return;
@@ -315,12 +303,13 @@ export class TaskManager {
             ...accountInfo,
             status: AccountStatusEnum.SUCCESS,
           });
-          db.Account.updateAccount(account.id, {
+          await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.SUCCESS,
             lastLoginTimestamp: Date.now(),
           });
+          this.lastSyncedStatuses.set(account.id, AccountStatusEnum.SUCCESS);
         },
-        onError: (error) => {
+        onError: async (error) => {
           const accountInfo = this.accountMap.get(account.id);
           if (!accountInfo) {
             return;
@@ -329,17 +318,16 @@ export class TaskManager {
             ...accountInfo,
             status: AccountStatusEnum.ERROR,
           });
-          db.Account.updateAccount(account.id, {
+          await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.ERROR,
             logs: error instanceof Error ? error.message : String(error),
           });
+          this.lastSyncedStatuses.set(account.id, AccountStatusEnum.ERROR);
         },
         onFileDownloaded: (_filePath) => {
           // 下载历史功能已移除
         },
       });
-
-      closeBrowserFn = browserSession.closeBrowser;
 
       // 更新下账号
       const accountInfo = this.accountMap.get(account.id);
@@ -353,26 +341,26 @@ export class TaskManager {
     } catch (error) {
       renderLog(`账号 ${account.email} 执行失败: ${error}`, 'error');
 
-      // 关闭浏览器
-      try {
-        closeBrowserFn();
-      } catch (error) {}
+      await this.disposeAccount(account.id, { keepInMap: true });
 
-      // 更新数据库状态
-      try {
-        const accountInfo = this.accountMap.get(account.id);
-        if (accountInfo) {
-          this.accountMap.set(account.id, {
-            ...accountInfo,
-            status: AccountStatusEnum.ERROR,
-          });
+      const accountInfoAfterFail = this.accountMap.get(account.id);
+      if (accountInfoAfterFail) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        this.accountMap.set(account.id, {
+          ...accountInfoAfterFail,
+          status: AccountStatusEnum.ERROR,
+          browserSession: undefined,
+        });
+
+        try {
           await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.ERROR,
-            logs: error instanceof Error ? error.message : String(error),
+            logs: errorMessage,
           });
+          this.lastSyncedStatuses.set(account.id, AccountStatusEnum.ERROR);
+        } catch (dbError) {
+          renderLog(`更新账号错误状态失败: ${dbError}`, 'error');
         }
-      } catch (dbError) {
-        renderLog(`更新账号错误状态失败: ${dbError}`, 'error');
       }
     }
   }
@@ -399,15 +387,95 @@ export class TaskManager {
         });
       });
 
-      if (needUpdateInfo.length > 0) {
-        if (isEqual(needUpdateInfo, oldUpdate)) {
-          return;
-        }
-        oldUpdate = needUpdateInfo;
-        await db.Account.updateAccountsInBulk(needUpdateInfo);
+      const diff = needUpdateInfo.filter(({ id, status }) => {
+        return this.lastSyncedStatuses.get(id) !== status;
+      });
+
+      if (diff.length === 0) {
+        return;
       }
+
+      await db.Account.updateAccountsInBulk(diff);
+      diff.forEach(({ id, status }) => this.lastSyncedStatuses.set(id, status));
     } catch (error) {
       renderLog(`更新账号状态时出错: ${error}`, 'error');
+    }
+  }
+
+  private async disposeAccount(
+    id: number,
+    options?: {
+      keepInMap?: boolean;
+      markStatus?: { status: AccountStatusEnum; logs?: string };
+      killWindow?: boolean;
+    },
+  ) {
+    const accountInfo = this.accountMap.get(id);
+    if (!accountInfo) {
+      return;
+    }
+    if (this.disposingIds.has(id)) {
+      return;
+    }
+
+    this.disposingIds.add(id);
+    try {
+      await this.closeBrowserForAccount(accountInfo, options?.killWindow ?? true);
+
+      if (options?.keepInMap) {
+        accountInfo.browserSession = undefined;
+      } else {
+        this.removeAccountFromMap(id);
+      }
+
+      if (options?.markStatus) {
+        try {
+          await db.Account.updateAccount(id, {
+            status: options.markStatus.status,
+            ...(options.markStatus.logs ? { logs: options.markStatus.logs } : {}),
+          });
+          if (options.keepInMap) {
+            this.lastSyncedStatuses.set(id, options.markStatus.status);
+          } else {
+            this.lastSyncedStatuses.delete(id);
+          }
+        } catch (error) {
+          renderLog(`更新账号 ${accountInfo.account.email} 状态失败: ${error}`, 'error');
+        }
+      }
+    } finally {
+      this.disposingIds.delete(id);
+    }
+  }
+
+  private async closeBrowserForAccount(
+    accountInfo: {
+      account: Account;
+      browserSession?: BrowserSession;
+    },
+    killWindow: boolean,
+  ) {
+    const { browserSession, account } = accountInfo;
+
+    if (browserSession) {
+      try {
+        await browserSession.closeBrowser();
+      } catch (error) {
+        renderLog(`关闭账号 ${account.email} 浏览器失败: ${error}`, 'warn');
+      }
+      try {
+        browserSession.process?.kill('SIGKILL');
+      } catch {}
+      try {
+        browserSession.process?.kill('SIGTERM');
+      } catch {}
+      accountInfo.browserSession = undefined;
+    }
+
+    if (killWindow) {
+      try {
+        killChromeBrowserByWindowname(btoa(account.email).replace(/=/g, ''));
+      } catch {}
     }
   }
 

@@ -3570,17 +3570,8 @@ export default function Accounts() {
                 >
                   导入配置
                 </Button>
-              </Space>
-            <Space wrap align="center">
-              <Space>
-                <span>运行开关：</span>
-                <Switch checked={settings?.runFlag} onChange={(checked) => { window.db.Settings.updateRunFlag(checked).then(() => mutateSettings()); }} />
-              </Space>
-              <Search placeholder="搜索邮箱/状态/信息/标签/备注" allowClear enterButton prefix={<SearchOutlined />}
-                onSearch={(v) => setSearchText(v)} onChange={(e) => setSearchText(e.target.value)}
-                style={{ width: 360 }} />
-              <Space size="small">
                 <Button
+                  size="small"
                   disabled={!hasSelection}
                   onClick={async () => {
                     const ids = selectedRowKeys.map(Number);
@@ -3593,6 +3584,7 @@ export default function Accounts() {
                   批量下发书签
                 </Button>
                 <Button
+                  size="small"
                   disabled={!hasSelection}
                   onClick={async () => {
                     const ids = selectedRowKeys.map(Number);
@@ -3604,7 +3596,15 @@ export default function Accounts() {
                   批量编辑标签
                 </Button>
               </Space>
-            </Space>
+              <Space wrap align="center">
+                <Space>
+                  <span>运行开关：</span>
+                  <Switch checked={settings?.runFlag} onChange={(checked) => { window.db.Settings.updateRunFlag(checked).then(() => mutateSettings()); }} />
+                </Space>
+                <Search placeholder="搜索邮箱/状态/信息/标签/备注" allowClear enterButton prefix={<SearchOutlined />}
+                  onSearch={(v) => setSearchText(v)} onChange={(e) => setSearchText(e.target.value)}
+                  style={{ width: 360 }} />
+              </Space>
             </Space>
 
             {/* 第2行 */}
@@ -3666,10 +3666,9 @@ export default function Accounts() {
                 }}
               >
                 <Icon icon="mdi:play-circle-outline" width={26} height={26} style={{ color: 'var(--color-primary)' }} />
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <Tooltip title="选择账号后点击对应任务">
                   <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>批量运行</span>
-                  <span style={{ fontSize: 12, color: 'var(--text-subtle)' }}>选择账号后点击对应任务</span>
-                </div>
+                </Tooltip>
                 <Space size={8} wrap>
                   {ROW_RUN_ORDER.map((type) => {
                     const config = RUN_CONFIG[type];
@@ -3692,32 +3691,6 @@ export default function Accounts() {
                   })}
                 </Space>
               </div>
-              <Divider type="vertical" style={{ height: 32 }} />
-              <Space size="small">
-                <Button
-                  disabled={!hasSelection}
-                  onClick={async () => {
-                    const ids = selectedRowKeys.map(Number);
-                    if (!ids.length) return msg.warning('请先勾选账号');
-                    const r: any = await IPC.send('applyBookmarksToIds', ids);
-                    if (r?.ok) msg.success(`书签下发：成功 ${r.updated || 0}/${r.total || ids.length}` + (r.locked?.length ? `，锁定 ${r.locked.length}` : ''));
-                    else msg.error(r?.error || '下发失败');
-                  }}
-                >
-                  批量下发书签
-                </Button>
-                <Button
-                  disabled={!hasSelection}
-                  onClick={async () => {
-                    const ids = selectedRowKeys.map(Number);
-                    if (!ids.length) return msg.warning('请先勾选账号');
-                    await loadCandidateTags();
-                    setBatchOpen(true);
-                  }}
-                >
-                  批量编辑标签
-                </Button>
-              </Space>
             </Space>
           </Space>
         </div>

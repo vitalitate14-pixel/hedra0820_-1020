@@ -33,6 +33,54 @@ const statusColors = { waiting: 'default', running: 'processing', waiting_for_ac
 const statusText = { waiting: '等待中', running: '运行中', waiting_for_action: '等待操作', error: '错误', success: '成功' } as const;
 const DEFAULT_PAGE_SIZES = [10, 20, 45, 80, 100, 200];
 const MAX_PAGE_SIZE = 500;
+const PAGE_SIZE_STORAGE_KEY = '__PAGE_SIZE__';
+
+const heygenIconUrl = new URL('../../assets/icons/heygen.ico', import.meta.url).href;
+const flowIconUrl = new URL('../../assets/icons/Flow.ico', import.meta.url).href;
+const hedraIconUrl = new URL('../../assets/icons/hedra.ico', import.meta.url).href;
+type RunIconSource =
+  | { type: 'iconify'; name: string }
+  | { type: 'image'; src: string; alt: string };
+const RUN_CONFIG = {
+  heygen: {
+    label: 'HeyGen - 谷歌登录',
+    shortLabel: 'HG',
+    tooltip: '运行(HG) - HeyGen 注册（使用 Google 账号）',
+    icon: { type: 'image', src: heygenIconUrl, alt: 'HeyGen' } as RunIconSource,
+  },
+  flow: {
+    label: 'Flow - 谷歌登录',
+    shortLabel: 'FL',
+    tooltip: '运行(FL) - Flow 自动登录（使用 Google 账号）',
+    icon: { type: 'image', src: flowIconUrl, alt: 'Flow' } as RunIconSource,
+  },
+  gmail: {
+    label: '仅登陆邮箱',
+    shortLabel: 'GM',
+    tooltip: '运行(GM) - 仅登录Gmail邮箱（不注册Hedra）',
+    icon: { type: 'image', src: 'https://cdn.simpleicons.org/gmail/EA4335', alt: 'Gmail' } as RunIconSource,
+  },
+  google: {
+    label: 'Hedra - 谷歌登录',
+    shortLabel: 'G',
+    tooltip: '运行(G) - Hedra 谷歌账号登录',
+    icon: { type: 'image', src: 'https://www.hedra.com/apple-touch-icon.png', alt: 'Hedra' } as RunIconSource,
+  },
+  email: {
+    label: 'Hedra - 子邮箱登录',
+    shortLabel: 'M',
+    tooltip: '运行(M) - Hedra 子邮箱注册或者其他邮箱注册',
+    icon: { type: 'image', src: hedraIconUrl, alt: 'Hedra' } as RunIconSource,
+  },
+} as const;
+type RunType = keyof typeof RUN_CONFIG;
+const ROW_RUN_ORDER: RunType[] = ['heygen', 'flow', 'gmail', 'google', 'email'];
+const renderRunIcon = (icon: RunIconSource, size: number) => {
+  if (icon.type === 'iconify') {
+    return <Icon icon={icon.name} width={size} height={size} />;
+  }
+  return <img src={icon.src} alt={icon.alt} style={{ width: size, height: size, objectFit: 'contain' }} />;
+};
 interface AccountData {
   id: number;
   email: string;
@@ -208,6 +256,7 @@ export default function Accounts() {
   // 创建代理的setSelectedRowKeys，所有原始调用都将使用滚动位置保持
   const setSelectedRowKeys = setSelectedRowKeysWithScrollPreserve;
   const selectedRowKeys = selectedRowKeysState;
+  const hasSelection = selectedRowKeys.length > 0;
 
   // 监听selectedRowKeys变化，在分组模式下保持滚动位置
   useEffect(() => {
@@ -535,12 +584,49 @@ export default function Accounts() {
         if (!Number.isFinite(fromSettings) || fromSettings <= 0) return fallback;
         return Math.min(Math.max(1, Math.floor(fromSettings)), MAX_PAGE_SIZE);
       }, [defaultPageSize]);
-      const [pageSize, setPageSize] = useState(computedDefaultPageSize);
+      const readStoredPageSize = () => {
+        try {
+          const raw = localStorage.getItem(PAGE_SIZE_STORAGE_KEY);
+          if (!raw) return null;
+          const parsed = parseInt(raw, 10);
+          if (!Number.isFinite(parsed) || parsed <= 0) return null;
+          return Math.min(Math.max(1, parsed), MAX_PAGE_SIZE);
+        } catch {
+          return null;
+        }
+      };
+      const [pageSize, setPageSize] = useState(() => {
+        const stored = readStoredPageSize();
+        return stored ?? computedDefaultPageSize;
+      });
+      const [isPageSizeCustomized, setIsPageSizeCustomized] = useState(() => {
+        const stored = readStoredPageSize();
+        return stored != null && stored !== computedDefaultPageSize;
+      });
       const [customPageSize, setCustomPageSize] = useState<number | null>(null);
       useEffect(() => {
-        setPageSize(computedDefaultPageSize);
-        setCurrentPage(0);
-      }, [computedDefaultPageSize]);
+        if (isPageSizeCustomized) return;
+        setPageSize((prev) => {
+          if (prev === computedDefaultPageSize) {
+            return prev;
+          }
+          setCurrentPage(0);
+          return computedDefaultPageSize;
+        });
+      }, [computedDefaultPageSize, isPageSizeCustomized]);
+      useEffect(() => {
+        if (isPageSizeCustomized) {
+          try { localStorage.setItem(PAGE_SIZE_STORAGE_KEY, pageSize.toString()); } catch {}
+        } else {
+          try { localStorage.removeItem(PAGE_SIZE_STORAGE_KEY); } catch {}
+        }
+      }, [pageSize, isPageSizeCustomized]);
+      useEffect(() => {
+        if (!isPageSizeCustomized) return;
+        if (pageSize === computedDefaultPageSize) {
+          setIsPageSizeCustomized(false);
+        }
+      }, [isPageSizeCustomized, pageSize, computedDefaultPageSize]);
 
       const pageSizeOptions = useMemo(() => {
         const set = new Set<number>(DEFAULT_PAGE_SIZES);
@@ -564,9 +650,10 @@ export default function Accounts() {
           appMessage.info(`每页最多支持 ${MAX_PAGE_SIZE} 条，已自动调整至 ${limited} 条`);
         }
         setPageSize(limited);
+        setIsPageSizeCustomized(limited !== computedDefaultPageSize);
         setCurrentPage(0);
         setCustomPageSize(null);
-      }, [customPageSize, appMessage, setCurrentPage]);
+      }, [customPageSize, appMessage, setCurrentPage, computedDefaultPageSize]);
       const handleCustomPageKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
         if (event.key === 'Enter') {
           event.preventDefault();
@@ -1482,7 +1569,11 @@ export default function Accounts() {
                   <span className={"fs-12 text-muted"}>每页显示：</span>
                   <Select
                     value={pageSize}
-                    onChange={(value) => { setPageSize(value); setCurrentPage(0); }}
+                    onChange={(value) => {
+                      setPageSize(value);
+                      setCurrentPage(0);
+                      setIsPageSizeCustomized(value !== computedDefaultPageSize);
+                    }}
                     style={{ width: 96 }}
                     size="small"
                     options={pageSizeOptions}
@@ -2422,7 +2513,10 @@ export default function Accounts() {
 
 
   // 运行
-  async function runAccountsByIDs(type: 'google' | 'email' | 'gmail', ids?: number[]) {
+  async function runAccountsByIDs(
+    type: RunType,
+    ids?: number[],
+  ) {
     const accountIDs = ids && ids.length ? ids : selectedRowKeys.map(Number);
     if (!accountIDs.length) return;
     setIsWaitToRun(true); setTimeout(() => setIsWaitToRun(false), 3000);
@@ -2439,6 +2533,29 @@ export default function Accounts() {
       IPC.send('runAccountsByIDs', accountIDs, type);
     }
   }
+  const runMenuItems = useMemo(() => (
+    (Object.entries(RUN_CONFIG) as Array<[RunType, typeof RUN_CONFIG[RunType]]>).map(([key, config]) => ({
+      key,
+      icon: renderRunIcon(config.icon, 18),
+      label: config.label,
+      disabled: !settings?.runFlag || !hasSelection,
+    }))
+  ), [hasSelection, settings?.runFlag]);
+
+  const handleRunMenuClick = useCallback(async ({ key }: any) => {
+    if (!hasSelection) {
+      msg.warning('请先勾选账号');
+      return;
+    }
+    if (!settings?.runFlag) {
+      msg.warning('请先开启运行开关');
+      return;
+    }
+    const runType = key as RunType;
+    await runAccountsByIDs(runType);
+    await silentRefreshOpenStates();
+    setTimeout(() => { silentRefreshOpenStates(); }, 1200);
+  }, [hasSelection, settings?.runFlag, msg, runAccountsByIDs, silentRefreshOpenStates]);
 
   // 删除（连配置）
   const handleDeleteSelected = () => {
@@ -2750,49 +2867,28 @@ export default function Accounts() {
   const RowActions = React.memo(function RowActions({ id }: { id: number }) {
     return (
       <Space size={4}>
-        <Tooltip title="运行(GM) - 仅登录Gmail邮箱（不注册Hedra）">
-          <Button
-            size="small"
-            type="text"
-            className="btn-plain btn-char"
-            onMouseDown={(e) => { e.stopPropagation(); }}
-            onClick={async (e) => {
-              e.stopPropagation();
-              await runAccountsByIDs('gmail', [id]);
-              await silentRefreshOpenStates();
-              setTimeout(silentRefreshOpenStates, 1200);
-            }}
-          >GM</Button>
-        </Tooltip>
-        <Tooltip title="运行(G) - Hedra Google 登录">
-          <Button
-            size="small"
-            type="text"
-            className="btn-plain btn-char"
-            onMouseDown={(e) => { e.stopPropagation(); }}
-            onClick={async (e) => {
-              e.stopPropagation();
-              await runAccountsByIDs('google', [id]);
-              await silentRefreshOpenStates();
-              setTimeout(silentRefreshOpenStates, 1200);
-            }}
-          >G</Button>
-        </Tooltip>
-        <Tooltip title="运行(M) - Hedra 子邮箱注册或者其他邮箱注册">
-          <Button
-            size="small"
-            type="text"
-            className="btn-plain btn-char"
-            onMouseDown={(e) => { e.stopPropagation(); }}
-            onClick={async (e) => {
-              e.stopPropagation();
-              await runAccountsByIDs('email', [id]);
-              await silentRefreshOpenStates();
-              setTimeout(silentRefreshOpenStates, 1200);
-            }}
-          >M</Button>
-        </Tooltip>
-        {/* 书签下发已移除 */}
+        {ROW_RUN_ORDER.map((type) => {
+          const config = RUN_CONFIG[type];
+          return (
+            <Tooltip key={type} title={config.tooltip}>
+              <Button
+                size="small"
+                type="text"
+                className="btn-plain btn-char"
+                onMouseDown={(e) => { e.stopPropagation(); }}
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  await runAccountsByIDs(type, [id]);
+                  await silentRefreshOpenStates();
+                  setTimeout(silentRefreshOpenStates, 1200);
+                }}
+                style={{ minWidth: 28 }}
+              >
+                {config.shortLabel}
+              </Button>
+            </Tooltip>
+          );
+        })}
       </Space>
     );
   });
@@ -3499,75 +3595,92 @@ export default function Accounts() {
             </Space>
 
             {/* 第2行 */}
-            <Space wrap>
-              <Button onClick={onSelectAll}>全选</Button>
-              <Button onClick={onInvert}>反选</Button>
-              <Button onClick={onClear}>清空选择</Button>
-              <Button danger type="text" onClick={handleDeleteSelected}>删除所选</Button>
-              <Button type="primary" onClick={copySelectedTSV}>复制选中数据</Button>
-              <Divider type="vertical" />
-              <Button icon={<Icon icon="mdi:window-open" />} onClick={async () => {
-                const ids = selectedRowKeys.map(Number);
-                if (!ids.length) return msg.warning('请先勾选账号');
-                // 根据分组配置拼装 urlMap（统一策略）
-                const map = getGroupUrlMap();
-                const currentGroup = viewMode === 'group' ? getSelectedGroup() : '';
-                const urlMap = buildUrlMapByGroup(ids, currentGroup, map);
-                
-                const notRegistered = await IPC.send('openBrowsersByIds', ids, urlMap);
-                if (notRegistered.length) msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
-                // 在分组模式下使用静默刷新，保持位置状态
-                await silentRefreshOpenStates();
-                setTimeout(() => { silentRefreshOpenStates(); }, 800);
-              }}>打开选中</Button>
-              {/* 保留自动用户"关闭选中"，系统用户已无关闭功能 */}
-              {userType === 'auto' && (
-                <Button icon={<Icon icon="mdi:window-close" />} danger onClick={async () => {
-                  const ids = selectedRowKeys.map(Number);
-                  if (!ids.length) return msg.warning('请先勾选账号');
-                  await IPC.send('closeBrowsersByIds', ids);
-                  // 在分组模式下使用静默刷新，保持位置状态
-                  await silentRefreshOpenStates();
-                  setTimeout(() => { silentRefreshOpenStates(); }, 700);
-                }} disabled={selectedRowKeys.length === 0}>关闭选中</Button>
-              )}
-              <Button icon={<Icon icon="logos:google-gmail" />} loading={isWaitToRun} onClick={async () => {
-                const ids = selectedRowKeys.map(Number);
-                if (!ids.length) return msg.warning('请先勾选账号');
-                await runAccountsByIDs('gmail', ids);
-                await silentRefreshOpenStates();
-                setTimeout(() => { silentRefreshOpenStates(); }, 1200);
-              }} disabled={!settings?.runFlag || selectedRowKeys.length === 0}>仅登录邮箱(GM)</Button>
-              <Button icon={<Icon icon="flat-color-icons:google" />} loading={isWaitToRun} onClick={async () => {
-                const ids = selectedRowKeys.map(Number);
-                if (!ids.length) return msg.warning('请先勾选账号');
-                await runAccountsByIDs('google', ids);
-                // 在分组模式下使用静默刷新，保持位置状态
-                await silentRefreshOpenStates();
-                setTimeout(() => { silentRefreshOpenStates(); }, 1200);
-              }} disabled={!settings?.runFlag || selectedRowKeys.length === 0}>运行选中(G)</Button>
-              <Button icon={<Icon icon="ic:round-mark-email-read" />} type="primary" loading={isWaitToRun} onClick={async () => {
-                const ids = selectedRowKeys.map(Number);
-                if (!ids.length) return msg.warning('请先勾选账号');
-                await runAccountsByIDs('email', ids);
-                // 在分组模式下使用静默刷新，保持位置状态
-                await silentRefreshOpenStates();
-                setTimeout(() => { silentRefreshOpenStates(); }, 1200);
-              }} disabled={!settings?.runFlag || selectedRowKeys.length === 0}>运行选中(M)</Button>
-              <Divider type="vertical" />
-              <Button onClick={async () => {
-                const ids = selectedRowKeys.map(Number);
-                if (!ids.length) return msg.warning('请先勾选账号');
-                const r: any = await IPC.send('applyBookmarksToIds', ids);
-                if (r?.ok) msg.success(`书签下发：成功 ${r.updated || 0}/${r.total || ids.length}` + (r.locked?.length ? `，锁定 ${r.locked.length}` : ''));
-                else msg.error(r?.error || '下发失败');
-              }}>批量下发书签</Button>
-              <Button onClick={async () => {
-                  const ids = selectedRowKeys.map(Number);
-                  if (!ids.length) return msg.warning('请先勾选账号');
-                  await loadCandidateTags();
-                  setBatchOpen(true);
-              }}>批量编辑标签</Button>
+            <Space wrap size="small" align="center">
+              <Space size="small">
+                <Button onClick={onSelectAll}>全选</Button>
+                <Button onClick={onInvert}>反选</Button>
+                <Button onClick={onClear}>清空选择</Button>
+                <Button danger type="text" onClick={handleDeleteSelected}>删除所选</Button>
+                <Button type="primary" onClick={copySelectedTSV}>复制选中数据</Button>
+              </Space>
+              <Divider type="vertical" style={{ height: 24 }} />
+              <Space size="small">
+                <Button
+                  icon={<Icon icon="mdi:window-open" />}
+                  disabled={!hasSelection}
+                  onClick={async () => {
+                    const ids = selectedRowKeys.map(Number);
+                    if (!ids.length) return msg.warning('请先勾选账号');
+                    const map = getGroupUrlMap();
+                    const currentGroup = viewMode === 'group' ? getSelectedGroup() : '';
+                    const urlMap = buildUrlMapByGroup(ids, currentGroup, map);
+                    
+                    const notRegistered = await IPC.send('openBrowsersByIds', ids, urlMap);
+                    if (notRegistered.length) msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
+                    await silentRefreshOpenStates();
+                    setTimeout(() => { silentRefreshOpenStates(); }, 800);
+                  }}
+                >
+                  打开选中
+                </Button>
+                {userType === 'auto' && (
+                  <Button
+                    icon={<Icon icon="mdi:window-close" />}
+                    danger
+                    disabled={!hasSelection}
+                    onClick={async () => {
+                      const ids = selectedRowKeys.map(Number);
+                      if (!ids.length) return msg.warning('请先勾选账号');
+                      await IPC.send('closeBrowsersByIds', ids);
+                      await silentRefreshOpenStates();
+                      setTimeout(() => { silentRefreshOpenStates(); }, 700);
+                    }}
+                  >
+                    关闭选中
+                  </Button>
+                )}
+              </Space>
+              <Divider type="vertical" style={{ height: 24 }} />
+              <Space size="small">
+                <Dropdown
+                  menu={{ items: runMenuItems, onClick: handleRunMenuClick }}
+                  disabled={!settings?.runFlag || !hasSelection}
+                >
+                  <Button
+                    icon={<Icon icon="mdi:play-circle-outline" />}
+                    loading={isWaitToRun}
+                    disabled={!settings?.runFlag || !hasSelection}
+                  >
+                    批量运行
+                  </Button>
+                </Dropdown>
+              </Space>
+              <Divider type="vertical" style={{ height: 24 }} />
+              <Space size="small">
+                <Button
+                  disabled={!hasSelection}
+                  onClick={async () => {
+                    const ids = selectedRowKeys.map(Number);
+                    if (!ids.length) return msg.warning('请先勾选账号');
+                    const r: any = await IPC.send('applyBookmarksToIds', ids);
+                    if (r?.ok) msg.success(`书签下发：成功 ${r.updated || 0}/${r.total || ids.length}` + (r.locked?.length ? `，锁定 ${r.locked.length}` : ''));
+                    else msg.error(r?.error || '下发失败');
+                  }}
+                >
+                  批量下发书签
+                </Button>
+                <Button
+                  disabled={!hasSelection}
+                  onClick={async () => {
+                    const ids = selectedRowKeys.map(Number);
+                    if (!ids.length) return msg.warning('请先勾选账号');
+                    await loadCandidateTags();
+                    setBatchOpen(true);
+                  }}
+                >
+                  批量编辑标签
+                </Button>
+              </Space>
             </Space>
           </Space>
         </div>

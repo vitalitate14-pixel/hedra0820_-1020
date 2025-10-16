@@ -5,6 +5,8 @@ import { Account } from '@main/db/entity';
 import { sample, uniqBy } from 'lodash';
 import { loginWithGoogle } from './LoginWIthGoogle';
 import { loginWithGmail } from './LoginWithGmail';
+import { loginWithFlow } from './LoginWithFlow';
+import { loginWithHeygen } from './LoginWithHeygen';
 import { killChromeBrowserByWindowname } from '@main/helpers/browserKillHelper';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import { IPC } from '@main/IPC';
@@ -21,7 +23,7 @@ export class TaskManager {
       browserSession?: BrowserSession;
       // 执行顺序
       order: number;
-      type: 'google' | 'email' | 'gmail';
+      type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen';
     }
   > = new Map();
 
@@ -45,7 +47,7 @@ export class TaskManager {
    * 启动任务执行，把账号添加到数组
    * @param ids 账号ID数组
    */
-  public async run(ids: number[], type: 'google' | 'email' | 'gmail') {
+  public async run(ids: number[], type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen') {
     try {
       const accounts = await db.Account.getAccountsByIds(ids);
 
@@ -285,7 +287,11 @@ export class TaskManager {
           ? loginWithGoogle
           : type === 'gmail'
             ? loginWithGmail
-            : loginWithEmail;
+            : type === 'flow'
+              ? loginWithFlow
+              : type === 'heygen'
+                ? loginWithHeygen
+                : loginWithEmail;
 
       const browserSession = await loginExecutor(account, {
         onWaitingForActions: async () => {

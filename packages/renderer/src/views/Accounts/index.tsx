@@ -3667,7 +3667,7 @@ export default function Accounts() {
               >
                 <Icon icon="mdi:play-circle-outline" width={26} height={26} style={{ color: 'var(--color-primary)' }} />
                 <Tooltip title="选择账号后点击对应任务">
-                  <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>批量运行</span>
+                  <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>批量注册</span>
                 </Tooltip>
                 <Space size={8} wrap>
                   {ROW_RUN_ORDER.map((type) => {

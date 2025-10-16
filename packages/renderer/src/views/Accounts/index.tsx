@@ -2422,7 +2422,7 @@ export default function Accounts() {
 
 
   // 运行
-  async function runAccountsByIDs(type: 'google' | 'email', ids?: number[]) {
+  async function runAccountsByIDs(type: 'google' | 'email' | 'gmail', ids?: number[]) {
     const accountIDs = ids && ids.length ? ids : selectedRowKeys.map(Number);
     if (!accountIDs.length) return;
     setIsWaitToRun(true); setTimeout(() => setIsWaitToRun(false), 3000);
@@ -2750,7 +2750,21 @@ export default function Accounts() {
   const RowActions = React.memo(function RowActions({ id }: { id: number }) {
     return (
       <Space size={4}>
-        <Tooltip title="运行(G) - Google">
+        <Tooltip title="运行(GM) - 仅登录Gmail邮箱（不注册Hedra）">
+          <Button
+            size="small"
+            type="text"
+            className="btn-plain btn-char"
+            onMouseDown={(e) => { e.stopPropagation(); }}
+            onClick={async (e) => {
+              e.stopPropagation();
+              await runAccountsByIDs('gmail', [id]);
+              await silentRefreshOpenStates();
+              setTimeout(silentRefreshOpenStates, 1200);
+            }}
+          >GM</Button>
+        </Tooltip>
+        <Tooltip title="运行(G) - Hedra Google 登录">
           <Button
             size="small"
             type="text"
@@ -2764,7 +2778,7 @@ export default function Accounts() {
             }}
           >G</Button>
         </Tooltip>
-        <Tooltip title="运行(M) - 邮箱">
+        <Tooltip title="运行(M) - Hedra 子邮箱注册或者其他邮箱注册">
           <Button
             size="small"
             type="text"
@@ -3517,6 +3531,13 @@ export default function Accounts() {
                   setTimeout(() => { silentRefreshOpenStates(); }, 700);
                 }} disabled={selectedRowKeys.length === 0}>关闭选中</Button>
               )}
+              <Button icon={<Icon icon="logos:google-gmail" />} loading={isWaitToRun} onClick={async () => {
+                const ids = selectedRowKeys.map(Number);
+                if (!ids.length) return msg.warning('请先勾选账号');
+                await runAccountsByIDs('gmail', ids);
+                await silentRefreshOpenStates();
+                setTimeout(() => { silentRefreshOpenStates(); }, 1200);
+              }} disabled={!settings?.runFlag || selectedRowKeys.length === 0}>仅登录邮箱(GM)</Button>
               <Button icon={<Icon icon="flat-color-icons:google" />} loading={isWaitToRun} onClick={async () => {
                 const ids = selectedRowKeys.map(Number);
                 if (!ids.length) return msg.warning('请先勾选账号');

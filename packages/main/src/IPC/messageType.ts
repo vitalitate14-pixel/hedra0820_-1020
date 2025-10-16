@@ -15,7 +15,7 @@ export type RenderMessage = {
   browserPathExistAndExecutable(path: string): Promise<boolean>;
   (path: string): Promise<boolean>;
 
-  runAccountsByIDs(ids: number[], type: 'google' | 'email'): Promise<void>;
+  runAccountsByIDs(ids: number[], type: 'google' | 'email' | 'gmail'): Promise<void>;
 
   //  根据账号 ID 置顶浏览器（已移除）
 

@@ -4,6 +4,7 @@ import { AccountStatusEnum } from '@main/db/types';
 import { Account } from '@main/db/entity';
 import { sample, uniqBy } from 'lodash';
 import { loginWithGoogle } from './LoginWIthGoogle';
+import { loginWithGmail } from './LoginWithGmail';
 import { killChromeBrowserByWindowname } from '@main/helpers/browserKillHelper';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import { IPC } from '@main/IPC';
@@ -20,7 +21,7 @@ export class TaskManager {
       browserSession?: BrowserSession;
       // 执行顺序
       order: number;
-      type: 'google' | 'email';
+      type: 'google' | 'email' | 'gmail';
     }
   > = new Map();
 
@@ -44,7 +45,7 @@ export class TaskManager {
    * 启动任务执行，把账号添加到数组
    * @param ids 账号ID数组
    */
-  public async run(ids: number[], type: 'google' | 'email') {
+  public async run(ids: number[], type: 'google' | 'email' | 'gmail') {
     try {
       const accounts = await db.Account.getAccountsByIds(ids);
 
@@ -279,7 +280,14 @@ export class TaskManager {
     try {
       console.log(type);
       
-      const browserSession = await (type === 'google' ? loginWithGoogle : loginWithEmail)(account, {
+      const loginExecutor =
+        type === 'google'
+          ? loginWithGoogle
+          : type === 'gmail'
+            ? loginWithGmail
+            : loginWithEmail;
+
+      const browserSession = await loginExecutor(account, {
         onWaitingForActions: async () => {
           const accountInfo = this.accountMap.get(account.id);
           if (!accountInfo) {

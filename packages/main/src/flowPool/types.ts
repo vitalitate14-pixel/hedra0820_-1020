@@ -46,6 +46,8 @@ export interface FlowPoolSettings {
   previewRate: number;
   /** 悬浮预览尺寸：large=大窗口（按屏幕高度），original=视频原始尺寸 */
   previewSize: 'large' | 'original';
+  /** 悬浮预览是否有声音 */
+  previewSound: boolean;
   model: string;
   aspectRatio: '9:16' | '16:9';
   duration: number;

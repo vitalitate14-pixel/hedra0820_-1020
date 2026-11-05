@@ -240,7 +240,7 @@ export default function FlowPool() {
     {
       title: '成片', width: 64, align: 'center' as const,
       render: (_: any, r: FlowRow) => r.outputPath && (r.status === 'done' || r.status === 'generated')
-        ? <VideoThumb path={r.outputPath} mtime={r.updatedAt} rate={settings.previewRate || 3} size={settings.previewSize || 'large'} />
+        ? <VideoThumb path={r.outputPath} mtime={r.updatedAt} rate={settings.previewRate || 3} size={settings.previewSize || 'large'} sound={settings.previewSound !== false} />
         : null,
     },
     {
@@ -408,6 +408,7 @@ export default function FlowPool() {
               <span>预览尺寸</span>
               <Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })}
                 options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} />
+              <span>预览声音 <Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></span>
               <span>任务间隔(秒)</span>
               <InputNumber min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} />
             </Space>

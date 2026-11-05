@@ -14,6 +14,7 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   clearBeforeBatch: true,
   previewRate: 3,
   previewSize: 'large',
+  previewSound: true,
   model: 'omni_1_1_flash',
   aspectRatio: '9:16',
   duration: 8,

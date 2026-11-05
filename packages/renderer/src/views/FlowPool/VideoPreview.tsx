@@ -7,7 +7,8 @@ export function mediaUrl(p: string, mtime?: number) {
   return `hedra-media://local${enc.startsWith('/') ? '' : '/'}${enc}${mtime ? `?v=${mtime}` : ''}`;
 }
 
-function PreviewPlayer({ src, rate, size }: { src: string; rate: number; size: 'large' | 'original' }) {
+function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; size: 'large' | 'original'; sound: boolean }) {
+  const [muted, setMuted] = useState(!sound);
   const ref = useRef<HTMLVideoElement>(null);
   const [nat, setNat] = useState<{ w: number; h: number } | null>(null);
   const applyRate = () => {
@@ -33,7 +34,7 @@ function PreviewPlayer({ src, rate, size }: { src: string; rate: number; size: '
         ref={ref}
         src={src}
         autoPlay
-        muted
+        muted={muted}
         loop
         playsInline
         style={{ display: 'block', background: '#000', borderRadius: 6, ...style }}
@@ -41,19 +42,25 @@ function PreviewPlayer({ src, rate, size }: { src: string; rate: number; size: '
           const v = e.currentTarget;
           setNat({ w: v.videoWidth, h: v.videoHeight });
           applyRate();
-          v.play().catch(() => { });
+          v.preservesPitch = true; // 倍速时保持原音调
+          v.play().catch(() => {
+            // 有声自动播放被拦截时，退回静音播放
+            setMuted(true);
+            v.muted = true;
+            v.play().catch(() => { });
+          });
         }}
         onPlay={applyRate}
       />
       <div style={{ fontSize: 12, color: '#888', marginTop: 4 }}>
-        {rate}× 倍速预览{nat ? ` · ${nat.w}×${nat.h}` : ''}（静音）
+        {rate}× 倍速预览{nat ? ` · ${nat.w}×${nat.h}` : ''}{muted ? '（静音）' : ''}
       </div>
     </div>
   );
 }
 
 /** 表格里的成片缩略图，鼠标悬浮弹出自动播放的大窗口预览 */
-export function VideoThumb({ path, rate, size, mtime }: { path: string; rate: number; size: 'large' | 'original'; mtime?: number }) {
+export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: string; rate: number; size: 'large' | 'original'; mtime?: number; sound?: boolean }) {
   const src = mediaUrl(path, mtime);
   return (
     <Popover
@@ -61,7 +68,7 @@ export function VideoThumb({ path, rate, size, mtime }: { path: string; rate: nu
       mouseEnterDelay={0.25}
       destroyTooltipOnHide
       overlayInnerStyle={{ padding: 6 }}
-      content={<PreviewPlayer src={src} rate={rate} size={size} />}
+      content={<PreviewPlayer src={src} rate={rate} size={size} sound={sound} />}
     >
       <video
         src={`${src}#t=0.5`}

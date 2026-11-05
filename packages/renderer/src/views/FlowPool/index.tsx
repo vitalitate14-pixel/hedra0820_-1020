@@ -227,11 +227,11 @@ export default function FlowPool() {
     patchSettings({ accountIds: Array.from(new Set(ids)).sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)) });
   };
 
+  const [promptView, setPromptView] = useState<{ title: string; text: string } | null>(null);
   if (!state || !settings) return <Card loading />;
 
   const running = state.running;
 
-  const [promptView, setPromptView] = useState<{ title: string; text: string } | null>(null);
   const rowColumns = [
     { title: '#', width: 56, render: (_: any, __: any, i: number) => i + 1 },
     {

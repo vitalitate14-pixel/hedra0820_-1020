@@ -34,6 +34,7 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     if (err) throw new Error(err);
     return dir;
   });
+  IPC.on('flowPoolSetReplaceOld', async (ids, value) => flowPoolManager.setReplaceOld(Array.isArray(ids) ? ids : [], value !== false));
   IPC.on('flowPoolSetRows', async (rows, mode) => flowPoolManager.setRows(Array.isArray(rows) ? rows : [], mode === 'append' ? 'append' : 'replace'));
   IPC.on('flowPoolDeleteRows', async (ids) => flowPoolManager.deleteRows(Array.isArray(ids) ? ids : []));
   IPC.on('flowPoolFindAssets', async () => flowPoolManager.findAssets());

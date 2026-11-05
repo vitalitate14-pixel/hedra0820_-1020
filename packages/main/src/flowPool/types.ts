@@ -35,6 +35,8 @@ export interface FlowRow {
   updatedAt?: number;
   /** 上传到 Flow 时用的短名字副本（如 HF3a9c1e2b.jpg） */
   uploadName?: string;
+  /** 重新生成时是否替换旧视频（默认 true：旧视频挪进回收站；false：保留旧视频，新视频加 (1)(2)…） */
+  replaceOld?: boolean;
 }
 
 export interface FlowPoolSettings {

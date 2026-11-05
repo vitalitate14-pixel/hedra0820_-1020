@@ -371,12 +371,9 @@ export function findDownloadedByName(dirs: string[], fileName: string): string |
 }
 
 /** 把下载好的视频移动到输出目录，命名为「图片组名字.mp4」（已存在则覆盖旧的） */
-export function moveToOutput(src: string, outputDir: string, groupName: string) {
-  const dst = outputPathFor(outputDir, groupName);
-  mkdirSync(dirname(dst), { recursive: true });
-  if (existsSync(dst)) {
-    try { unlinkSync(dst); } catch { }
-  }
+export const OLD_VIDEO_TRASH = '_旧视频回收站';
+
+function moveFile(src: string, dst: string) {
   try {
     renameSync(src, dst);
   } catch {
@@ -384,6 +381,46 @@ export function moveToOutput(src: string, outputDir: string, groupName: string) 
     copyFileSync(src, dst);
     try { unlinkSync(src); } catch { }
   }
+}
+
+function stamp() {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/** 把旧视频挪进「保存目录/_旧视频回收站/」，名字后面加时间，不会彻底删除 */
+export function trashOldVideo(file: string, outputDir: string) {
+  if (!existsSync(file)) return null;
+  const dir = join(outputDir, OLD_VIDEO_TRASH);
+  mkdirSync(dir, { recursive: true });
+  const ext = extname(file);
+  let dst = join(dir, `${basename(file, ext)}_${stamp()}${ext}`);
+  for (let i = 2; existsSync(dst); i++) dst = join(dir, `${basename(file, ext)}_${stamp()}_${i}${ext}`);
+  moveFile(file, dst);
+  return dst;
+}
+
+/**
+ * 把下载好的视频移动到「保存目录/图片组前缀/图片组名字.mp4」。
+ * mode=replace（默认）：已有同名旧视频 → 先挪进回收站，再放新的
+ * mode=keep：保留旧视频，新视频依次命名为「名字 (1).mp4」「名字 (2).mp4」…
+ */
+export function moveToOutput(src: string, outputDir: string, groupName: string, mode: 'replace' | 'keep' = 'replace') {
+  let dst = outputPathFor(outputDir, groupName);
+  mkdirSync(dirname(dst), { recursive: true });
+  if (existsSync(dst)) {
+    if (mode === 'keep') {
+      const ext = extname(dst);
+      const base = dst.slice(0, -ext.length);
+      let n = 1;
+      while (existsSync(`${base} (${n})${ext}`)) n++;
+      dst = `${base} (${n})${ext}`;
+    } else {
+      try { trashOldVideo(dst, outputDir); } catch { try { unlinkSync(dst); } catch { } }
+    }
+  }
+  moveFile(src, dst);
   // 下载目录里留下的空文件夹顺手删掉
   try {
     const srcDir = dirname(src);

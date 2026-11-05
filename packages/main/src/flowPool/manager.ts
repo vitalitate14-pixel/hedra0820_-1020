@@ -286,7 +286,7 @@ export class FlowPoolManager {
       const p = isGenerated(this.settings.outputDir, r.groupName);
       if (p) {
         if (r.status !== 'done') r.status = 'generated';
-        r.outputPath = p;
+        if (!(r.outputPath && existsSync(r.outputPath))) r.outputPath = p;
         n++;
       } else if (r.status === 'generated' || r.status === 'done') {
         // 文件被删掉了 → 重新待生成
@@ -306,6 +306,13 @@ export class FlowPoolManager {
   }
 
   /** 重新生成：onlyFailed=true 时只重置失败行；否则重置指定行（会忽略已存在的视频文件检测） */
+  setReplaceOld(ids: string[], value: boolean) {
+    const set = new Set(ids);
+    for (const r of this.data.rows) if (set.has(r.id)) r.replaceOld = value;
+    this.save();
+    this.emit();
+  }
+
   resetRows(ids: string[] | null, onlyFailed: boolean) {
     const set = ids ? new Set(ids) : null;
     let n = 0;
@@ -682,7 +689,8 @@ export class FlowPoolManager {
       return;
     }
     try {
-      const dst = moveToOutput(src, this.settings.outputDir, row.groupName);
+      const keepOld = !!(row as any).forceRegenerate && row.replaceOld === false;
+      const dst = moveToOutput(src, this.settings.outputDir, row.groupName, keepOld ? 'keep' : 'replace');
       row.status = 'done';
       row.outputPath = dst;
       row.message = '';

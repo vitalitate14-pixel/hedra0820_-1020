@@ -315,6 +315,7 @@ export type RenderMessage = {
   flowPoolUpdateSettings(patch: Partial<FlowPoolSettings>): Promise<FlowPoolSettings>;
   flowPoolPickFolder(kind: 'material' | 'output'): Promise<string | null>;
   flowPoolOpenFolder(kind: 'material' | 'output'): Promise<string>;
+  flowPoolSetReplaceOld(ids: string[], value: boolean): Promise<void>;
   flowPoolSetRows(rows: Array<{ imageName: string; groupName: string; prompt: string }>, mode: 'replace' | 'append'): Promise<{ added: number; total: number }>;
   flowPoolDeleteRows(ids: string[]): Promise<void>;
   flowPoolFindAssets(): Promise<{ found: number; missing: number; indexed: number }>;

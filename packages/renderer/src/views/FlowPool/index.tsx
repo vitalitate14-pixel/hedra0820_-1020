@@ -235,6 +235,23 @@ export default function FlowPool() {
   const rowColumns = [
     { title: '#', width: 56, render: (_: any, __: any, i: number) => i + 1 },
     {
+      title: <Tooltip title="勾选「删旧」：重新生成成功后，旧视频挪进保存目录里的「_旧视频回收站」文件夹（不会彻底删除）；取消勾选：旧视频保留，新视频命名为「名字 (1).mp4」「(2)」…">操作 ⓘ</Tooltip>,
+      width: 180,
+      render: (_: any, r: FlowRow) => {
+        const busyRow = r.status === 'assigned' || r.status === 'running';
+        return (
+          <Space size={6}>
+            <Button size="small" disabled={busyRow}
+              onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 重新生成</Button>
+            <Tooltip title={r.replaceOld !== false ? '重新生成后，旧视频挪进「_旧视频回收站」' : '重新生成后保留旧视频，新视频加 (1)(2)… 编号'}>
+              <Checkbox checked={r.replaceOld !== false}
+                onChange={(e) => IPC.send('flowPoolSetReplaceOld', [r.id], e.target.checked)}>删旧</Checkbox>
+            </Tooltip>
+          </Space>
+        );
+      },
+    },
+    {
       title: '状态', dataIndex: 'status', width: 100,
       render: (s: FlowRow['status']) => <Tag color={ROW_STATUS[s].color}>{ROW_STATUS[s].text}</Tag>,
     },
@@ -286,23 +303,6 @@ export default function FlowPool() {
     { title: '账号', dataIndex: 'accountEmail', width: 180, ellipsis: true },
     { title: '尝试', dataIndex: 'attempts', width: 56 },
     { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={v}><Text type="secondary">{v}</Text></Tooltip> },
-    {
-      title: <Tooltip title="勾选「删旧」：重新生成成功后，旧视频挪进保存目录里的「_旧视频回收站」文件夹（不会彻底删除）；取消勾选：旧视频保留，新视频命名为「名字 (1).mp4」「(2)」…">操作 ⓘ</Tooltip>,
-      width: 190, fixed: 'right' as const,
-      render: (_: any, r: FlowRow) => {
-        const busyRow = r.status === 'assigned' || r.status === 'running';
-        return (
-          <Space size={6}>
-            <Button size="small" disabled={busyRow}
-              onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 重新生成</Button>
-            <Tooltip title={r.replaceOld !== false ? '重新生成后，旧视频挪进「_旧视频回收站」' : '重新生成后保留旧视频，新视频加 (1)(2)… 编号'}>
-              <Checkbox checked={r.replaceOld !== false}
-                onChange={(e) => IPC.send('flowPoolSetReplaceOld', [r.id], e.target.checked)}>删旧</Checkbox>
-            </Tooltip>
-          </Space>
-        );
-      },
-    },
   ];
 
   const accountColumns = [

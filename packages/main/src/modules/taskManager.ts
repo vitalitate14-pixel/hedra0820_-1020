@@ -712,6 +712,26 @@ export class TaskManager {
    * 根据ID数组查询状态
    * @param ids 要获取状态的ID数组
    */
+  /**
+   * 登记由其它模块（例如 Flow 批量轮换池）自己启动的浏览器，
+   * 让账号管理里显示「已打开」，也能从账号管理里关闭。
+   */
+  public registerExternalBrowser(account: any, pid: number) {
+    if (!account?.id || !pid) return;
+    const pids = (this.simpleAccountMap.get(account.id)?.pids || []).filter((p) => p !== pid && isPidAlive(p));
+    pids.push(pid);
+    this.simpleAccountMap.set(account.id, { account, pids });
+  }
+
+  /** 取消登记（浏览器已关闭） */
+  public unregisterExternalBrowser(id: number, pid?: number) {
+    const cur = this.simpleAccountMap.get(id);
+    if (!cur) return;
+    const remaining = (cur.pids || []).filter((p) => p !== pid && isPidAlive(p));
+    if (remaining.length) this.simpleAccountMap.set(id, { ...cur, pids: remaining });
+    else this.simpleAccountMap.delete(id);
+  }
+
   public getOpenStatesByIds(ids: number[]) {
     return ids.reduce((acc: Record<number, boolean>, id: number) => {
       acc[id] = false;

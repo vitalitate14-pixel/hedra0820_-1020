@@ -15,6 +15,8 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   previewRate: 3,
   previewSize: 'large',
   previewSound: true,
+  maxPerAccount: 4,
+  showSwitcher: true,
   model: 'omni_1_1_flash',
   aspectRatio: '9:16',
   duration: 8,
@@ -23,7 +25,7 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   interval: 5,
   costPerTask: 12,
   maxPerChunk: 4,
-  fallbackChunk: 5,
+  fallbackChunk: 4,
   batchSize: 4,
   maxConcurrent: 6,
   batchIntervalSec: 30,
@@ -43,7 +45,7 @@ export interface FlowPoolPersisted {
   defaultsVersion?: number;
 }
 
-const DEFAULTS_VERSION = 2;
+const DEFAULTS_VERSION = 3;
 
 export function getFlowPoolDir() {
   const dir = join(app.getPath('userData'), 'flow-pool');
@@ -66,6 +68,10 @@ export function loadFlowPoolState(): FlowPoolPersisted {
       // v2：默认改为「素材模式」、每个浏览器每批最多 4 条
       settings.mode = 'VIDEO_REFERENCES';
       settings.maxPerChunk = 4;
+    }
+    if ((raw?.defaultsVersion || 0) < 3) {
+      // v3：读不到积分时也按 4 条
+      settings.fallbackChunk = 4;
     }
     return {
       settings,

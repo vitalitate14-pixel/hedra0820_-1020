@@ -7,7 +7,8 @@ import getPort from 'get-port';
 import { IPC } from '@main/IPC';
 import { db } from '@main/db/DBServer';
 import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
-import { closeChromeProcess, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
+import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
+import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
 import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
@@ -42,6 +43,8 @@ interface Slot {
   pageWsUrl?: string;
   doneCount: number;
   failCount: number;
+  /** 本次运行已经领取（成功提交给插件）的条数 */
+  assignedTotal: number;
   chunkId?: string;
   chunkRowIds: string[];
   /** 本批每行实际上传的图片路径（翻转后可能变化） */
@@ -64,6 +67,11 @@ const MAX_LOGS = 400;
 
 function now() {
   return Date.now();
+}
+
+function todayKey(ts = Date.now()) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function execText(cmd: string, args: string[], timeout = 5000): Promise<string> {
@@ -273,8 +281,10 @@ export class FlowPoolManager {
     const dlDirs = [join(homedir(), 'Downloads')];
     for (const r of rows) {
       if (r.status === 'assigned' || r.status === 'running') continue;
+      // 已标记「重新生成」的行保持待生成，不因为旧视频还在就改回「已生成」
+      if (r.forceRegenerate && r.status === 'pending') continue;
       // 找回：插件已经下载完、但还没移到保存目录的视频（比如中途重启了 Hedra）
-      if (this.settings.outputDir && !(r as any).forceRegenerate && !isGenerated(this.settings.outputDir, r.groupName)) {
+      if (this.settings.outputDir && !r.forceRegenerate && !isGenerated(this.settings.outputDir, r.groupName)) {
         const stray = findDownloadedByName(dlDirs, outputFileName(r.groupName));
         if (stray) {
           try {
@@ -325,7 +335,7 @@ export class FlowPoolManager {
       r.message = set && !onlyFailed ? '已标记重新生成（会覆盖已有视频）' : '';
       r.accountId = undefined;
       r.accountEmail = undefined;
-      (r as any).forceRegenerate = !!(set && !onlyFailed);
+      r.forceRegenerate = !!(set && !onlyFailed);
       n++;
     }
     this.save();
@@ -351,7 +361,7 @@ export class FlowPoolManager {
     this.refreshGenerated();
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
-      if (!(r as any).forceRegenerate) {
+      if (!r.forceRegenerate) {
         const p = isGenerated(s.outputDir, r.groupName);
         if (p && r.status !== 'done') {
           r.status = 'generated';
@@ -689,18 +699,22 @@ export class FlowPoolManager {
       return;
     }
     try {
-      const keepOld = !!(row as any).forceRegenerate && row.replaceOld === false;
+      const keepOld = !!row.forceRegenerate && row.replaceOld === false;
       const dst = moveToOutput(src, this.settings.outputDir, row.groupName, keepOld ? 'keep' : 'replace');
       row.status = 'done';
       row.outputPath = dst;
       row.message = '';
       row.updatedAt = now();
-      (row as any).forceRegenerate = false;
+      if (row.forceRegenerate) row.regenCount = (row.regenCount || 0) + 1;
+      row.forceRegenerate = false;
       slot.chunkSuccess++;
       slot.doneCount++;
       const rec = this.record(slot.accountId);
       rec.projectGenerated = (rec.projectGenerated || 0) + 1;
       rec.totalGenerated = (rec.totalGenerated || 0) + 1;
+      const tk = todayKey();
+      if (rec.dayKey !== tk) { rec.dayKey = tk; rec.dayGenerated = 0; }
+      rec.dayGenerated = (rec.dayGenerated || 0) + 1;
       this.consecutiveFailures = 0;
       this.log(`🎬 ${outputFileName(row.groupName)} 已保存（${slot.email}）`, 'success');
     } catch (e: any) {
@@ -728,7 +742,7 @@ export class FlowPoolManager {
     this.releaseChunk(slot, `账号出错退回：${reason}`, false);
     this.consecutiveFailures++;
     this.log(`❌ 账号 ${slot.email} 出错：${reason}（连续失败 ${this.consecutiveFailures}/${this.settings.alertThreshold}）`, 'error');
-    await this.closeSlot(slot, 'error', reason);
+    await this.closeSlot(slot, 'error', `出错：${reason}`);
     if (this.consecutiveFailures >= Math.max(1, this.settings.alertThreshold) && this.running && !this.alert) {
       this.raiseAlert('连续账号报错，轮换池已暂停', `已经连续 ${this.consecutiveFailures} 个账号运行出错，最后一个：${slot.email}\n原因：${reason}\n\n请检查网络 / 账号 / 插件后，点击「继续」恢复运行。`);
     }
@@ -777,7 +791,7 @@ export class FlowPoolManager {
     const slot: Slot = {
       accountId, email, phase: 'launching', port, profileRoot,
       downloadDir: getProfileDownloadDir(profileRoot),
-      points: null, doneCount: 0, failCount: 0, chunkRowIds: [], chunkPaths: {},
+      points: null, doneCount: 0, failCount: 0, assignedTotal: 0, chunkRowIds: [], chunkPaths: {},
       chunkSuccess: 0, chunkFail: 0, finalizing: new Map(), startedAt: now(), lastProgressAt: now(), busy: false,
       triedLastUrl: !!rec.lastProjectUrl, newProjectTries: 0, worked: false,
     };
@@ -801,6 +815,15 @@ export class FlowPoolManager {
       return false;
     }
     slot.pid = pid;
+    // 同步到账号管理（显示「已打开」、可从那里关闭）+ 笔记小窗 + 悬浮工具
+    try { taskManager.registerExternalBrowser(acc, pid); } catch { }
+    try { emailToPidMap.set(email, pid); } catch { }
+    if (settings?.enableNoteWidget !== false) {
+      import('@main/helpers/noteWidgetManager').then((m) => m.createNoteWidget(pid, { email })).catch(() => { });
+    }
+    if (this.settings.showSwitcher !== false) {
+      import('@main/helpers/browserSwitcherManager').then((m) => m.openBrowserSwitcher()).catch(() => { });
+    }
     slot.phase = 'waiting_plugin';
     slot.message = '等待插件连接（请确认这个浏览器已安装 FlowCue 插件）';
     this.emit();
@@ -830,9 +853,13 @@ export class FlowPoolManager {
         try { process.kill(pid, 'SIGTERM'); } catch { }
       }
     }
+    try { taskManager.unregisterExternalBrowser(slot.accountId, pid); } catch { }
+    try { if (emailToPidMap.get(slot.email) === pid) emailToPidMap.delete(slot.email); } catch { }
     for (const [cid, aid] of [...this.clientAccount.entries()]) if (aid === slot.accountId) this.clientAccount.delete(cid);
     this.slots.delete(slot.accountId);
-    this.accountStates[slot.accountId] = { state, message };
+    if (slot.worked) this.record(slot.accountId).lastUsedAt = now();
+    const summary = `${message ? `${message}，` : ''}本次完成 ${slot.doneCount} 个，已关闭浏览器`;
+    this.accountStates[slot.accountId] = { state, message: summary };
     this.save();
     this.emit();
   }
@@ -975,6 +1002,19 @@ export class FlowPoolManager {
       return;
     }
 
+    // 3.5) 每个账号每次运行只领一轮：达到上限就关浏览器换下一个账号
+    const cap = Math.max(1, this.settings.maxPerAccount || 4);
+    if (slot.assignedTotal >= cap) {
+      if (slot.finalizing.size) {
+        slot.phase = 'idle';
+        slot.message = '等视频保存完再关闭浏览器…';
+        return;
+      }
+      this.log(`✅ ${slot.email} 本次已领 ${slot.assignedTotal} 条（每个账号上限 ${cap}），关闭浏览器换下一个账号`);
+      await this.closeSlot(slot, 'finished', `已达本次上限 ${cap} 条`);
+      return;
+    }
+
     // 4) 读积分
     slot.phase = 'probing';
     slot.message = '读取积分…';
@@ -994,12 +1034,15 @@ export class FlowPoolManager {
       rec.exhaustedAt = now();
       this.log(`🪫 ${slot.email} 剩余积分 ${points}，不够生成 1 条（每条 ${cost}），关闭浏览器换下一个账号`);
       this.save();
-      await this.closeSlot(slot, 'exhausted', `剩余积分 ${points}`);
+      await this.closeSlot(slot, 'exhausted', `积分不足（剩 ${points}）`);
       return;
     }
-    const want = points != null
-      ? Math.min(Math.floor(points / cost), Math.max(1, this.settings.maxPerChunk))
-      : Math.max(1, this.settings.fallbackChunk);
+    const want = Math.min(
+      points != null
+        ? Math.min(Math.floor(points / cost), Math.max(1, this.settings.maxPerChunk))
+        : Math.max(1, this.settings.fallbackChunk),
+      cap - slot.assignedTotal,
+    );
 
     // 5) 领取任务前：清空当前项目里的所有媒体，让选素材面板里只剩本批要用的图片
     if (this.settings.clearBeforeBatch) {
@@ -1128,6 +1171,7 @@ export class FlowPoolManager {
       await this.failAccount(slot, `插件拒绝任务：${err}`);
       return;
     }
+    slot.assignedTotal += okRows.length;
     for (const r of okRows) {
       r.status = 'running';
       r.message = `生成中（${slot.email}）`;

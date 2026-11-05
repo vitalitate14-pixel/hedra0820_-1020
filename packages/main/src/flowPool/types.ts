@@ -37,6 +37,10 @@ export interface FlowRow {
   uploadName?: string;
   /** 重新生成时是否替换旧视频（默认 true：旧视频挪进回收站；false：保留旧视频，新视频加 (1)(2)…） */
   replaceOld?: boolean;
+  /** 重新生成成功的次数 */
+  regenCount?: number;
+  /** 已标记重新生成、还没生成成功 */
+  forceRegenerate?: boolean;
 }
 
 export interface FlowPoolSettings {
@@ -52,6 +56,10 @@ export interface FlowPoolSettings {
   previewSize: 'large' | 'original';
   /** 悬浮预览是否有声音 */
   previewSound: boolean;
+  /** 每个账号每次运行最多生成多少条（只领一轮，领完就关浏览器换号） */
+  maxPerAccount: number;
+  /** 轮换池打开浏览器时自动弹出「浏览器悬浮工具」 */
+  showSwitcher: boolean;
   model: string;
   aspectRatio: '9:16' | '16:9';
   duration: number;
@@ -97,6 +105,11 @@ export interface FlowAccountRecord {
   lastError?: string;
   lastRunAt?: number;
   totalGenerated?: number;
+  /** 当天日期（YYYY-MM-DD）与当天成功生成条数，用于「今天用过」标记 */
+  dayKey?: string;
+  dayGenerated?: number;
+  /** 最近一次用完（关浏览器）的时间 */
+  lastUsedAt?: number;
 }
 
 export type FlowSlotPhase =

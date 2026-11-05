@@ -293,12 +293,16 @@ export default function FlowPool() {
     },
     {
       title: '状态', dataIndex: 'status', width: 100,
-      render: (s: FlowRow['status']) => <Tag color={ROW_STATUS[s].color}>{ROW_STATUS[s].text}</Tag>,
+      render: (s: FlowRow['status'], r: FlowRow) => {
+        if (s === 'pending' && r.forceRegenerate) return <Tag color="purple">🔁 待重新生成</Tag>;
+        if (s === 'done' && r.regenCount) return <Tag color="purple">🔁 已重新生成{r.regenCount > 1 ? ` ×${r.regenCount}` : ''}</Tag>;
+        return <Tag color={ROW_STATUS[s].color}>{ROW_STATUS[s].text}</Tag>;
+      },
     },
     {
       title: '成片', width: 64, align: 'center' as const,
       render: (_: any, r: FlowRow) => r.outputPath && (r.status === 'done' || r.status === 'generated')
-        ? <VideoThumb path={r.outputPath} mtime={r.updatedAt} rate={settings.previewRate || 3} size={settings.previewSize || 'large'} sound={settings.previewSound !== false} />
+        ? <VideoThumb key={`${r.outputPath}|${r.updatedAt || 0}`} path={r.outputPath} mtime={r.updatedAt} rate={settings.previewRate || 3} size={settings.previewSize || 'large'} sound={settings.previewSound !== false} />
         : null,
     },
     {
@@ -378,6 +382,22 @@ export default function FlowPool() {
         const slot = slotOf(a.id);
         const v = slot ? slot.points : state.accountRecords[a.id]?.lastPoints;
         return v == null ? <Text type="secondary">-</Text> : v;
+      },
+    },
+    {
+      title: '今天用过', width: 150,
+      render: (_: any, a: AccountItem) => {
+        const rec = state.accountRecords[a.id];
+        const ts = rec?.lastUsedAt || rec?.lastRunAt;
+        if (!ts) return <Text type="secondary">-</Text>;
+        const d = new Date(ts);
+        const isToday = d.toDateString() === new Date().toDateString();
+        const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+        const todayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const n = rec?.dayKey === todayKey ? (rec?.dayGenerated || 0) : 0;
+        return isToday
+          ? <Tag color="orange">今天 {hm} 用过{n ? ` · ${n} 条` : ''}</Tag>
+          : <Text type="secondary">{d.getMonth() + 1}/{d.getDate()} {hm}</Text>;
       },
     },
     {
@@ -486,6 +506,7 @@ export default function FlowPool() {
               <span>预览尺寸</span>
               <Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })}
                 options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} />
+              <span>弹出悬浮工具 <Switch size="small" checked={settings.showSwitcher !== false} onChange={(v) => patchSettings({ showSwitcher: v })} /></span>
               <span>预览声音 <Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></span>
               <span>任务间隔(秒)</span>
               <InputNumber min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} />
@@ -499,10 +520,14 @@ export default function FlowPool() {
               <InputNumber min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} />
               <span>批间隔(秒)</span>
               <InputNumber min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} />
-              <span>每个浏览器每批最多</span>
+              <Tooltip title="每个账号每次点「开始」后只领一轮，最多这么多条，领完就关浏览器换下一个号（积分再多也不多领）">
+                <span>每个账号最多</span>
+              </Tooltip>
+              <InputNumber min={1} max={50} value={settings.maxPerAccount || 4} onChange={(v) => patchSettings({ maxPerAccount: Number(v) || 4 })} addonAfter="条" />
+              <span>每批最多</span>
               <InputNumber min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} />
               <span>读不到积分时按</span>
-              <InputNumber min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 5 })} addonAfter="条" />
+              <InputNumber min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 4 })} addonAfter="条" />
             </Space>
           </Col>
           <Col>

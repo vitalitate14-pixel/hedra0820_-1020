@@ -3,7 +3,7 @@ import {
   Alert, Badge, Button, Card, Checkbox, Col, Divider, Empty, Input, InputNumber, Modal, Popconfirm, Row, Segmented,
   Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
-import { VideoThumb } from './VideoPreview';
+import { ImageThumb, VideoThumb } from './VideoPreview';
 import { IPC } from '@renderer/IPC';
 import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState } from '@mainTypes';
 import { clipboardToGrid, parseToolkitGrid } from './toolkitParser';
@@ -245,9 +245,11 @@ export default function FlowPool() {
         : null,
     },
     {
-      title: '图片名字', dataIndex: 'imageName', width: 240,
+      title: '图片名字', dataIndex: 'imageName', width: 290,
       render: (v: string, r: FlowRow) => (
-        <div>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        {r.imagePath ? <ImageThumb path={r.flippedPath || r.imagePath} /> : <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />}
+        <div style={{ minWidth: 0 }}>
         <Space size={4}>
           {r.imagePath
             ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
@@ -262,6 +264,7 @@ export default function FlowPool() {
             </Tooltip>
           </div>
         ) : null}
+        </div>
         </div>
       ),
     },

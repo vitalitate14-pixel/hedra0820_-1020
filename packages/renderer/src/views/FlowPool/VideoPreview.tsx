@@ -80,3 +80,25 @@ export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: st
     </Popover>
   );
 }
+
+/** 原始素材图缩略图，鼠标悬浮显示大图 */
+export function ImageThumb({ path }: { path: string }) {
+  const src = mediaUrl(path);
+  return (
+    <Popover
+      placement="right"
+      mouseEnterDelay={0.25}
+      destroyTooltipOnHide
+      overlayInnerStyle={{ padding: 6 }}
+      content={
+        <img src={src} style={{ display: 'block', maxHeight: '80vh', maxWidth: '60vw', borderRadius: 6 }} />
+      }
+    >
+      <img
+        src={src}
+        loading="lazy"
+        style={{ width: 40, height: 64, objectFit: 'cover', background: '#f0f0f0', borderRadius: 4, display: 'block', cursor: 'zoom-in', flex: 'none' }}
+      />
+    </Popover>
+  );
+}

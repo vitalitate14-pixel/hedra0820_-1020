@@ -4,10 +4,10 @@ import { existsSync, statSync } from 'node:fs';
 /**
  * hedra-media://local/<encodeURIComponent(绝对路径)>
  * 让渲染进程（开发模式是 http://localhost）也能直接播放本地成片视频，用于缩略图和悬浮预览。
- * 只放行存在的视频文件。
+ * 只放行存在的视频 / 图片文件。
  */
 export const MEDIA_SCHEME = 'hedra-media';
-const VIDEO_RE = /\.(mp4|mov|webm|m4v)$/i;
+const VIDEO_RE = /\.(mp4|mov|webm|m4v|png|jpe?g|webp|bmp|gif)$/i;
 
 /** 必须在 app ready 之前调用 */
 export function registerMediaSchemePrivileges() {

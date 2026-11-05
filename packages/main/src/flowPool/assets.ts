@@ -167,9 +167,7 @@ export function resolveImage(imageName: string, groupName: string, filesOrPool: 
     const cStem = stemOf(clean).toLowerCase();
     const byStem = pool.byLowerStem.get(cStem);
     if (byStem && byStem.length) return best(byStem);
-    const cStemZ = zKey(stemOf(clean));
-    const byZ = pool.byZStem.get(cStemZ);
-    if (byZ && byZ.length) return best(byZ);
+    // 名字必须完全一样（只忽略后缀和大小写），不再做 -/_/空格 的模糊匹配
     return null;
   }
 

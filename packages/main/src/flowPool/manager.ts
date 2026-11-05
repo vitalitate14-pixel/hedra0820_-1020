@@ -498,7 +498,7 @@ export class FlowPoolManager {
     if (countAttempt) row.attempts = (row.attempts || 0) + 1;
     row.message = reason;
     row.updatedAt = now();
-    if (row.attempts > this.settings.maxRetries) {
+    if (countAttempt && (row.attempts || 0) > this.settings.maxRetries) {
       row.status = 'failed';
     } else {
       row.status = 'pending';
@@ -647,12 +647,18 @@ export class FlowPoolManager {
     // hosted_batch_finished
     void (async () => {
       const results: any[] = Array.isArray(msg.results) ? msg.results : [];
+      const isPtsErr = (m: any) => /积分不足|点数不足|點數不足|生成按钮尚未就绪/.test(String(m || ''));
+      const batchExhausted = results.some((r) => r.status !== 'success' && isPtsErr(r.message));
+      let returnedCount = 0;
       for (const r of results) {
         const rowId = slot.chunkRowIds[Number(r.row)];
         const row = rowId ? this.rowById(rowId) : undefined;
         if (!row || row.status !== 'running' || slot.finalizing.has(row.id)) continue;
         if (r.status === 'success') this.startFinalize(slot, row, String(r.download_path || ''));
-        else {
+        else if (batchExhausted && (isPtsErr(r.message) || !r.message || r.message === '未完成')) {
+          returnedCount++;
+          this.failRow(row, '账号积分不足，已退回队列换下一个账号', false);
+        } else {
           slot.chunkFail++;
           slot.failCount++;
           this.failRow(row, `生成失败：${r.message || '未完成'}`);
@@ -662,19 +668,34 @@ export class FlowPoolManager {
       // 插件没有汇报到的行
       for (const id of slot.chunkRowIds) {
         const row = this.rowById(id);
-        if (row && row.status === 'running') this.failRow(row, '插件未汇报结果');
+        if (row && row.status === 'running') {
+          if (batchExhausted) {
+            returnedCount++;
+            this.failRow(row, '账号积分不足，已退回队列换下一个账号', false);
+          } else {
+            this.failRow(row, '插件未汇报结果');
+          }
+        }
       }
       if (!this.slots.has(slot.accountId)) return;
       const ok = slot.chunkSuccess;
       const bad = slot.chunkFail;
-      this.log(`🏁 ${slot.email} 本批完成：✅ ${ok} 条，❌ ${bad} 条${msg.stopped ? '（插件被手动停止）' : ''}`, ok ? 'success' : 'warn');
+      this.log(
+        `🏁 ${slot.email} 本批完成：✅ ${ok} 条，❌ ${bad} 条${returnedCount ? `，↩️ 因积分不足退回 ${returnedCount} 条` : ''}${msg.stopped ? '（插件被手动停止）' : ''}`,
+        ok ? 'success' : 'warn',
+      );
       slot.chunkRowIds = [];
       slot.chunkPaths = {};
       slot.chunkId = undefined;
       slot.phase = 'idle';
       slot.busy = false;
       this.save();
-      if (ok > 0) {
+      if (batchExhausted) {
+        this.record(slot.accountId).exhaustedAt = now();
+        if (ok > 0) this.consecutiveFailures = 0;
+        this.log(`🪫 ${slot.email} 页面显示积分不足，已将未完成任务退回队列，关闭浏览器换下一个账号`, 'warn');
+        await this.closeSlot(slot, 'exhausted', '积分不足');
+      } else if (ok > 0) {
         this.consecutiveFailures = 0;
       } else if (bad >= 2 && !msg.stopped) {
         // 一批里 2 条以上全部失败，大概率是账号本身有问题（单条失败多半是描述词/图片问题，不算账号失败）

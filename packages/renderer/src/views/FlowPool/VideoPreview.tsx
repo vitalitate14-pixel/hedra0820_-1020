@@ -18,8 +18,9 @@ function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; 
   };
   useEffect(applyRate, [rate]);
 
-  const maxW = Math.floor(window.innerWidth * 0.9);
-  const maxH = Math.floor(window.innerHeight * 0.9);
+  const maxW = Math.floor(window.innerWidth * 0.85);
+  const maxH = Math.floor(window.innerHeight * 0.85);
+  const defaultH = Math.min(maxH, Math.floor(window.innerHeight * 0.78));
   let style: React.CSSProperties;
   if (size === 'original' && nat) {
     // 原始尺寸（按物理像素换算成屏幕上的真实大小），超出屏幕时等比缩小
@@ -27,10 +28,13 @@ function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; 
     const scale = Math.min(1, maxW / (nat.w / dpr), maxH / (nat.h / dpr));
     style = { width: Math.round((nat.w / dpr) * scale), height: Math.round((nat.h / dpr) * scale) };
   } else {
-    style = { height: Math.min(maxH, Math.floor(window.innerHeight * 0.8)), maxWidth: maxW };
+    // 元数据加载前先按 9:16 固定宽高占位，避免加载完后宽度变化导致弹窗跳动重算位置
+    const ratio = nat && nat.h > 0 ? nat.w / nat.h : 9 / 16;
+    const w = Math.min(maxW, Math.round(defaultH * ratio));
+    style = { width: w, height: defaultH };
   }
   return (
-    <div>
+    <div style={{ pointerEvents: 'none' }}>
       <video
         ref={ref}
         src={src}
@@ -38,7 +42,7 @@ function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; 
         muted={muted}
         loop
         playsInline
-        style={{ display: 'block', background: '#000', borderRadius: 6, ...style }}
+        style={{ display: 'block', background: '#000', borderRadius: 6, objectFit: 'contain', ...style }}
         onLoadedMetadata={(e) => {
           const v = e.currentTarget;
           setNat({ w: v.videoWidth, h: v.videoHeight });
@@ -53,7 +57,7 @@ function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; 
         }}
         onPlay={applyRate}
       />
-      <div style={{ fontSize: 12, color: '#888', marginTop: 4 }}>
+      <div style={{ fontSize: 12, color: '#888', marginTop: 4, whiteSpace: 'nowrap' }}>
         {rate}× 倍速预览{nat ? ` · ${nat.w}×${nat.h}` : ''}{muted ? '（静音）' : ''}
       </div>
     </div>
@@ -87,10 +91,13 @@ export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: st
   return (
     <WithFileMenu path={path} kind="视频">
     <Popover
-      placement="left"
-      mouseEnterDelay={0.25}
+      placement="right"
+      mouseEnterDelay={0.2}
+      mouseLeaveDelay={0.05}
+      autoAdjustOverflow={false}
       destroyTooltipOnHide
-      overlayInnerStyle={{ padding: 6 }}
+      overlayStyle={{ pointerEvents: 'none' }}
+      overlayInnerStyle={{ padding: 6, pointerEvents: 'none' }}
       content={<PreviewPlayer src={src} rate={rate} size={size} sound={sound} />}
     >
       <video
@@ -108,15 +115,23 @@ export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: st
 /** 原始素材图缩略图，鼠标悬浮显示大图 */
 export function ImageThumb({ path }: { path: string }) {
   const src = mediaUrl(path);
+  const h = Math.floor(window.innerHeight * 0.78);
+  const w = Math.round(h * (9 / 16));
   return (
     <WithFileMenu path={path} kind="图片">
     <Popover
       placement="right"
-      mouseEnterDelay={0.25}
+      mouseEnterDelay={0.2}
+      mouseLeaveDelay={0.05}
+      autoAdjustOverflow={false}
       destroyTooltipOnHide
-      overlayInnerStyle={{ padding: 6 }}
+      overlayStyle={{ pointerEvents: 'none' }}
+      overlayInnerStyle={{ padding: 6, pointerEvents: 'none' }}
       content={
-        <img src={src} style={{ display: 'block', maxHeight: '80vh', maxWidth: '60vw', borderRadius: 6 }} />
+        <img
+          src={src}
+          style={{ display: 'block', width: w, height: h, objectFit: 'contain', background: '#111', borderRadius: 6, pointerEvents: 'none' }}
+        />
       }
     >
       <img

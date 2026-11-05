@@ -274,6 +274,23 @@ export default function FlowPool() {
     { title: '账号', dataIndex: 'accountEmail', width: 180, ellipsis: true },
     { title: '尝试', dataIndex: 'attempts', width: 56 },
     { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={v}><Text type="secondary">{v}</Text></Tooltip> },
+    {
+      title: '操作', width: 96, fixed: 'right' as const,
+      render: (_: any, r: FlowRow) => {
+        const busyRow = r.status === 'assigned' || r.status === 'running';
+        const hasVideo = !!r.outputPath && (r.status === 'done' || r.status === 'generated');
+        return (
+          <Popconfirm
+            title="重新生成这一条？"
+            description={hasVideo ? '生成成功后会替换掉现在的视频' : undefined}
+            disabled={busyRow}
+            onConfirm={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成，点「开始」后会排队生成')}
+          >
+            <Button size="small" disabled={busyRow}>🔁 重新生成</Button>
+          </Popconfirm>
+        );
+      },
+    },
   ];
 
   const accountColumns = [

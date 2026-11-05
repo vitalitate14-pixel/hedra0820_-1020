@@ -131,8 +131,11 @@ export interface FlowSlotView {
   pluginConnected: boolean;
   points: number | null;
   currentUrl?: string;
+  assignedTotal: number;
   doneCount: number;
   failCount: number;
+  returnedCount: number;
+  failReasons: string[];
   rowIds: string[];
   message?: string;
   startedAt: number;
@@ -147,6 +150,17 @@ export type FlowAccountRunState =
   | 'error'      // 出错
   | 'skipped'    // 手动跳过/浏览器已被手动打开
   | 'cooldown';  // 冷却中（之前积分用完）
+
+export interface FlowAccountStateInfo {
+  state: FlowAccountRunState;
+  message?: string;
+  assignedCount?: number;
+  doneCount?: number;
+  failCount?: number;
+  returnedCount?: number;
+  failReasons?: string[];
+  points?: number | null;
+}
 
 export interface FlowLogItem {
   ts: number;
@@ -169,7 +183,7 @@ export interface FlowPoolState {
   settings: FlowPoolSettings;
   rows: FlowRow[];
   slots: FlowSlotView[];
-  accountStates: Record<number, { state: FlowAccountRunState; message?: string }>;
+  accountStates: Record<number, FlowAccountStateInfo>;
   accountRecords: Record<number, FlowAccountRecord>;
   consecutiveFailures: number;
   alert?: FlowPoolAlert | null;

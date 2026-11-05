@@ -357,23 +357,35 @@ export default function FlowPool() {
       render: (v: string, a: AccountItem) => <Space size={4}><span>{v}</span>{a.tags.map((t) => <Tag key={t}>{t}</Tag>)}</Space>,
     },
     {
-      title: '轮换状态', width: 220,
+      title: '轮换状态', width: 280,
       render: (_: any, a: AccountItem) => {
         const slot = slotOf(a.id);
         const st = state.accountStates[a.id];
+        const reasons = slot?.failReasons?.length ? slot.failReasons : (st?.failReasons || []);
+        const reasonText = reasons.length ? `未完成原因：${reasons.join('；')}` : '';
         if (slot) {
           return (
-            <Space direction="vertical" size={0}>
+            <Space direction="vertical" size={0} style={{ maxWidth: '100%' }}>
               <Tag color={slot.pluginConnected ? 'processing' : 'warning'}>{PHASE_TEXT[slot.phase]}</Tag>
               {slot.message ? <Text type="secondary" style={{ fontSize: 12 }}>{slot.message}</Text> : null}
+              {reasonText ? (
+                <Tooltip title={reasonText}>
+                  <Text type="danger" style={{ fontSize: 12, maxWidth: 260 }} ellipsis>{reasonText}</Text>
+                </Tooltip>
+              ) : null}
             </Space>
           );
         }
         if (!st) return selectedIds.includes(a.id) ? <Tag>待运行</Tag> : null;
         return (
-          <Space direction="vertical" size={0}>
+          <Space direction="vertical" size={0} style={{ maxWidth: '100%' }}>
             <Tag color={ACCOUNT_STATE[st.state].color}>{ACCOUNT_STATE[st.state].text}</Tag>
             {st.message ? <Text type="secondary" style={{ fontSize: 12 }}>{st.message}</Text> : null}
+            {reasonText ? (
+              <Tooltip title={reasonText}>
+                <Text type={st.state === 'exhausted' ? 'warning' : 'danger'} style={{ fontSize: 12, maxWidth: 260 }} ellipsis>{reasonText}</Text>
+              </Tooltip>
+            ) : null}
           </Space>
         );
       },
@@ -382,7 +394,8 @@ export default function FlowPool() {
       title: '积分', width: 70,
       render: (_: any, a: AccountItem) => {
         const slot = slotOf(a.id);
-        const v = slot ? slot.points : state.accountRecords[a.id]?.lastPoints;
+        const st = state.accountStates[a.id];
+        const v = slot ? slot.points : (st?.points ?? state.accountRecords[a.id]?.lastPoints);
         return v == null ? <Text type="secondary">-</Text> : v;
       },
     },
@@ -403,8 +416,15 @@ export default function FlowPool() {
       },
     },
     {
-      title: '本次/累计生成', width: 110,
-      render: (_: any, a: AccountItem) => `${slotOf(a.id)?.doneCount ?? 0} / ${state.accountRecords[a.id]?.totalGenerated ?? 0}`,
+      title: '本次/累计生成', width: 140,
+      render: (_: any, a: AccountItem) => {
+        const slot = slotOf(a.id);
+        const st = state.accountStates[a.id];
+        const doneThis = slot ? slot.doneCount : (st?.doneCount ?? 0);
+        const assignedThis = slot ? slot.assignedTotal : (st?.assignedCount ?? 0);
+        const total = state.accountRecords[a.id]?.totalGenerated ?? 0;
+        return `本次 ${doneThis}${assignedThis ? `/${assignedThis}` : ''} · 累计 ${total}`;
+      },
     },
     {
       title: '上次项目链接（轮换池专用）', width: 240, ellipsis: true,

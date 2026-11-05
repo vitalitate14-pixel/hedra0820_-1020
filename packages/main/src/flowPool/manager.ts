@@ -14,7 +14,7 @@ import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listP
 import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
-  FlowAccountRecord, FlowAccountRunState, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
+  FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
   FlowRow, FlowSlotPhase, FlowSlotView,
 } from './types';
 
@@ -43,7 +43,9 @@ interface Slot {
   pageWsUrl?: string;
   doneCount: number;
   failCount: number;
-  /** 本次运行已经领取（成功提交给插件）的条数 */
+  returnedCount: number;
+  failReasons: string[];
+  /** 本次运行已经领取（分配给该账号）的条数 */
   assignedTotal: number;
   chunkId?: string;
   chunkRowIds: string[];
@@ -124,7 +126,7 @@ export class FlowPoolManager {
   private paused = false;
   private serverError?: string;
   private slots = new Map<number, Slot>();
-  private accountStates: Record<number, { state: FlowAccountRunState; message?: string }> = {};
+  private accountStates: Record<number, FlowAccountStateInfo> = {};
   private consecutiveFailures = 0;
   private alert: FlowPoolAlert | null = null;
   private logs: FlowLogItem[] = [];
@@ -212,8 +214,11 @@ export class FlowPoolManager {
         pluginConnected: !!s.clientId,
         points: s.points,
         currentUrl: s.currentUrl,
+        assignedTotal: s.assignedTotal,
         doneCount: s.doneCount,
         failCount: s.failCount,
+        returnedCount: s.returnedCount,
+        failReasons: s.failReasons,
         rowIds: s.chunkRowIds,
         message: s.message,
         startedAt: s.startedAt,
@@ -506,15 +511,55 @@ export class FlowPoolManager {
     }
   }
 
+  private addSlotFailReason(slot: Slot, text: string) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    if (!slot.failReasons.includes(clean)) slot.failReasons.push(clean);
+  }
+
+  private syncSlotProgress(slot: Slot) {
+    if (slot.phase === 'running') {
+      const total = slot.assignedTotal || slot.chunkRowIds.length;
+      const done = slot.doneCount;
+      const fail = slot.failCount;
+      const ret = slot.returnedCount;
+      const rem = Math.max(0, total - done - fail - ret);
+      const parts = [`分配 ${total} 条：已完成 ${done}`];
+      if (rem > 0) parts.push(`生成中 ${rem}`);
+      if (fail > 0) parts.push(`失败 ${fail}`);
+      if (ret > 0) parts.push(`未完成退回 ${ret}`);
+      slot.message = parts.join('，');
+    }
+    this.accountStates[slot.accountId] = {
+      state: 'active',
+      message: slot.message,
+      assignedCount: slot.assignedTotal,
+      doneCount: slot.doneCount,
+      failCount: slot.failCount,
+      returnedCount: slot.returnedCount,
+      failReasons: [...slot.failReasons],
+      points: slot.points,
+    };
+  }
+
   /** 把 slot 当前批次里还没完成的行退回队列 */
   private releaseChunk(slot: Slot, reason: string, countAttempt: boolean) {
+    let runningReleased = 0;
     for (const id of slot.chunkRowIds) {
       const r = this.rowById(id);
-      if (r && (r.status === 'assigned' || r.status === 'running')) this.failRow(r, reason, countAttempt);
+      if (r && (r.status === 'assigned' || r.status === 'running')) {
+        if (r.status === 'running') runningReleased++;
+        this.failRow(r, reason, countAttempt);
+      }
+    }
+    if (runningReleased > 0) {
+      slot.returnedCount += runningReleased;
+      this.addSlotFailReason(slot, `${runningReleased} 条未完成退回（${reason}）`);
     }
     slot.chunkRowIds = [];
     slot.chunkPaths = {};
     slot.chunkId = undefined;
+    this.syncSlotProgress(slot);
     this.save();
   }
 
@@ -637,8 +682,9 @@ export class FlowPoolManager {
       if (msg.status === 'success') this.startFinalize(slot, row, String(msg.download_path || ''));
       else if (msg.status === 'failed') {
         // 插件内部可能还会自动重试这一条，以本批结束时的汇总结果为准，这里只做提示
-        row.message = `插件报告失败（等本批结束确认）：${msg.message || '未知原因'}`;
-        this.log(`⚠️ ${row.groupName} 插件报告失败（${slot.email}）：${msg.message || ''}`, 'warn');
+        const cleanMsg = String(msg.message || '未知原因').replace(/^(提交失败:\s*|未提交生成：\s*)/, '');
+        row.message = `插件报告失败（等本批结束确认）：${cleanMsg}`;
+        this.log(`⚠️ ${row.groupName} 插件报告失败（${slot.email}）：${cleanMsg}`, 'warn');
         this.emit();
       }
       return;
@@ -657,11 +703,14 @@ export class FlowPoolManager {
         if (r.status === 'success') this.startFinalize(slot, row, String(r.download_path || ''));
         else if (batchExhausted && (isPtsErr(r.message) || !r.message || r.message === '未完成')) {
           returnedCount++;
+          slot.returnedCount++;
           this.failRow(row, '账号积分不足，已退回队列换下一个账号', false);
         } else {
           slot.chunkFail++;
           slot.failCount++;
-          this.failRow(row, `生成失败：${r.message || '未完成'}`);
+          const cleanReason = String(r.message || '未完成').replace(/^(提交失败:\s*|未提交生成：\s*)/, '');
+          this.addSlotFailReason(slot, `${row.groupName}：${cleanReason}`);
+          this.failRow(row, `生成失败：${cleanReason}`);
         }
       }
       await Promise.all([...slot.finalizing.values()]);
@@ -671,17 +720,24 @@ export class FlowPoolManager {
         if (row && row.status === 'running') {
           if (batchExhausted) {
             returnedCount++;
+            slot.returnedCount++;
             this.failRow(row, '账号积分不足，已退回队列换下一个账号', false);
           } else {
-            this.failRow(row, '插件未汇报结果');
+            slot.chunkFail++;
+            slot.failCount++;
+            this.addSlotFailReason(slot, `${row.groupName}：插件未汇报结果`);
+            this.failRow(row, '生成失败：插件未汇报结果');
           }
         }
+      }
+      if (returnedCount > 0) {
+        this.addSlotFailReason(slot, `${returnedCount} 条因积分不足未生成（已退回队列换下一个账号）`);
       }
       if (!this.slots.has(slot.accountId)) return;
       const ok = slot.chunkSuccess;
       const bad = slot.chunkFail;
       this.log(
-        `🏁 ${slot.email} 本批完成：✅ ${ok} 条，❌ ${bad} 条${returnedCount ? `，↩️ 因积分不足退回 ${returnedCount} 条` : ''}${msg.stopped ? '（插件被手动停止）' : ''}`,
+        `🏁 ${slot.email} 本批完成（分配 ${slot.assignedTotal} 条）：✅ 成功 ${ok} 条，❌ 失败 ${bad} 条${returnedCount ? `，↩️ 积分不足退回 ${returnedCount} 条` : ''}${slot.failReasons.length ? `（原因：${slot.failReasons.join('；')}）` : ''}${msg.stopped ? '（插件被手动停止）' : ''}`,
         ok ? 'success' : 'warn',
       );
       slot.chunkRowIds = [];
@@ -689,6 +745,7 @@ export class FlowPoolManager {
       slot.chunkId = undefined;
       slot.phase = 'idle';
       slot.busy = false;
+      this.syncSlotProgress(slot);
       this.save();
       if (batchExhausted) {
         this.record(slot.accountId).exhaustedAt = now();
@@ -723,8 +780,10 @@ export class FlowPoolManager {
     if (!src) {
       slot.chunkFail++;
       slot.failCount++;
+      this.addSlotFailReason(slot, `${row.groupName}：下载目录未找到视频`);
       this.failRow(row, `插件报告成功，但在下载目录里没找到视频：${join(slot.downloadDir, rel)}`);
       this.log(`⚠️ ${row.groupName} 下载文件没找到（${slot.downloadDir}）`, 'warn');
+      this.syncSlotProgress(slot);
       this.save();
       this.emit();
       return;
@@ -746,11 +805,16 @@ export class FlowPoolManager {
       const tk = todayKey();
       if (rec.dayKey !== tk) { rec.dayKey = tk; rec.dayGenerated = 0; }
       rec.dayGenerated = (rec.dayGenerated || 0) + 1;
+      rec.lastUsedAt = now();
       this.consecutiveFailures = 0;
-      this.log(`🎬 ${outputFileName(row.groupName)} 已保存（${slot.email}）`, 'success');
+      this.syncSlotProgress(slot);
+      this.log(`🎬 ${outputFileName(row.groupName)} 已保存（${slot.email}，已完成 ${slot.doneCount}/${slot.assignedTotal || slot.doneCount}）`, 'success');
     } catch (e: any) {
       slot.chunkFail++;
+      slot.failCount++;
+      this.addSlotFailReason(slot, `${row.groupName}：移动视频失败（${e?.message || e}）`);
       this.failRow(row, `移动视频失败：${e?.message || e}`);
+      this.syncSlotProgress(slot);
     }
     this.save();
     this.emit();
@@ -822,12 +886,12 @@ export class FlowPoolManager {
     const slot: Slot = {
       accountId, email, phase: 'launching', port, profileRoot,
       downloadDir: getProfileDownloadDir(profileRoot),
-      points: null, doneCount: 0, failCount: 0, assignedTotal: 0, chunkRowIds: [], chunkPaths: {},
+      points: null, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [], assignedTotal: 0, chunkRowIds: [], chunkPaths: {},
       chunkSuccess: 0, chunkFail: 0, finalizing: new Map(), startedAt: now(), lastProgressAt: now(), busy: false,
       triedLastUrl: !!rec.lastProjectUrl, newProjectTries: 0, worked: false,
     };
     this.slots.set(accountId, slot);
-    this.accountStates[accountId] = { state: 'active' };
+    this.accountStates[accountId] = { state: 'active', assignedCount: 0, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [] };
     rec.lastRunAt = now();
     this.log(`🌐 启动 ${email}${rec.lastProjectUrl ? '（打开上次的项目）' : '（首次运行，将自动新建项目）'}`);
 
@@ -873,9 +937,29 @@ export class FlowPoolManager {
 
   private async closeSlot(slot: Slot, state: FlowAccountRunState, message?: string) {
     if (!this.slots.has(slot.accountId)) return;
+    const pid = slot.pid;
+    // 关闭浏览器前，再读取一次最终剩余积分（仅在已工作过且插件连接存活、非手动停止时执行）
+    if (this.running && slot.worked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
+      slot.phase = 'probing';
+      slot.message = '关闭前读取最终剩余积分…';
+      this.emit();
+      try {
+        const res = await this.server.call(slot.clientId, 'get_points', { force: true }, 15_000);
+        const v = res?.data?.remaining_points;
+        const finalPts = typeof v === 'number' ? v : (v != null && !isNaN(Number(v)) ? Number(v) : null);
+        if (finalPts != null) {
+          slot.points = finalPts;
+          const rec = this.record(slot.accountId);
+          rec.lastPoints = finalPts;
+          if (finalPts < Math.max(1, this.settings.costPerTask)) rec.exhaustedAt = now();
+          this.log(`🔢 ${slot.email} 关闭前最终积分：${finalPts}`);
+        }
+      } catch (e: any) {
+        this.log(`⚠️ ${slot.email} 关闭前读取积分未响应：${e?.message || e}`, 'warn');
+      }
+    }
     slot.phase = 'closing';
     this.emit();
-    const pid = slot.pid;
     if (pid && isPidAlive(pid)) {
       try {
         await Promise.race([closeChromeProcess(pid), new Promise((r) => setTimeout(r, 20000))]);
@@ -888,9 +972,32 @@ export class FlowPoolManager {
     try { if (emailToPidMap.get(slot.email) === pid) emailToPidMap.delete(slot.email); } catch { }
     for (const [cid, aid] of [...this.clientAccount.entries()]) if (aid === slot.accountId) this.clientAccount.delete(cid);
     this.slots.delete(slot.accountId);
-    if (slot.worked) this.record(slot.accountId).lastUsedAt = now();
-    const summary = `${message ? `${message}，` : ''}本次完成 ${slot.doneCount} 个，已关闭浏览器`;
-    this.accountStates[slot.accountId] = { state, message: summary };
+    const rec = this.record(slot.accountId);
+    if (slot.worked) rec.lastUsedAt = now();
+    const finalPts = slot.points ?? rec.lastPoints ?? null;
+    const parts: string[] = [];
+    if (message) parts.push(message);
+    if (slot.assignedTotal > 0) {
+      const sub = [`分配 ${slot.assignedTotal} 条`, `完成 ${slot.doneCount} 个`];
+      if (slot.failCount > 0) sub.push(`失败 ${slot.failCount} 个`);
+      if (slot.returnedCount > 0) sub.push(`未完成退回 ${slot.returnedCount} 个`);
+      parts.push(sub.join('，'));
+    } else {
+      parts.push(`本次完成 ${slot.doneCount} 个`);
+    }
+    if (finalPts != null) parts.push(`最终积分 ${finalPts}`);
+    parts.push('已关闭浏览器');
+    const summary = parts.join(' · ');
+    this.accountStates[slot.accountId] = {
+      state,
+      message: summary,
+      assignedCount: slot.assignedTotal,
+      doneCount: slot.doneCount,
+      failCount: slot.failCount,
+      returnedCount: slot.returnedCount,
+      failReasons: [...slot.failReasons],
+      points: finalPts,
+    };
     this.save();
     this.emit();
   }
@@ -1149,11 +1256,16 @@ export class FlowPoolManager {
       r.status = 'failed';
       r.attempts = (r.attempts || 0) + 1;
       r.message = '图片上传被拒（已自动水平翻转重传，仍然失败）';
+      slot.assignedTotal++;
+      slot.chunkFail++;
+      slot.failCount++;
+      this.addSlotFailReason(slot, `${r.groupName}：图片上传被拒`);
     }
     slot.chunkRowIds = okRows.map((r) => r.id);
     if (!okRows.length) {
       slot.chunkId = undefined;
       slot.phase = 'idle';
+      this.syncSlotProgress(slot);
       this.save();
       return;
     }
@@ -1209,8 +1321,8 @@ export class FlowPoolManager {
     }
     slot.phase = 'running';
     slot.lastProgressAt = now();
-    slot.message = `生成中：${okRows.length} 条`;
-    this.log(`📨 ${slot.email} 领取 ${okRows.length} 条（积分 ${points ?? '未知'}）`);
+    this.syncSlotProgress(slot);
+    this.log(`📨 ${slot.email} 领取 ${okRows.length} 条（当前积分 ${points ?? '未知'}）`);
     this.save();
     // busy 保持为 true，直到 hosted_batch_finished
   }

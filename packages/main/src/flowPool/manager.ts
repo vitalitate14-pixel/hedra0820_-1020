@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { homedir } from 'node:os';
 import { Notification, shell } from 'electron';
 import getPort from 'get-port';
 import { IPC } from '@main/IPC';
@@ -9,7 +10,7 @@ import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { closeChromeProcess, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, findAssets, flipImage, getProfileDownloadDir, getProfileDownloadDirs, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, getProfileDownloadDir, getProfileDownloadDirs, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -134,6 +135,10 @@ export class FlowPoolManager {
     }
     if (this.data.rows.some((r) => !r.imagePath || !existsSync(r.imagePath))) {
       findAssets(this.data.rows, this.settings.materialDir);
+      this.save(true);
+    }
+    if (this.data.rows.length && this.settings.outputDir) {
+      this.refreshGenerated();
       this.save(true);
     }
     this.server.on('connect', (c: FlowPluginClient) => this.onClient(c));
@@ -262,8 +267,19 @@ export class FlowPoolManager {
 
   private refreshGenerated(rows = this.data.rows) {
     let n = 0;
+    const dlDirs = [join(homedir(), 'Downloads')];
     for (const r of rows) {
       if (r.status === 'assigned' || r.status === 'running') continue;
+      // 找回：插件已经下载完、但还没移到保存目录的视频（比如中途重启了 Hedra）
+      if (this.settings.outputDir && !(r as any).forceRegenerate && !isGenerated(this.settings.outputDir, r.groupName)) {
+        const stray = findDownloadedByName(dlDirs, outputFileName(r.groupName));
+        if (stray) {
+          try {
+            moveToOutput(stray, this.settings.outputDir, r.groupName);
+            this.log(`♻️ 找回已下载的视频：${outputFileName(r.groupName)}`, 'success');
+          } catch { }
+        }
+      }
       const p = isGenerated(this.settings.outputDir, r.groupName);
       if (p) {
         if (r.status !== 'done') r.status = 'generated';
@@ -321,6 +337,8 @@ export class FlowPoolManager {
 
     const missingRows = this.data.rows.filter((r) => !r.imagePath || !existsSync(r.imagePath));
     if (missingRows.length) findAssets(missingRows, s.materialDir);
+    for (const r of this.data.rows) if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
+    this.refreshGenerated();
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
       if (!(r as any).forceRegenerate) {

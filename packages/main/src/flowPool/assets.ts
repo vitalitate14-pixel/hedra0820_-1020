@@ -297,27 +297,53 @@ export function locateDownloaded(downloadDirOrDirs: string | string[], downloadP
   const allDirs = [...new Set([...dirs, join(homedir(), 'Downloads')].filter(Boolean))];
   const rel = downloadPath.split('/').filter(Boolean);
   const flat = rel[rel.length - 1];
+  const tail = rel.slice(1); // 去掉第一级（插件会自己加 Flow/ 前缀）
 
   for (const downloadDir of allDirs) {
-    const candidates = [join(downloadDir, ...rel), join(downloadDir, flat)];
+    const candidates = [
+      join(downloadDir, ...rel),
+      join(downloadDir, 'Flow', ...rel),
+      join(downloadDir, 'Flow', ...tail),
+      join(downloadDir, flat),
+    ];
     for (const c of candidates) {
       try {
         if (existsSync(c) && statSync(c).size > 0 && !existsSync(`${c}.crdownload`)) return c;
       } catch { }
     }
-    // 重名时 Chrome 会改成「名字 (1).mp4」
-    const stem = flat.replace(/\.mp4$/i, '');
-    for (const dir of [join(downloadDir, ...rel.slice(0, -1)), downloadDir]) {
-      try {
-        const hit = readdirSync(dir)
-          .filter((n) => n.startsWith(`${stem} (`) && n.toLowerCase().endsWith('.mp4'))
-          .map((n) => join(dir, n))
-          .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
-        if (hit) return hit;
-      } catch { }
-    }
   }
-  return null;
+  // 兜底：在下载目录的 Flow/、HedraFlow/ 子目录里按文件名找（含「名字 (1).mp4」）
+  return findDownloadedByName(allDirs, flat);
+}
+
+/** 按文件名在下载目录（及 Flow/、HedraFlow/ 下两层子目录）中查找最新的视频 */
+export function findDownloadedByName(dirs: string[], fileName: string): string | null {
+  const stem = fileName.replace(/\.mp4$/i, '');
+  const hits: string[] = [];
+  const scan = (dir: string, depth: number) => {
+    let ents: import('node:fs').Dirent[] = [];
+    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth > 0) scan(full, depth - 1);
+      } else if (e.name === fileName || (e.name.startsWith(`${stem} (`) && e.name.toLowerCase().endsWith('.mp4'))) {
+        try {
+          if (statSync(full).size > 0 && !existsSync(`${full}.crdownload`)) hits.push(full);
+        } catch { }
+      }
+    }
+  };
+  for (const d of [...new Set(dirs)]) {
+    scan(join(d, 'Flow'), 2);
+    scan(join(d, 'HedraFlow'), 2);
+    scan(d, 0);
+  }
+  if (!hits.length) return null;
+  hits.sort((a, b) => {
+    try { return statSync(b).mtimeMs - statSync(a).mtimeMs; } catch { return 0; }
+  });
+  return hits[0];
 }
 
 /** 把下载好的视频移动到输出目录，命名为「图片组名字.mp4」（已存在则覆盖旧的） */

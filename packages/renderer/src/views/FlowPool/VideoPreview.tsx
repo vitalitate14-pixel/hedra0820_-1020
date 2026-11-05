@@ -1,0 +1,75 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Popover } from 'antd';
+
+/** 本地视频 → hedra-media:// 地址（主进程 mediaProtocol 提供） */
+export function mediaUrl(p: string, mtime?: number) {
+  const enc = p.split('/').map(encodeURIComponent).join('/');
+  return `hedra-media://local${enc.startsWith('/') ? '' : '/'}${enc}${mtime ? `?v=${mtime}` : ''}`;
+}
+
+function PreviewPlayer({ src, rate, size }: { src: string; rate: number; size: 'large' | 'original' }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const [nat, setNat] = useState<{ w: number; h: number } | null>(null);
+  const applyRate = () => {
+    const v = ref.current;
+    if (v) v.playbackRate = rate || 1;
+  };
+  useEffect(applyRate, [rate]);
+
+  const maxW = Math.floor(window.innerWidth * 0.9);
+  const maxH = Math.floor(window.innerHeight * 0.9);
+  let style: React.CSSProperties;
+  if (size === 'original' && nat) {
+    // 原始尺寸（按物理像素换算成屏幕上的真实大小），超出屏幕时等比缩小
+    const dpr = window.devicePixelRatio || 1;
+    const scale = Math.min(1, maxW / (nat.w / dpr), maxH / (nat.h / dpr));
+    style = { width: Math.round((nat.w / dpr) * scale), height: Math.round((nat.h / dpr) * scale) };
+  } else {
+    style = { height: Math.min(maxH, Math.floor(window.innerHeight * 0.8)), maxWidth: maxW };
+  }
+  return (
+    <div>
+      <video
+        ref={ref}
+        src={src}
+        autoPlay
+        muted
+        loop
+        playsInline
+        style={{ display: 'block', background: '#000', borderRadius: 6, ...style }}
+        onLoadedMetadata={(e) => {
+          const v = e.currentTarget;
+          setNat({ w: v.videoWidth, h: v.videoHeight });
+          applyRate();
+          v.play().catch(() => { });
+        }}
+        onPlay={applyRate}
+      />
+      <div style={{ fontSize: 12, color: '#888', marginTop: 4 }}>
+        {rate}× 倍速预览{nat ? ` · ${nat.w}×${nat.h}` : ''}（静音）
+      </div>
+    </div>
+  );
+}
+
+/** 表格里的成片缩略图，鼠标悬浮弹出自动播放的大窗口预览 */
+export function VideoThumb({ path, rate, size, mtime }: { path: string; rate: number; size: 'large' | 'original'; mtime?: number }) {
+  const src = mediaUrl(path, mtime);
+  return (
+    <Popover
+      placement="left"
+      mouseEnterDelay={0.25}
+      destroyTooltipOnHide
+      overlayInnerStyle={{ padding: 6 }}
+      content={<PreviewPlayer src={src} rate={rate} size={size} />}
+    >
+      <video
+        src={`${src}#t=0.5`}
+        preload="metadata"
+        muted
+        playsInline
+        style={{ width: 40, height: 64, objectFit: 'cover', background: '#000', borderRadius: 4, display: 'block', cursor: 'zoom-in' }}
+      />
+    </Popover>
+  );
+}

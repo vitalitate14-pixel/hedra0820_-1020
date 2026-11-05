@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Badge, Button, Card, Checkbox, Col, Divider, Empty, Input, InputNumber, Modal, Popconfirm, Row, Segmented,
-  Select, Space, Table, Tabs, Tag, Tooltip, Typography, message,
+  Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
+import { VideoThumb } from './VideoPreview';
 import { IPC } from '@renderer/IPC';
 import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState } from '@mainTypes';
 import { clipboardToGrid, parseToolkitGrid } from './toolkitParser';
@@ -237,6 +238,12 @@ export default function FlowPool() {
       render: (s: FlowRow['status']) => <Tag color={ROW_STATUS[s].color}>{ROW_STATUS[s].text}</Tag>,
     },
     {
+      title: '成片', width: 64, align: 'center' as const,
+      render: (_: any, r: FlowRow) => r.outputPath && (r.status === 'done' || r.status === 'generated')
+        ? <VideoThumb path={r.outputPath} mtime={r.updatedAt} rate={settings.previewRate || 3} size={settings.previewSize || 'large'} />
+        : null,
+    },
+    {
       title: '图片名字', dataIndex: 'imageName', width: 200, ellipsis: true,
       render: (v: string, r: FlowRow) => (
         <Space size={4}>
@@ -392,6 +399,15 @@ export default function FlowPool() {
               <InputNumber min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} />
               <span>每条积分</span>
               <InputNumber min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} />
+              <Tooltip title="每批开始前先删掉当前 Flow 项目里的所有图片和视频（已下载保存的不受影响），选素材面板里只剩本批的图，不容易选错/选不上">
+                <span>每批前清空项目 <Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></span>
+              </Tooltip>
+              <span>预览倍速</span>
+              <Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })}
+                options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} />
+              <span>预览尺寸</span>
+              <Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })}
+                options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} />
               <span>任务间隔(秒)</span>
               <InputNumber min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} />
             </Space>

@@ -14,6 +14,9 @@ import { evdRemoteUrl } from './const';
 import { initNoteWidgetIPCHandlers } from './helpers/noteWidgetManager';
 import { openBrowserSwitcher } from './helpers/browserSwitcherManager';
 import { optimizeOversizedInlineNoteImages } from './helpers/metaMigration';
+import { registerMediaProtocol, registerMediaSchemePrivileges } from './flowPool/mediaProtocol';
+
+registerMediaSchemePrivileges();
 
 
 /**
@@ -47,6 +50,7 @@ app.on('activate', restoreOrCreateWindow);
 app
   .whenReady()
   .then(() => {
+    try { registerMediaProtocol(); } catch (e) { console.error('[MediaProtocol]', e); }
     if (!import.meta.env.isDev) {
       EVDInit({
         remoteUrl: evdRemoteUrl,

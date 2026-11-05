@@ -40,6 +40,12 @@ export interface FlowPoolSettings {
   materialDir: string;
   /** 视频保存文件夹 */
   outputDir: string;
+  /** 每批开始前先清空当前 Flow 项目里的所有媒体（让选素材面板里只有本批图片） */
+  clearBeforeBatch: boolean;
+  /** 成片悬浮预览倍速 */
+  previewRate: number;
+  /** 悬浮预览尺寸：large=大窗口（按屏幕高度），original=视频原始尺寸 */
+  previewSize: 'large' | 'original';
   model: string;
   aspectRatio: '9:16' | '16:9';
   duration: number;

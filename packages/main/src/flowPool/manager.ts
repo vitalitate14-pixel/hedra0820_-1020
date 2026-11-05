@@ -990,6 +990,26 @@ export class FlowPoolManager {
       ? Math.min(Math.floor(points / cost), Math.max(1, this.settings.maxPerChunk))
       : Math.max(1, this.settings.fallbackChunk);
 
+    // 5) 领取任务前：清空当前项目里的所有媒体，让选素材面板里只剩本批要用的图片
+    if (this.settings.clearBeforeBatch) {
+      if (slot.finalizing.size) {
+        slot.phase = 'idle';
+        slot.message = '等上一批视频保存完再清空项目…';
+        return;
+      }
+      slot.phase = 'probing';
+      slot.message = '清空当前项目里的旧内容…';
+      this.emit();
+      try {
+        const r = await this.server.call(slot.clientId!, 'clear_media', {}, 40_000);
+        const d = r?.data || {};
+        if (d.before) this.log(`🧹 ${slot.email} 已清空项目旧内容（${d.before} → ${d.after ?? '?'} 个）${r?.success ? '' : '，部分没删掉'}`, r?.success ? 'info' : 'warn');
+      } catch (e: any) {
+        this.log(`⚠️ ${slot.email} 清空项目失败：${e?.message || e}（继续生成）`, 'warn');
+      }
+      if (!this.slots.has(slot.accountId) || !this.running) return;
+    }
+
     // 5) 领取任务
     const chunk = this.dispatchable().slice(0, want);
     if (!chunk.length) {

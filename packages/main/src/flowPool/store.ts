@@ -11,6 +11,9 @@ import type { FlowAccountRecord, FlowPoolSettings, FlowRow } from './types';
 export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   materialDir: '',
   outputDir: '',
+  clearBeforeBatch: true,
+  previewRate: 3,
+  previewSize: 'large',
   model: 'omni_1_1_flash',
   aspectRatio: '9:16',
   duration: 8,

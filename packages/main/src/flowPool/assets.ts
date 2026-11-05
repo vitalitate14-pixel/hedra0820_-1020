@@ -383,20 +383,16 @@ function moveFile(src: string, dst: string) {
   }
 }
 
-function stamp() {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-}
 
-/** 把旧视频挪进「保存目录/_旧视频回收站/」，名字后面加时间，不会彻底删除 */
+/** 把旧视频挪进「保存目录/_旧视频回收站/」，保持原名；回收站里已有同名的才加 (1)(2)… 避免覆盖，不会彻底删除 */
 export function trashOldVideo(file: string, outputDir: string) {
   if (!existsSync(file)) return null;
   const dir = join(outputDir, OLD_VIDEO_TRASH);
   mkdirSync(dir, { recursive: true });
   const ext = extname(file);
-  let dst = join(dir, `${basename(file, ext)}_${stamp()}${ext}`);
-  for (let i = 2; existsSync(dst); i++) dst = join(dir, `${basename(file, ext)}_${stamp()}_${i}${ext}`);
+  const base = basename(file, ext);
+  let dst = join(dir, `${base}${ext}`);
+  for (let i = 1; existsSync(dst); i++) dst = join(dir, `${base} (${i})${ext}`);
   moveFile(file, dst);
   return dst;
 }

@@ -289,14 +289,10 @@ export default function FlowPool() {
         const busyRow = r.status === 'assigned' || r.status === 'running';
         const hasVideo = !!r.outputPath && (r.status === 'done' || r.status === 'generated');
         return (
-          <Popconfirm
-            title="重新生成这一条？"
-            description={hasVideo ? '生成成功后会替换掉现在的视频' : undefined}
-            disabled={busyRow}
-            onConfirm={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成，点「开始」后会排队生成')}
-          >
-            <Button size="small" disabled={busyRow}>🔁 重新生成</Button>
-          </Popconfirm>
+          <Tooltip title={hasVideo ? '生成成功后会替换掉现在的视频' : undefined}>
+            <Button size="small" disabled={busyRow}
+              onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 重新生成</Button>
+          </Tooltip>
         );
       },
     },

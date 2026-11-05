@@ -321,14 +321,15 @@ export type RenderMessage = {
   flowPoolFindAssets(): Promise<{ found: number; missing: number; indexed: number }>;
   flowPoolCheckGenerated(): Promise<{ generated: number }>;
   flowPoolResetRows(ids: string[] | null, onlyFailed: boolean): Promise<{ reset: number }>;
+  flowPoolFlipRows(ids: string[], flip: boolean, rerun: boolean): Promise<{ count: number }>;
   flowPoolStart(): Promise<{ ok: boolean }>;
   flowPoolPause(): Promise<void>;
   flowPoolResume(): Promise<void>;
   flowPoolStop(): Promise<void>;
   flowPoolSkipAccount(accountId: number): Promise<void>;
   flowPoolAckAlert(): Promise<void>;
-  flowPoolClearAccountProject(accountId: number): Promise<void>;
-  flowPoolClearCooldown(accountId: number): Promise<void>;
+  flowPoolClearAccountProject(accountId: number | number[]): Promise<void>;
+  flowPoolClearCooldown(accountId: number | number[]): Promise<void>;
   flowPoolOpenPath(path: string): Promise<void>;
   flowPoolReadClipboard(): Promise<{ html: string; text: string }>;
 };

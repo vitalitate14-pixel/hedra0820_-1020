@@ -34,6 +34,9 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   alertThreshold: 5,
   exhaustedCooldownHours: 24,
   newProjectEvery: 30,
+  autoFlipOnReject: false,
+  enabledGroups: [],
+  excludedGroups: [],
   accountIds: [],
 };
 

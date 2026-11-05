@@ -5,6 +5,7 @@ import {
 } from 'antd';
 import { ImageThumb, VideoThumb } from './VideoPreview';
 import { IPC } from '@renderer/IPC';
+import { stripOrdTags, getOrderFromMeta } from '@renderer/utils/tags';
 import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState } from '@mainTypes';
 import { clipboardToGrid, parseToolkitGrid } from './toolkitParser';
 
@@ -48,31 +49,30 @@ const ACCOUNT_STATE: Record<FlowAccountRunState, { color: string; text: string }
   cooldown: { color: 'purple', text: '冷却中' },
 };
 
-type AccountItem = { id: number; email: string; tags: string[] };
+type AccountItem = { id: number; email: string; tags: string[]; order?: number };
+const UNTAGGED_KEY = '__UNTAGGED__';
 
-/** 报警声：反复响，直到用户点掉弹窗 */
+/** 报警声：触发时只响三声，不再循环一直响 */
 function useAlarmSound(active: boolean) {
   useEffect(() => {
     if (!active) return;
     let ctx: AudioContext | null = null;
     try { ctx = new AudioContext(); } catch { return; }
-    const beep = () => {
-      if (!ctx) return;
-      [0, 0.35, 0.7].forEach((t) => {
-        const osc = ctx!.createOscillator();
-        const gain = ctx!.createGain();
-        osc.type = 'square';
-        osc.frequency.value = 880;
-        gain.gain.value = 0.15;
-        osc.connect(gain).connect(ctx!.destination);
-        osc.start(ctx!.currentTime + t);
-        osc.stop(ctx!.currentTime + t + 0.2);
-      });
-    };
-    beep();
-    const timer = setInterval(beep, 2500);
+    [0, 0.3, 0.6].forEach((t) => {
+      const osc = ctx!.createOscillator();
+      const gain = ctx!.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      gain.gain.value = 0.2;
+      osc.connect(gain).connect(ctx!.destination);
+      osc.start(ctx!.currentTime + t);
+      osc.stop(ctx!.currentTime + t + 0.18);
+    });
+    const timer = setTimeout(() => {
+      try { ctx?.close(); } catch { }
+    }, 1500);
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       try { ctx?.close(); } catch { }
     };
   }, [active]);
@@ -105,10 +105,15 @@ function playChime(kind: 'done' | 'partial' | 'fail') {
 export default function FlowPool() {
   const [state, setState] = useState<FlowPoolState | null>(null);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
-  const [tagFilter, setTagFilter] = useState<string>('');
+  const [accountView, setAccountView] = useState<string>('all');
+  const [pinActive, setPinActive] = useState<boolean>(true);
   const [search, setSearch] = useState('');
   const [rowFilter, setRowFilter] = useState<string>('all');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [rowPage, setRowPage] = useState<number>(1);
+  const [rowPageSize, setRowPageSize] = useState<number>(() => Number(localStorage.getItem('flowPool_rowPageSize')) || 50);
+  const [accountPage, setAccountPage] = useState<number>(1);
+  const [accountPageSize, setAccountPageSize] = useState<number>(() => Number(localStorage.getItem('flowPool_accountPageSize')) || 100);
   const [busy, setBusy] = useState(false);
   const [pastePreview, setPastePreview] = useState<{ rows: ReturnType<typeof parseToolkitGrid>['rows']; format: string } | null>(null);
   const settingsTimer = useRef<any>(null);
@@ -126,7 +131,18 @@ export default function FlowPool() {
       const list: any[] = await (window as any).db.Account.getAllAccounts();
       const ids = list.map((a) => a.id);
       const meta = ids.length ? await IPC.send('getAccountMeta', ids) : {};
-      setAccounts(list.map((a) => ({ id: a.id, email: a.email, tags: meta?.[a.id]?.tags || [] })));
+      const items: AccountItem[] = list.map((a) => ({
+        id: a.id,
+        email: a.email,
+        tags: stripOrdTags(meta?.[a.id]?.tags || []),
+        order: getOrderFromMeta(meta?.[a.id]),
+      }));
+      items.sort((a, b) => {
+        const oa = a.order ?? Number.MAX_SAFE_INTEGER;
+        const ob = b.order ?? Number.MAX_SAFE_INTEGER;
+        return oa !== ob ? oa - ob : a.id - b.id;
+      });
+      setAccounts(items);
     } catch (e) {
       console.error(e);
     }
@@ -137,7 +153,8 @@ export default function FlowPool() {
     loadAccounts();
     const off1 = IPC.on('flowPoolStateChange', (s) => setState(s));
     const off2 = IPC.on('accountDataChange', () => loadAccounts());
-    return () => { off1(); off2(); };
+    const off3 = IPC.on('accountMetaChange', () => loadAccounts());
+    return () => { off1(); off2(); off3(); };
   }, [refresh, loadAccounts]);
 
   useAlarmSound(!!state?.alert);
@@ -255,16 +272,123 @@ export default function FlowPool() {
   }, [rows, rowFilter]);
 
   // ───────── 账号
-  const allTags = useMemo(() => Array.from(new Set(accounts.flatMap((a) => a.tags))).sort(), [accounts]);
-  const shownAccounts = useMemo(() => accounts.filter((a) =>
-    (!tagFilter || a.tags.includes(tagFilter)) && (!search || a.email.toLowerCase().includes(search.toLowerCase()))), [accounts, tagFilter, search]);
+  const tagCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    let untagged = 0;
+    for (const a of accounts) {
+      if (!a.tags.length) untagged++;
+      for (const t of a.tags) map.set(t, (map.get(t) || 0) + 1);
+    }
+    return { map, untagged };
+  }, [accounts]);
+
+  const allTags = useMemo(() => Array.from(tagCounts.map.keys()).sort(), [tagCounts]);
+  const enabledGroups = settings?.enabledGroups || [];
+  const excludedGroups = settings?.excludedGroups || [];
   const selectedIds = settings?.accountIds || [];
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const slotOf = (id: number) => state?.slots.find((s) => s.accountId === id);
 
+  const todayStr = useMemo(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }, [state]);
+
+  const isUsedToday = useCallback((id: number) => {
+    const rec = state?.accountRecords?.[id];
+    const ts = rec?.lastUsedAt || rec?.lastRunAt;
+    if (!ts) return false;
+    return new Date(ts).toDateString() === new Date().toDateString() || rec?.dayKey === todayStr;
+  }, [state?.accountRecords, todayStr]);
+
+  // 1) 按「参与分组」和「排除分组」过滤后的账号池基础集合（不参与的组直接隐藏）
+  const groupFilteredAccounts = useMemo(() => {
+    return accounts.filter((a) => {
+      if (excludedGroups.length) {
+        if (excludedGroups.includes(UNTAGGED_KEY) && a.tags.length === 0) return false;
+        if (a.tags.some((t) => excludedGroups.includes(t))) return false;
+      }
+      if (enabledGroups.length) {
+        const matchUntagged = enabledGroups.includes(UNTAGGED_KEY) && a.tags.length === 0;
+        const matchTag = a.tags.some((t) => enabledGroups.includes(t));
+        if (!matchUntagged && !matchTag) return false;
+      }
+      return true;
+    });
+  }, [accounts, enabledGroups, excludedGroups]);
+
+  const accountStats = useMemo(() => {
+    let selected = 0, active = 0, unusedToday = 0, finished = 0, problem = 0;
+    for (const a of groupFilteredAccounts) {
+      if (selectedIdSet.has(a.id)) selected++;
+      const slot = state?.slots.find((s) => s.accountId === a.id);
+      const st = state?.accountStates?.[a.id];
+      if (slot || st?.state === 'active') active++;
+      if (!isUsedToday(a.id)) unusedToday++;
+      if (st?.state === 'finished') finished++;
+      if (st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0) problem++;
+    }
+    return { total: groupFilteredAccounts.length, selected, active, unusedToday, finished, problem };
+  }, [groupFilteredAccounts, selectedIdSet, state?.slots, state?.accountStates, isUsedToday]);
+
+  // 2) 再按顶部快捷视图 + 搜索词过滤，并支持运行中账号置顶
+  const shownAccounts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = groupFilteredAccounts.filter((a) => {
+      if (q && !a.email.toLowerCase().includes(q) && !a.tags.some((t) => t.toLowerCase().includes(q))) return false;
+      const slot = state?.slots.find((s) => s.accountId === a.id);
+      const st = state?.accountStates?.[a.id];
+      switch (accountView) {
+        case 'selected': return selectedIdSet.has(a.id);
+        case 'active': return !!slot || st?.state === 'active' || st?.state === 'queued';
+        case 'unused': return !isUsedToday(a.id);
+        case 'finished': return st?.state === 'finished';
+        case 'problem': return st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
+        default: return true;
+      }
+    });
+    if (pinActive && state?.slots?.length) {
+      const activeSet = new Set(state.slots.map((s) => s.accountId));
+      return [...list].sort((a, b) => (activeSet.has(b.id) ? 1 : 0) - (activeSet.has(a.id) ? 1 : 0));
+    }
+    return list;
+  }, [groupFilteredAccounts, search, accountView, selectedIdSet, state?.slots, state?.accountStates, isUsedToday, pinActive]);
+
   const setAccountSelection = (ids: number[]) => {
-    // 保持账号管理里的顺序
+    // 保持账号管理里的顺序，并自动剔除已被「排除分组」排除的账号
     const order = new Map(accounts.map((a, i) => [a.id, i]));
-    patchSettings({ accountIds: Array.from(new Set(ids)).sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)) });
+    const excludedAccountIds = new Set(
+      accounts
+        .filter((a) => excludedGroups.length && ((excludedGroups.includes(UNTAGGED_KEY) && a.tags.length === 0) || a.tags.some((t) => excludedGroups.includes(t))))
+        .map((a) => a.id),
+    );
+    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const cleaned = Array.from(new Set([...ids, ...activeSlotIds])).filter((id) => !excludedAccountIds.has(id));
+    patchSettings({ accountIds: cleaned.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)) });
+  };
+
+  const updateGroupFilter = (nextEnabled: string[], nextExcluded: string[]) => {
+    // 更改分组时自动记住，并把属于「排除分组」或不在「参与分组」内的未运行账号从已勾选里清理掉
+    const allowedSet = new Set(
+      accounts
+        .filter((a) => {
+          if (nextExcluded.length) {
+            if (nextExcluded.includes(UNTAGGED_KEY) && a.tags.length === 0) return false;
+            if (a.tags.some((t) => nextExcluded.includes(t))) return false;
+          }
+          if (nextEnabled.length) {
+            const matchUntagged = nextEnabled.includes(UNTAGGED_KEY) && a.tags.length === 0;
+            const matchTag = a.tags.some((t) => nextEnabled.includes(t));
+            if (!matchUntagged && !matchTag) return false;
+          }
+          return true;
+        })
+        .map((a) => a.id),
+    );
+    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const nextAccountIds = selectedIds.filter((id) => allowedSet.has(id) || activeSlotIds.has(id));
+    setAccountPage(1);
+    patchSettings({ enabledGroups: nextEnabled, excludedGroups: nextExcluded, accountIds: nextAccountIds });
   };
 
   const [promptView, setPromptView] = useState<{ title: string; text: string } | null>(null);
@@ -276,14 +400,20 @@ export default function FlowPool() {
     { title: '#', width: 56, render: (_: any, __: any, i: number) => i + 1 },
     {
       title: <Tooltip title="勾选「删旧」：重新生成成功后，旧视频挪进保存目录里的「_旧视频回收站」文件夹（不会彻底删除）；取消勾选：旧视频保留，新视频命名为「名字 (1).mp4」「(2)」…">操作 ⓘ</Tooltip>,
-      width: 180,
+      width: 245,
       render: (_: any, r: FlowRow) => {
         const busyRow = r.status === 'assigned' || r.status === 'running';
         return (
           <div>
-          <Space size={6}>
+          <Space size={4} wrap={false}>
             <Button size="small" disabled={busyRow}
               onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 重新生成</Button>
+            <Tooltip title={r.flippedPath ? '当前已水平翻转，点击恢复原图（失败行会同时重新排队）' : '手动将此图水平翻转（上传被拒时可点此翻转重跑）'}>
+              <Button size="small" disabled={busyRow || !r.imagePath} type={r.flippedPath ? 'default' : (r.status === 'failed' ? 'primary' : 'default')} ghost={r.status === 'failed' && !r.flippedPath}
+                onClick={() => run(() => IPC.send('flowPoolFlipRows', [r.id], !r.flippedPath, r.status === 'failed'), () => r.flippedPath ? '已恢复原图' : (r.status === 'failed' ? '已水平翻转并加入待生成' : '已水平翻转图片'))}>
+                {r.flippedPath ? '恢复原图' : (r.status === 'failed' ? '↔ 翻转重跑' : '↔ 翻转')}
+              </Button>
+            </Tooltip>
             <Tooltip title={r.replaceOld !== false ? '重新生成后，旧视频挪进「_旧视频回收站」' : '重新生成后保留旧视频，新视频加 (1)(2)… 编号'}>
               <Checkbox checked={r.replaceOld !== false}
                 onChange={(e) => IPC.send('flowPoolSetReplaceOld', [r.id], e.target.checked)}>删旧</Checkbox>
@@ -353,40 +483,58 @@ export default function FlowPool() {
 
   const accountColumns = [
     {
-      title: '邮箱', dataIndex: 'email', ellipsis: true,
-      render: (v: string, a: AccountItem) => <Space size={4}><span>{v}</span>{a.tags.map((t) => <Tag key={t}>{t}</Tag>)}</Space>,
+      title: '邮箱 / 分组', dataIndex: 'email', width: 280, ellipsis: true,
+      render: (v: string, a: AccountItem) => (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+          <Tooltip title={v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
+          {a.tags.map((t) => <Tag key={t} style={{ margin: 0 }}>{t}</Tag>)}
+        </div>
+      ),
     },
     {
-      title: '轮换状态', width: 280,
+      title: '轮换状态（单行紧凑 · 悬停看完整）', width: 340, ellipsis: true,
       render: (_: any, a: AccountItem) => {
         const slot = slotOf(a.id);
         const st = state.accountStates[a.id];
         const reasons = slot?.failReasons?.length ? slot.failReasons : (st?.failReasons || []);
-        const reasonText = reasons.length ? `未完成原因：${reasons.join('；')}` : '';
+        const reasonShort = reasons.length ? `⚠️ ${reasons.join('；')}` : '';
         if (slot) {
+          const total = slot.assignedTotal || slot.rowIds.length;
+          const rem = Math.max(0, total - slot.doneCount - slot.failCount - slot.returnedCount);
+          const brief = slot.phase === 'running' && total > 0
+            ? `${slot.doneCount}/${total} 完成${rem ? ` · 生成中 ${rem}` : ''}${slot.failCount ? ` · 败 ${slot.failCount}` : ''}`
+            : (slot.message || '');
+          const fullTip = [PHASE_TEXT[slot.phase], slot.message, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
           return (
-            <Space direction="vertical" size={0} style={{ maxWidth: '100%' }}>
-              <Tag color={slot.pluginConnected ? 'processing' : 'warning'}>{PHASE_TEXT[slot.phase]}</Tag>
-              {slot.message ? <Text type="secondary" style={{ fontSize: 12 }}>{slot.message}</Text> : null}
-              {reasonText ? (
-                <Tooltip title={reasonText}>
-                  <Text type="danger" style={{ fontSize: 12, maxWidth: 260 }} ellipsis>{reasonText}</Text>
-                </Tooltip>
-              ) : null}
-            </Space>
+            <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{fullTip}</div>}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                <Tag style={{ margin: 0, flex: 'none' }} color={slot.pluginConnected ? 'processing' : 'warning'}>{PHASE_TEXT[slot.phase]}</Tag>
+                {brief ? <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{brief}</Text> : null}
+                {reasonShort ? <Text type="danger" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{reasonShort}</Text> : null}
+              </div>
+            </Tooltip>
           );
         }
-        if (!st) return selectedIds.includes(a.id) ? <Tag>待运行</Tag> : null;
+        if (!st) return selectedIdSet.has(a.id) ? <Tag style={{ margin: 0 }}>待运行</Tag> : <Text type="secondary">-</Text>;
+        const hasCounts = (st.assignedCount || 0) > 0 || (st.doneCount || 0) > 0 || (st.failCount || 0) > 0;
+        const ptsText = st.points != null ? `剩 ${st.points} 分` : '';
+        const countBrief = hasCounts
+          ? [
+              st.assignedCount ? `${st.doneCount ?? 0}/${st.assignedCount} 完成` : `完成 ${st.doneCount ?? 0}`,
+              st.failCount ? `败 ${st.failCount}` : '',
+              st.returnedCount ? `退 ${st.returnedCount}` : '',
+              ptsText,
+            ].filter(Boolean).join(' · ')
+          : [st.message?.replace(/\s*·\s*已关闭浏览器$/, ''), ptsText].filter(Boolean).join(' · ');
+        const fullTip = [ACCOUNT_STATE[st.state].text, st.message, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
         return (
-          <Space direction="vertical" size={0} style={{ maxWidth: '100%' }}>
-            <Tag color={ACCOUNT_STATE[st.state].color}>{ACCOUNT_STATE[st.state].text}</Tag>
-            {st.message ? <Text type="secondary" style={{ fontSize: 12 }}>{st.message}</Text> : null}
-            {reasonText ? (
-              <Tooltip title={reasonText}>
-                <Text type={st.state === 'exhausted' ? 'warning' : 'danger'} style={{ fontSize: 12, maxWidth: 260 }} ellipsis>{reasonText}</Text>
-              </Tooltip>
-            ) : null}
-          </Space>
+          <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{fullTip}</div>}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+              <Tag style={{ margin: 0, flex: 'none' }} color={ACCOUNT_STATE[st.state].color}>{ACCOUNT_STATE[st.state].text}</Tag>
+              {countBrief ? <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{countBrief}</Text> : null}
+              {reasonShort ? <Text type={st.state === 'exhausted' ? 'warning' : 'danger'} style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{reasonShort}</Text> : null}
+            </div>
+          </Tooltip>
         );
       },
     },
@@ -522,6 +670,9 @@ export default function FlowPool() {
               <Tooltip title="每批开始前先删掉当前 Flow 项目里的所有图片和视频（已下载保存的不受影响），选素材面板里只剩本批的图，不容易选错/选不上">
                 <span>每批前清空项目 <Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></span>
               </Tooltip>
+              <Tooltip title="默认关闭：图片上传被拒时不自动水平翻转；需要翻转时可在表格行上手动点「翻转重跑」">
+                <span>上传被拒自动翻转 <Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></span>
+              </Tooltip>
               <span>预览倍速</span>
               <Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })}
                 options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} />
@@ -586,6 +737,7 @@ export default function FlowPool() {
                     <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'), (r) => `检测完成：已存在 ${r.generated} 个成片`)}>📁 检测已生成</Button>
                     <Button onClick={() => run(() => IPC.send('flowPoolResetRows', null, true), (r) => `已把 ${r.reset} 行失败任务重新加入队列`)}>🔁 只重跑失败</Button>
                     <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false), (r) => `已标记 ${r.reset} 行重新生成`)}>重跑选中</Button>
+                    <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolFlipRows', selectedRowKeys as string[], true, true), (r) => `已将 ${r.count} 行水平翻转并加入待生成`)}>↔ 翻转选中并重跑</Button>
                     <Popconfirm title={`删除选中的 ${selectedRowKeys.length} 行？`} disabled={!selectedRowKeys.length}
                       onConfirm={() => run(async () => { await IPC.send('flowPoolDeleteRows', selectedRowKeys as string[]); setSelectedRowKeys([]); })}>
                       <Button danger disabled={!selectedRowKeys.length}>删除选中</Button>
@@ -595,7 +747,7 @@ export default function FlowPool() {
                     </Popconfirm>
                   </Space>
                   <div style={{ marginBottom: 8 }}>
-                    <Segmented value={rowFilter} onChange={(v) => setRowFilter(String(v))} options={[
+                    <Segmented value={rowFilter} onChange={(v) => { setRowFilter(String(v)); setRowPage(1); }} options={[
                       { label: `全部 ${stats.total}`, value: 'all' },
                       { label: `待生成 ${stats.pending}`, value: 'pending' },
                       { label: `生成中 ${stats.running}`, value: 'running' },
@@ -610,7 +762,20 @@ export default function FlowPool() {
                       rowKey="id"
                       dataSource={filteredRows}
                       columns={rowColumns as any}
-                      pagination={{ pageSize: 50, showSizeChanger: true, pageSizeOptions: [50, 100, 200, 500] }}
+                      pagination={{
+                        current: rowPage,
+                        pageSize: rowPageSize,
+                        showSizeChanger: true,
+                        pageSizeOptions: [20, 50, 100, 200, 500],
+                        showTotal: (t) => `共 ${t} 条`,
+                        onChange: (page, size) => {
+                          setRowPage(page);
+                          if (size && size !== rowPageSize) {
+                            setRowPageSize(size);
+                            localStorage.setItem('flowPool_rowPageSize', String(size));
+                          }
+                        },
+                      }}
                       rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
                       scroll={{ x: 1200 }}
                     />
@@ -620,32 +785,88 @@ export default function FlowPool() {
             },
             {
               key: 'accounts',
-              label: `账号池（已选 ${selectedIds.length}）`,
+              label: `账号池（已选 ${selectedIds.length} / 参与组共 ${groupFilteredAccounts.length}）`,
               children: (
                 <>
-                  <Alert
-                    style={{ marginBottom: 8 }}
-                    type="info"
-                    showIcon
-                    message="勾选已经在 Hedra 里登录过的账号（需要有浏览器配置，并且手动装好了 FlowCue 插件）。按列表顺序轮换；浏览器打开后会一直等插件连接，不会超时关闭，不想等可以点「跳过」。"
-                  />
-                  <Space wrap style={{ marginBottom: 8 }}>
-                    <Select allowClear placeholder="按标签筛选" style={{ width: 180 }} value={tagFilter || undefined} onChange={(v) => setTagFilter(v || '')}
-                      options={allTags.map((t) => ({ value: t, label: t }))} />
-                    <Input.Search allowClear placeholder="搜索邮箱" style={{ width: 220 }} onSearch={setSearch} onChange={(e) => !e.target.value && setSearch('')} />
-                    <Button disabled={running} onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.map((a) => a.id)])}>全选当前列表</Button>
-                    <Button disabled={running} onClick={() => setAccountSelection(selectedIds.filter((id) => !shownAccounts.some((a) => a.id === id)))}>取消当前列表</Button>
-                    <Text type="secondary">运行中不能改选账号</Text>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
+                    <Text strong>参与分组（自动记住）：</Text>
+                    <Select
+                      mode="multiple"
+                      allowClear
+                      maxTagCount="responsive"
+                      placeholder="默认包含全部分组（点此只选需要参与轮换的分组）"
+                      style={{ minWidth: 320, flex: 1 }}
+                      value={enabledGroups}
+                      onChange={(vals) => updateGroupFilter(vals, excludedGroups)}
+                      options={[
+                        ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
+                        ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
+                      ]}
+                    />
+                    <Text strong style={{ marginLeft: 8 }}>排除不参与的组：</Text>
+                    <Select
+                      mode="multiple"
+                      allowClear
+                      maxTagCount="responsive"
+                      placeholder="选择不参与轮换的分组（直接隐藏）"
+                      style={{ minWidth: 260, flex: 1 }}
+                      value={excludedGroups}
+                      onChange={(vals) => updateGroupFilter(enabledGroups, vals)}
+                      options={[
+                        ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
+                        ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
+                      ]}
+                    />
+                  </div>
+                  <Space wrap style={{ marginBottom: 8, justifyContent: 'space-between', width: '100%' }}>
+                    <Space wrap>
+                      <Segmented
+                        value={accountView}
+                        onChange={(v) => { setAccountView(String(v)); setAccountPage(1); }}
+                        options={[
+                          { label: `全部参与 ${accountStats.total}`, value: 'all' },
+                          { label: `已勾选 ${accountStats.selected}`, value: 'selected' },
+                          { label: `运行/排队 ${accountStats.active}`, value: 'active' },
+                          { label: `今日未用 ${accountStats.unusedToday}`, value: 'unused' },
+                          { label: `已完成 ${accountStats.finished}`, value: 'finished' },
+                          { label: `异常/耗尽 ${accountStats.problem}`, value: 'problem' },
+                        ]}
+                      />
+                      <Input.Search allowClear placeholder="搜索邮箱或标签" style={{ width: 200 }} onSearch={(v) => { setSearch(v); setAccountPage(1); }} onChange={(e) => { if (!e.target.value) { setSearch(''); setAccountPage(1); } }} />
+                    </Space>
+                    <Space wrap>
+                      <span>置顶运行中 <Switch size="small" checked={pinActive} onChange={setPinActive} /></span>
+                      <Button size="small" type="primary" ghost onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.map((a) => a.id)])}>全选当前列表 ({shownAccounts.length})</Button>
+                      <Button size="small" onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.filter((a) => !isUsedToday(a.id)).map((a) => a.id)])}>勾选今日未用</Button>
+                      <Button size="small" onClick={() => setAccountSelection(selectedIds.filter((id) => !shownAccounts.some((a) => a.id === id)))}>取消当前列表</Button>
+                      <Popconfirm title={`清除当前列表 ${shownAccounts.length} 个账号上次记住的项目链接（下次运行时自动新建项目）？`} onConfirm={() => IPC.send('flowPoolClearAccountProject', shownAccounts.map((a) => a.id))}>
+                        <Button size="small">批量清项目链接</Button>
+                      </Popconfirm>
+                      <Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', shownAccounts.map((a) => a.id))}>批量清冷却</Button>
+                    </Space>
                   </Space>
                   <Table
                     size="small"
                     rowKey="id"
                     dataSource={shownAccounts}
                     columns={accountColumns as any}
-                    pagination={{ pageSize: 50, showSizeChanger: true }}
+                    pagination={{
+                      current: accountPage,
+                      pageSize: accountPageSize,
+                      showSizeChanger: true,
+                      pageSizeOptions: [20, 50, 100, 200, 500],
+                      showTotal: (t) => `共 ${t} 个账号`,
+                      onChange: (page, size) => {
+                        setAccountPage(page);
+                        if (size && size !== accountPageSize) {
+                          setAccountPageSize(size);
+                          localStorage.setItem('flowPool_accountPageSize', String(size));
+                        }
+                      },
+                    }}
                     rowSelection={{
                       selectedRowKeys: selectedIds,
-                      getCheckboxProps: () => ({ disabled: running }),
+                      getCheckboxProps: (a: AccountItem) => ({ disabled: running && !!slotOf(a.id) }),
                       onChange: (keys) => {
                         const shownSet = new Set(shownAccounts.map((a) => a.id));
                         setAccountSelection([...selectedIds.filter((id) => !shownSet.has(id)), ...(keys as number[])]);

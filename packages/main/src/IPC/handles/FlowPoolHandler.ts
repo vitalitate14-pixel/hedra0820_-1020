@@ -40,14 +40,15 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolFindAssets', async () => flowPoolManager.findAssets());
   IPC.on('flowPoolCheckGenerated', async () => flowPoolManager.checkGenerated());
   IPC.on('flowPoolResetRows', async (ids, onlyFailed) => flowPoolManager.resetRows(ids, !!onlyFailed));
+  IPC.on('flowPoolFlipRows', async (ids, flip, rerun) => flowPoolManager.flipRows(Array.isArray(ids) ? ids : [], flip !== false, !!rerun));
   IPC.on('flowPoolStart', async () => flowPoolManager.start());
   IPC.on('flowPoolPause', async () => flowPoolManager.pause());
   IPC.on('flowPoolResume', async () => flowPoolManager.resume());
   IPC.on('flowPoolStop', async () => flowPoolManager.stop());
   IPC.on('flowPoolSkipAccount', async (id) => flowPoolManager.skipAccount(Number(id)));
   IPC.on('flowPoolAckAlert', async () => flowPoolManager.ackAlert());
-  IPC.on('flowPoolClearAccountProject', async (id) => flowPoolManager.clearAccountProject(Number(id)));
-  IPC.on('flowPoolClearCooldown', async (id) => flowPoolManager.clearCooldown(Number(id)));
+  IPC.on('flowPoolClearAccountProject', async (id) => flowPoolManager.clearAccountProject(Array.isArray(id) ? id.map(Number) : Number(id)));
+  IPC.on('flowPoolClearCooldown', async (id) => flowPoolManager.clearCooldown(Array.isArray(id) ? id.map(Number) : Number(id)));
   IPC.on('flowPoolOpenPath', async (p) => {
     if (p && existsSync(p)) shell.showItemInFolder(p);
   });

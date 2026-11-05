@@ -89,6 +89,12 @@ export interface FlowPoolSettings {
   exhaustedCooldownHours: number;
   /** 同一个 Flow 项目累计生成多少条后自动新建项目（0 = 不自动新建） */
   newProjectEvery: number;
+  /** 图片上传被拒时是否自动水平翻转重传（默认 false：不自动翻转，需手动点翻转） */
+  autoFlipOnReject?: boolean;
+  /** 账号池参与轮换的分组（记住选择，非空时只显示这些分组的账号） */
+  enabledGroups?: string[];
+  /** 账号池排除不参与的分组（记住选择，带这些标签的账号不显示也不参与） */
+  excludedGroups?: string[];
   /** 参与轮换的账号 ID（按顺序轮换） */
   accountIds: number[];
 }

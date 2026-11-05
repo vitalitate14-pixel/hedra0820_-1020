@@ -245,6 +245,27 @@ export class FlowPoolManager {
     if (patch.outputDir !== undefined && patch.outputDir !== prevOutputDir && this.data.rows.length) {
       this.refreshGenerated();
     }
+    if (this.running && Array.isArray(patch.accountIds)) {
+      const nextSet = new Set(this.settings.accountIds);
+      const cooldownMs = Math.max(0, this.settings.exhaustedCooldownHours) * 3600_000;
+      for (const id of this.settings.accountIds) {
+        if (!this.accountStates[id]) {
+          const rec = this.record(id);
+          if (rec.exhaustedAt && cooldownMs && now() - rec.exhaustedAt < cooldownMs) {
+            const left = Math.ceil((cooldownMs - (now() - rec.exhaustedAt)) / 3600_000);
+            this.accountStates[id] = { state: 'cooldown', message: `积分已用完，约 ${left} 小时后再用` };
+          } else {
+            this.accountStates[id] = { state: 'queued' };
+          }
+        }
+      }
+      for (const idStr of Object.keys(this.accountStates)) {
+        const id = Number(idStr);
+        if (!nextSet.has(id) && !this.slots.has(id) && (this.accountStates[id]?.state === 'queued' || this.accountStates[id]?.state === 'cooldown')) {
+          delete this.accountStates[id];
+        }
+      }
+    }
     this.save();
     this.emit();
     return this.settings;
@@ -351,6 +372,44 @@ export class FlowPoolManager {
     this.save();
     this.emit();
     return { reset: n };
+  }
+
+  /** 手动切换指定行的图片水平翻转（flip=true 水平翻转，flip=false 恢复原图），可选 rerun 同时标记重新生成 */
+  async flipRows(ids: string[], flip = true, rerun = false) {
+    const set = new Set(ids);
+    let count = 0;
+    for (const r of this.data.rows) {
+      if (!set.has(r.id)) continue;
+      if (r.status === 'assigned' || r.status === 'running') continue;
+      if (!r.imagePath || !existsSync(r.imagePath)) continue;
+      if (flip) {
+        const flipped = await flipImage(r.imagePath, getFlowPoolDir());
+        r.flippedPath = flipped;
+        r.uploadName = basename(flipped);
+        if (rerun) {
+          r.status = 'pending';
+          r.attempts = 0;
+          r.accountId = undefined;
+          r.accountEmail = undefined;
+          r.message = '已手动水平翻转，待重新生成';
+        }
+        count++;
+      } else {
+        r.flippedPath = undefined;
+        try { r.uploadName = uploadNameFor(r.imagePath); } catch { r.uploadName = undefined; }
+        if (rerun) {
+          r.status = 'pending';
+          r.attempts = 0;
+          r.accountId = undefined;
+          r.accountEmail = undefined;
+          r.message = '已恢复原图，待重新生成';
+        }
+        count++;
+      }
+    }
+    this.save();
+    this.emit();
+    return { count };
   }
 
   // ───────────────────────────── 运行控制
@@ -472,19 +531,28 @@ export class FlowPoolManager {
     this.log(`⏭ 已跳过账号 #${accountId}`);
   }
 
-  /** 清除某个账号记住的项目链接（下次会重新新建项目） */
-  clearAccountProject(accountId: number) {
-    const rec = this.record(accountId);
-    rec.lastProjectUrl = undefined;
-    rec.projectGenerated = 0;
+  /** 清除某个（或一批）账号记住的项目链接（下次会重新新建项目） */
+  clearAccountProject(accountId: number | number[]) {
+    const ids = Array.isArray(accountId) ? accountId : [accountId];
+    for (const id of ids) {
+      const rec = this.record(Number(id));
+      rec.lastProjectUrl = undefined;
+      rec.projectGenerated = 0;
+    }
     this.save();
     this.emit();
   }
 
-  clearCooldown(accountId: number) {
-    const rec = this.record(accountId);
-    rec.exhaustedAt = undefined;
-    if (this.accountStates[accountId]?.state === 'cooldown') this.accountStates[accountId] = { state: 'queued' };
+  clearCooldown(accountId: number | number[]) {
+    const ids = Array.isArray(accountId) ? accountId : [accountId];
+    for (const id of ids) {
+      const numId = Number(id);
+      const rec = this.record(numId);
+      rec.exhaustedAt = undefined;
+      if (this.accountStates[numId]?.state === 'cooldown' || this.accountStates[numId]?.state === 'exhausted') {
+        this.accountStates[numId] = { state: 'queued' };
+      }
+    }
     this.save();
     this.emit();
   }
@@ -543,7 +611,7 @@ export class FlowPoolManager {
   }
 
   /** 把 slot 当前批次里还没完成的行退回队列 */
-  private releaseChunk(slot: Slot, reason: string, countAttempt: boolean) {
+  private releaseChunk(slot: Slot, reason: string, countAttempt: boolean, reclaimQuota = false) {
     let runningReleased = 0;
     for (const id of slot.chunkRowIds) {
       const r = this.rowById(id);
@@ -553,8 +621,12 @@ export class FlowPoolManager {
       }
     }
     if (runningReleased > 0) {
-      slot.returnedCount += runningReleased;
-      this.addSlotFailReason(slot, `${runningReleased} 条未完成退回（${reason}）`);
+      if (reclaimQuota) {
+        slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - runningReleased);
+      } else {
+        slot.returnedCount += runningReleased;
+        this.addSlotFailReason(slot, `${runningReleased} 条未完成退回（${reason}）`);
+      }
     }
     slot.chunkRowIds = [];
     slot.chunkPaths = {};
@@ -655,8 +727,8 @@ export class FlowPoolManager {
     const other = [...this.clientAccount.entries()].find(([cid, aid]) => aid === accountId && this.server.clients.has(cid));
     slot.clientId = other ? other[0] : undefined;
     if (!slot.clientId && (slot.phase === 'running' || slot.phase === 'uploading')) {
-      this.log(`⚠️ ${slot.email} 插件连接断开（页面被刷新或关闭），本批未完成的任务退回队列`, 'warn');
-      this.releaseChunk(slot, '插件连接断开，已退回队列', false);
+      this.log(`⚠️ ${slot.email} 插件连接断开（页面正在刷新或被关闭），未完成的任务将在重连后继续`, 'warn');
+      this.releaseChunk(slot, '页面刷新重连中，已退回队列', false, true);
       slot.phase = 'waiting_plugin';
       slot.busy = false;
     }
@@ -823,10 +895,11 @@ export class FlowPoolManager {
   private async onAlarm(c: FlowPluginClient, message: string) {
     const slot = this.slotOfClient(c);
     if (!slot) return;
-    this.log(`🚨 ${slot.email} 触发 Google 安全限制：${message}`, 'error');
-    this.server.notify(slot.clientId!, 'stop_tasks', {});
-    this.releaseChunk(slot, '账号触发安全限制，已退回队列', false);
-    await this.failAccount(slot, `Google 安全限制：${message}`);
+    slot.lastProgressAt = now() + 190_000;
+    slot.message = '🚨 异常活动拦截：已暂停 3 分钟，倒计时后自动刷新重试…';
+    this.log(`🚨 ${slot.email} ${message}`, 'warn');
+    this.syncSlotProgress(slot);
+    this.emit();
   }
 
   // ───────────────────────────── 失败熔断
@@ -1256,7 +1329,9 @@ export class FlowPoolManager {
     for (const r of failedRows) {
       r.status = 'failed';
       r.attempts = (r.attempts || 0) + 1;
-      r.message = '图片上传被拒（已自动水平翻转重传，仍然失败）';
+      r.message = this.settings.autoFlipOnReject
+        ? '图片上传被拒（已自动水平翻转重传，仍然失败）'
+        : '图片上传被拒（默认不自动翻转，可点「翻转重跑」手动翻转后再试）';
       slot.assignedTotal++;
       slot.chunkFail++;
       slot.failCount++;
@@ -1347,6 +1422,11 @@ export class FlowPoolManager {
     const errors = data.errors || {};
     if (failed.length && failed.every((p) => /不在 Flow 项目页面/.test(String(errors[p] || errors._all || '')))) return 'not_project';
     if (!failed.length) return [];
+
+    // 默认不自动翻转，只有开启 autoFlipOnReject 时才自动水平翻转重传
+    if (!this.settings.autoFlipOnReject) {
+      return chunk.filter((r) => failed.includes(slot.chunkPaths[r.id]));
+    }
 
     // 被拒的图片：水平翻转后重传一次
     const retryRows: FlowRow[] = [];

@@ -387,9 +387,9 @@ export default function FlowPool() {
               <Select style={{ width: 150 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })}
                 options={[{ value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }, { value: 'VIDEO_REFERENCES', label: '素材模式' }]} />
               <span>时长(秒)</span>
-              <InputNumber min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 6 })} />
+              <InputNumber min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} />
               <span>每条积分</span>
-              <InputNumber min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 10 })} />
+              <InputNumber min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} />
               <span>任务间隔(秒)</span>
               <InputNumber min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} />
             </Space>

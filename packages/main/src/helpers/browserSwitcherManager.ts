@@ -342,6 +342,13 @@ ipcMain.handle('browsers:interactive-bounds', (event, rectangles) => {
     dock.interactiveBounds = rectangles.filter(rect => rect && ['x', 'y', 'width', 'height'].every(key => typeof rect[key] === 'number' && Number.isFinite(rect[key])) && rect.width > 0 && rect.height > 0);
     updateMousePassthrough(dock);
 });
+ipcMain.handle('browsers:drag-move', (event, delta: { dx: number; dy: number }) => {
+    const dock = dockOf(event);
+    if (!dock || !delta || typeof delta.dx !== 'number' || typeof delta.dy !== 'number') return;
+    if (!Number.isFinite(delta.dx) || !Number.isFinite(delta.dy)) return;
+    const bounds = dock.window.getBounds();
+    dock.window.setPosition(Math.round(bounds.x + delta.dx), Math.round(bounds.y + delta.dy));
+});
 ipcMain.handle('browsers:get-layout', event => {
     const dock = dockOf(event);
     if (!dock) return { orientation: 'horizontal' };

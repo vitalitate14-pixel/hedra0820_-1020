@@ -17,6 +17,7 @@ const api = {
     getBrowserLayout: () => invoke('browsers:get-layout'),
     showMainWindow: () => invoke('browsers:show-main'),
     setInteractiveBounds: (rectangles: Array<{ x: number; y: number; width: number; height: number }>) => invoke('browsers:interactive-bounds', rectangles),
+    dragMove: (delta: { dx: number; dy: number }) => invoke('browsers:drag-move', delta),
     resizeBrowserSwitcher: (layout: { count: number; expanded: boolean; orientation: 'horizontal' | 'vertical'; preview: { mode: 'off' | 'inline' | 'hover'; width: number } }) => invoke('browsers:resize', layout),
     setPreview: (patch: Partial<PreviewPrefs>) => invoke('browsers:set-preview', patch),
     setSplit: (split: Partial<SplitSettings>) => invoke('browsers:set-split', split),
@@ -390,7 +391,25 @@ export default function BrowserSwitcher() {
         </div>}
         <div className="dock-rail">
             {dockTitle && <div className="dock-title" title={dockGroup ? `分组：${dockGroup}` : '未拆分到分组 mini 的窗口'}>{dockTitle} · {windows.length}</div>}
-            <div className="dock-grip" title="按住拖动悬浮栏" aria-label="拖动悬浮栏">⠿</div>
+            <div className="dock-grip" title="按住拖动悬浮栏" aria-label="拖动悬浮栏" onMouseDown={event => {
+                if (event.button !== 0) return;
+                let lastX = event.screenX;
+                let lastY = event.screenY;
+                const onMove = (e: MouseEvent) => {
+                    const dx = e.screenX - lastX;
+                    const dy = e.screenY - lastY;
+                    if (dx === 0 && dy === 0) return;
+                    lastX = e.screenX;
+                    lastY = e.screenY;
+                    void api.dragMove({ dx, dy });
+                };
+                const onUp = () => {
+                    window.removeEventListener('mousemove', onMove, true);
+                    window.removeEventListener('mouseup', onUp, true);
+                };
+                window.addEventListener('mousemove', onMove, true);
+                window.addEventListener('mouseup', onUp, true);
+            }}>⠿</div>
             <div className="switcher-windows" onScroll={() => kickRef.current()} onWheel={event => { if (orientation === 'horizontal' && Math.abs(event.deltaY) > Math.abs(event.deltaX)) event.currentTarget.scrollLeft += event.deltaY; }}>
                 {!windows.length && !error && <div className="dock-empty">{orientation === 'vertical' ? '从 Hedra 打开浏览器' : '请从 Hedra 打开浏览器'}</div>}
                 {windows.map((row, index) => <div key={row.id} data-id={row.id} className={`switcher-row ${selected === row.id ? 'selected' : previous === row.id ? 'previous' : ''} ${marks[row.id] ? 'done' : ''} ${checked[row.id] ? 'checked' : ''} ${row.taskStatus === 'waiting_for_action' ? 'needs-action' : ''}`} onMouseEnter={event => { setPointer({ x: event.clientX, y: event.clientY }); setHovered(row); }} onMouseMove={event => setPointer({ x: event.clientX, y: event.clientY })} onMouseLeave={() => { setHovered(null); setPointer(null); }} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); openMenu(row); }}>

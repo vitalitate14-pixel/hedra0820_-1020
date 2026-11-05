@@ -369,12 +369,14 @@ export default function FlowPool() {
             <Space.Compact style={{ width: '100%' }}>
               <Input addonBefore="素材文件夹" value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="可选（默认不限文件夹，自动全盘查找下载/桌面/外接硬盘）" />
               <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) patchSettings({ materialDir: p }); }}>选择</Button>
+              <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>📂 打开</Button>
             </Space.Compact>
           </Col>
           <Col span={12}>
             <Space.Compact style={{ width: '100%' }}>
               <Input addonBefore="视频保存到" value={settings.outputDir} readOnly placeholder="无论浏览器原下载设置如何，统一保存到此目录「图片组名字.mp4」" />
               <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'output'); if (p) patchSettings({ outputDir: p }); }}>选择</Button>
+              <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output'))}>📂 打开</Button>
             </Space.Compact>
           </Col>
           <Col>
@@ -385,7 +387,7 @@ export default function FlowPool() {
               <Segmented value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} />
               <span>模式</span>
               <Select style={{ width: 150 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })}
-                options={[{ value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }, { value: 'VIDEO_REFERENCES', label: '素材模式' }]} />
+                options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }]} />
               <span>时长(秒)</span>
               <InputNumber min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} />
               <span>每条积分</span>
@@ -403,7 +405,7 @@ export default function FlowPool() {
               <span>批间隔(秒)</span>
               <InputNumber min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} />
               <span>每个浏览器每批最多</span>
-              <InputNumber min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 5 })} />
+              <InputNumber min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} />
               <span>读不到积分时按</span>
               <InputNumber min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 5 })} addonAfter="条" />
             </Space>

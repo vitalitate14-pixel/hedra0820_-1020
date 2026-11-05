@@ -14,11 +14,11 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   model: 'omni_1_1_flash',
   aspectRatio: '9:16',
   duration: 8,
-  mode: 'VIDEO_FRAMES',
+  mode: 'VIDEO_REFERENCES',
   resolution: '720p',
   interval: 5,
   costPerTask: 12,
-  maxPerChunk: 5,
+  maxPerChunk: 4,
   fallbackChunk: 5,
   batchSize: 4,
   maxConcurrent: 6,
@@ -35,7 +35,11 @@ export interface FlowPoolPersisted {
   settings: FlowPoolSettings;
   rows: FlowRow[];
   accountRecords: Record<number, FlowAccountRecord>;
+  /** 默认值版本：升级默认值时把老用户的旧默认一起改掉 */
+  defaultsVersion?: number;
 }
+
+const DEFAULTS_VERSION = 2;
 
 export function getFlowPoolDir() {
   const dir = join(app.getPath('userData'), 'flow-pool');
@@ -48,15 +52,22 @@ function stateFile() {
 }
 
 export function loadFlowPoolState(): FlowPoolPersisted {
-  const empty: FlowPoolPersisted = { settings: { ...DEFAULT_FLOW_POOL_SETTINGS }, rows: [], accountRecords: {} };
+  const empty: FlowPoolPersisted = { settings: { ...DEFAULT_FLOW_POOL_SETTINGS }, rows: [], accountRecords: {}, defaultsVersion: DEFAULTS_VERSION };
   try {
     const file = stateFile();
     if (!existsSync(file)) return empty;
     const raw = JSON.parse(readFileSync(file, 'utf-8'));
+    const settings: FlowPoolSettings = { ...DEFAULT_FLOW_POOL_SETTINGS, ...(raw?.settings || {}) };
+    if ((raw?.defaultsVersion || 0) < 2) {
+      // v2：默认改为「素材模式」、每个浏览器每批最多 4 条
+      settings.mode = 'VIDEO_REFERENCES';
+      settings.maxPerChunk = 4;
+    }
     return {
-      settings: { ...DEFAULT_FLOW_POOL_SETTINGS, ...(raw?.settings || {}) },
+      settings,
       rows: Array.isArray(raw?.rows) ? raw.rows : [],
       accountRecords: raw?.accountRecords && typeof raw.accountRecords === 'object' ? raw.accountRecords : {},
+      defaultsVersion: DEFAULTS_VERSION,
     };
   } catch (e) {
     console.error('[FlowPool] 读取状态失败', e);

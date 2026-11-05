@@ -18,6 +18,22 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     flowPoolManager.updateSettings(kind === 'material' ? { materialDir: p } : { outputDir: p });
     return p;
   });
+  IPC.on('flowPoolOpenFolder', async (kind) => {
+    const st = flowPoolManager.getState();
+    let dir = kind === 'material' ? st.settings.materialDir : st.settings.outputDir;
+    if (kind === 'material' && (!dir || !existsSync(dir))) {
+      // 没填素材文件夹（全盘查找）时，打开第一张已匹配图片所在的文件夹
+      const hit = st.rows.find((r) => r.imagePath && existsSync(r.imagePath));
+      if (hit?.imagePath) {
+        shell.showItemInFolder(hit.imagePath);
+        return hit.imagePath;
+      }
+    }
+    if (!dir || !existsSync(dir)) throw new Error(kind === 'material' ? '还没有素材文件夹，也没有已匹配的图片' : '请先选择视频保存文件夹');
+    const err = await shell.openPath(dir);
+    if (err) throw new Error(err);
+    return dir;
+  });
   IPC.on('flowPoolSetRows', async (rows, mode) => flowPoolManager.setRows(Array.isArray(rows) ? rows : [], mode === 'append' ? 'append' : 'replace'));
   IPC.on('flowPoolDeleteRows', async (ids) => flowPoolManager.deleteRows(Array.isArray(ids) ? ids : []));
   IPC.on('flowPoolFindAssets', async () => flowPoolManager.findAssets());

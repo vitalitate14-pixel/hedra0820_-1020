@@ -78,6 +78,30 @@ function useAlarmSound(active: boolean) {
   }, [active]);
 }
 
+/** 提示音（纯音调，不是语音）：kind=done 全部完成 / partial 账号用完还有剩余 / fail 全部失败 */
+function playChime(kind: 'done' | 'partial' | 'fail') {
+  let ctx: AudioContext | null = null;
+  try { ctx = new AudioContext(); } catch { return; }
+  const seq: Array<[number, number, OscillatorType]> =
+    kind === 'done' ? [[523, 0, 'sine'], [659, 0.18, 'sine'], [784, 0.36, 'sine'], [1047, 0.54, 'sine']]
+      : kind === 'partial' ? [[784, 0, 'triangle'], [523, 0.3, 'triangle'], [784, 0.9, 'triangle'], [523, 1.2, 'triangle']]
+        : [[440, 0, 'square'], [330, 0.3, 'square'], [440, 0.8, 'square'], [330, 1.1, 'square'], [440, 1.6, 'square'], [330, 1.9, 'square']];
+  for (const [freq, at, type] of seq) {
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    const t = ctx.currentTime + at;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(type === 'square' ? 0.12 : 0.25, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.26);
+    o.connect(g).connect(ctx.destination);
+    o.start(t);
+    o.stop(t + 0.3);
+  }
+  setTimeout(() => { try { ctx?.close(); } catch { } }, 3000);
+}
+
 export default function FlowPool() {
   const [state, setState] = useState<FlowPoolState | null>(null);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
@@ -117,6 +141,22 @@ export default function FlowPool() {
   }, [refresh, loadAccounts]);
 
   useAlarmSound(!!state?.alert);
+  // 一轮运行结束（全部完成 / 账号用完 / 全部失败）时播放提示音
+  const prevRunningRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (!state) return;
+    const was = prevRunningRef.current;
+    prevRunningRef.current = state.running;
+    if (was && !state.running) {
+      const rows = state.rows || [];
+      const done = rows.filter((r) => r.status === 'done').length;
+      const failed = rows.filter((r) => r.status === 'failed').length;
+      const left = rows.filter((r) => r.status === 'pending' && r.imagePath).length;
+      if (!done && failed) playChime('fail');
+      else if (left) playChime('partial');
+      else playChime('done');
+    }
+  }, [state?.running]);
 
   const settings = localSettings || state?.settings;
 

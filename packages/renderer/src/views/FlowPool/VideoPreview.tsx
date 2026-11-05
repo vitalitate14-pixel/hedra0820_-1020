@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Popover } from 'antd';
+import { Dropdown, Popover, message } from 'antd';
+import { IPC } from '@renderer/IPC';
 
 /** 本地视频 → hedra-media:// 地址（主进程 mediaProtocol 提供） */
 export function mediaUrl(p: string, mtime?: number) {
@@ -59,10 +60,32 @@ function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; 
   );
 }
 
+/** 右键菜单：在访达中显示 / 复制路径 */
+function WithFileMenu({ path, kind, children }: { path: string; kind: '视频' | '图片'; children: React.ReactElement }) {
+  return (
+    <Dropdown
+      trigger={['contextMenu']}
+      menu={{
+        items: [
+          { key: 'reveal', label: `📂 在访达中显示${kind}` },
+          { key: 'copy', label: '📋 复制文件路径' },
+        ],
+        onClick: ({ key }) => {
+          if (key === 'reveal') IPC.send('flowPoolOpenPath', path);
+          else navigator.clipboard.writeText(path).then(() => message.success('已复制路径'));
+        },
+      }}
+    >
+      {children}
+    </Dropdown>
+  );
+}
+
 /** 表格里的成片缩略图，鼠标悬浮弹出自动播放的大窗口预览 */
 export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: string; rate: number; size: 'large' | 'original'; mtime?: number; sound?: boolean }) {
   const src = mediaUrl(path, mtime);
   return (
+    <WithFileMenu path={path} kind="视频">
     <Popover
       placement="left"
       mouseEnterDelay={0.25}
@@ -78,6 +101,7 @@ export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: st
         style={{ width: 40, height: 64, objectFit: 'cover', background: '#000', borderRadius: 4, display: 'block', cursor: 'zoom-in' }}
       />
     </Popover>
+    </WithFileMenu>
   );
 }
 
@@ -85,6 +109,7 @@ export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: st
 export function ImageThumb({ path }: { path: string }) {
   const src = mediaUrl(path);
   return (
+    <WithFileMenu path={path} kind="图片">
     <Popover
       placement="right"
       mouseEnterDelay={0.25}
@@ -100,5 +125,6 @@ export function ImageThumb({ path }: { path: string }) {
         style={{ width: 40, height: 64, objectFit: 'cover', background: '#f0f0f0', borderRadius: 4, display: 'block', cursor: 'zoom-in', flex: 'none' }}
       />
     </Popover>
+    </WithFileMenu>
   );
 }

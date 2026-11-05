@@ -289,16 +289,6 @@ export default function FlowPool() {
                 onChange={(e) => IPC.send('flowPoolSetReplaceOld', [r.id], e.target.checked)}>删旧</Checkbox>
             </Tooltip>
           </Space>
-          <Space size={4} style={{ marginTop: 4 }}>
-            <Tooltip title={r.outputPath ? `在访达中显示视频：${r.outputPath}` : '还没有生成视频'}>
-              <Button size="small" type="link" style={{ padding: 0 }} disabled={!r.outputPath}
-                onClick={() => IPC.send('flowPoolOpenPath', r.outputPath!)}>📂 视频位置</Button>
-            </Tooltip>
-            <Tooltip title={r.imagePath ? `在访达中显示原图：${r.imagePath}` : '还没找到素材'}>
-              <Button size="small" type="link" style={{ padding: 0 }} disabled={!r.imagePath}
-                onClick={() => IPC.send('flowPoolOpenPath', r.imagePath!)}>🖼 图片位置</Button>
-            </Tooltip>
-          </Space>
           </div>
         );
       },

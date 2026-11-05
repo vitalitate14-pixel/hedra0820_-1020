@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
 import type { FlowRow } from './types';
@@ -216,11 +216,35 @@ export function findAssets(rows: FlowRow[], materialDir?: string) {
 }
 
 /** 输出目录里已存在同名视频（且不是空文件）就视为已生成 */
+/** 文件夹名：图片组名字里最后一个「-」之前的文字（如「xxx男-片段1」→「xxx男」），没有「-」就用整个名字 */
+export function groupFolderName(groupName: string) {
+  const g = String(groupName || '').replace(/\.mp4$/i, '').trim();
+  const i = g.lastIndexOf('-');
+  const prefix = (i > 0 ? g.slice(0, i) : g).trim();
+  return sanitizeFileName(prefix) || 'video';
+}
+
+/** 成片保存位置：保存目录/图片组前缀/图片组名字.mp4 */
+export function outputPathFor(outputDir: string, groupName: string) {
+  return join(outputDir, groupFolderName(groupName), outputFileName(groupName));
+}
+
+/** 保存目录里已存在同名视频（且不是空文件）就视为已生成；兼容旧版直接放在保存目录根下的视频（自动挪进子文件夹） */
 export function isGenerated(outputDir: string, groupName: string) {
   if (!outputDir || !groupName) return null;
-  const p = join(outputDir, outputFileName(groupName));
+  const p = outputPathFor(outputDir, groupName);
   try {
     if (existsSync(p) && statSync(p).size > 10 * 1024) return p;
+    const legacy = join(outputDir, outputFileName(groupName));
+    if (existsSync(legacy) && statSync(legacy).size > 10 * 1024) {
+      try {
+        mkdirSync(dirname(p), { recursive: true });
+        renameSync(legacy, p);
+        return p;
+      } catch {
+        return legacy;
+      }
+    }
   } catch { }
   return null;
 }
@@ -348,8 +372,8 @@ export function findDownloadedByName(dirs: string[], fileName: string): string |
 
 /** 把下载好的视频移动到输出目录，命名为「图片组名字.mp4」（已存在则覆盖旧的） */
 export function moveToOutput(src: string, outputDir: string, groupName: string) {
-  mkdirSync(outputDir, { recursive: true });
-  const dst = join(outputDir, outputFileName(groupName));
+  const dst = outputPathFor(outputDir, groupName);
+  mkdirSync(dirname(dst), { recursive: true });
   if (existsSync(dst)) {
     try { unlinkSync(dst); } catch { }
   }
@@ -360,6 +384,11 @@ export function moveToOutput(src: string, outputDir: string, groupName: string) 
     copyFileSync(src, dst);
     try { unlinkSync(src); } catch { }
   }
+  // 下载目录里留下的空文件夹顺手删掉
+  try {
+    const srcDir = dirname(src);
+    if (/\/(Hedra)?Flow\//.test(srcDir + '/') && !readdirSync(srcDir).filter((n) => !n.startsWith('.')).length) rmSync(srcDir, { recursive: true, force: true });
+  } catch { }
   return dst;
 }
 

@@ -10,7 +10,7 @@ import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { closeChromeProcess, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, getProfileDownloadDir, getProfileDownloadDirs, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -662,7 +662,7 @@ export class FlowPoolManager {
   private async finishRowSuccess(slot: Slot, row: FlowRow, downloadPath: string) {
     if (row.status !== 'running') return;
     row.message = '下载完成，正在保存视频…';
-    const rel = downloadPath || `HedraFlow/${slot.chunkId}/${outputFileName(row.groupName)}`;
+    const rel = downloadPath || `HedraFlow/${groupFolderName(row.groupName)}/${outputFileName(row.groupName)}`;
     let src: string | null = null;
     for (let i = 0; i < 45 && !src; i++) {
       const dirs = getProfileDownloadDirs(slot.profileRoot, this.settings.outputDir);
@@ -1056,7 +1056,7 @@ export class FlowPoolManager {
         prompt: r.prompt,
         image_name: basename(p),
         local_image_path: p,
-        download_path: `HedraFlow/${chunkId}/${outputFileName(r.groupName)}`,
+        download_path: `HedraFlow/${groupFolderName(r.groupName)}/${outputFileName(r.groupName)}`,
         flatFilename: outputFileName(r.groupName),
         duration: s.duration,
         aspect_ratio: s.aspectRatio,

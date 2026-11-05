@@ -898,10 +898,11 @@ export class FlowPoolManager {
     const pid = await launchChromeWithExtensions(chrome, profileRoot, url, 'Default', port, undefined, {
       extraArgs: [
         '--lang=zh-CN',
-        // 多个窗口互相遮挡时也要保持运行，否则插件的定时器会被降速导致卡住
+        // 多个窗口互相遮挡时也要保持运行，否则插件的定时器与 Angular 渲染会被降速导致卡住
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
+        '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling',
       ],
     });
     if (!pid) {

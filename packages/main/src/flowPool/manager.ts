@@ -74,7 +74,8 @@ function execText(cmd: string, args: string[], timeout = 5000): Promise<string> 
 /** 通过插件连接的本地端口，找到发起连接的进程 PID（Chrome 的网络服务子进程） */
 async function pidForRemotePort(port: number): Promise<number | null> {
   if (!port || process.platform === 'win32') return null;
-  const out = await execText('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:ESTABLISHED', '-Fpn']);
+  // 注意：macOS 的 lsof 加 -sTCP:ESTABLISHED 过滤时经常什么都不返回，这里不加状态过滤
+  const out = await execText('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-Fpn']);
   let cur: number | null = null;
   for (const line of out.split('\n')) {
     if (line.startsWith('p')) cur = Number(line.slice(1)) || null;
@@ -85,6 +86,10 @@ async function pidForRemotePort(port: number): Promise<number | null> {
     }
   }
   return null;
+}
+
+async function commandOf(pid: number): Promise<string> {
+  return (await execText('/bin/ps', ['-ww', '-o', 'command=', '-p', String(pid)])).trim();
 }
 
 async function parentPid(pid: number): Promise<number | null> {
@@ -487,8 +492,25 @@ export class FlowPoolManager {
       const pidToAccount = new Map<number, number>();
       for (const s of this.slots.values()) if (s.pid) pidToAccount.set(s.pid, s.accountId);
       for (let i = 0; pid && i < 6 && accountId == null; i++) {
-        if (pidToAccount.has(pid)) accountId = pidToAccount.get(pid)!;
-        else pid = await parentPid(pid);
+        if (pidToAccount.has(pid)) {
+          accountId = pidToAccount.get(pid)!;
+          break;
+        }
+        // 1b) 按浏览器主进程的 --user-data-dir 匹配（PID 记录不准时也能认出来）
+        const cmd = await commandOf(pid);
+        const m = cmd.match(/--user-data-dir=(.+?)(?:\s--|$)/);
+        if (m) {
+          const dir = m[1].trim().replace(/\/+$/, '');
+          for (const s of this.slots.values()) {
+            if (s.profileRoot.replace(/\/+$/, '') === dir) {
+              accountId = s.accountId;
+              if (!s.pid || !isPidAlive(s.pid)) s.pid = pid;
+              break;
+            }
+          }
+          if (accountId != null) break;
+        }
+        pid = await parentPid(pid);
       }
     } catch { }
     // 2) 兜底：按插件读到的谷歌邮箱
@@ -793,6 +815,10 @@ export class FlowPoolManager {
     this.ticking = true;
     try {
       if (!this.running) return;
+      // 之前没认出账号的插件连接，每轮重试一次（比如连接比浏览器登记更早到达）
+      for (const c of this.server.clients.values()) {
+        if (!this.clientAccount.has(c.id)) this.onClient(c);
+      }
       await this.refreshPages();
       for (const slot of [...this.slots.values()]) {
         await this.checkSlotHealth(slot);

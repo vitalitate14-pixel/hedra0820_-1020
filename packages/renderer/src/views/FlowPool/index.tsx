@@ -231,6 +231,7 @@ export default function FlowPool() {
 
   const running = state.running;
 
+  const [promptView, setPromptView] = useState<{ title: string; text: string } | null>(null);
   const rowColumns = [
     { title: '#', width: 56, render: (_: any, __: any, i: number) => i + 1 },
     {
@@ -256,12 +257,20 @@ export default function FlowPool() {
       ),
     },
     {
-      title: '图片组名字（导出文件名）', dataIndex: 'groupName', width: 220, ellipsis: true,
-      render: (v: string, r: FlowRow) => r.outputPath
-        ? <a onClick={() => IPC.send('flowPoolOpenPath', r.outputPath!)}>{v}.mp4</a>
-        : <span>{v}.mp4</span>,
+      title: '图片组名字（导出文件名）', dataIndex: 'groupName', width: 320,
+      render: (v: string, r: FlowRow) => {
+        const style: React.CSSProperties = { whiteSpace: 'normal', wordBreak: 'break-all' };
+        return r.outputPath
+          ? <a style={style} onClick={() => IPC.send('flowPoolOpenPath', r.outputPath!)}>{v}.mp4</a>
+          : <span style={style}>{v}.mp4</span>;
+      },
     },
-    { title: '最终描述词', dataIndex: 'prompt', ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={<div style={{ whiteSpace: 'pre-wrap', maxHeight: 400, overflow: 'auto' }}>{v}</div>}><span>{v}</span></Tooltip> },
+    {
+      title: '最终描述词（双击看完整）', dataIndex: 'prompt', ellipsis: { showTitle: false },
+      render: (v: string, r: FlowRow) => (
+        <span style={{ cursor: 'zoom-in', userSelect: 'none' }} onDoubleClick={() => setPromptView({ title: r.groupName, text: v })}>{v}</span>
+      ),
+    },
     { title: '账号', dataIndex: 'accountEmail', width: 180, ellipsis: true },
     { title: '尝试', dataIndex: 'attempts', width: 56 },
     { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={v}><Text type="secondary">{v}</Text></Tooltip> },
@@ -585,6 +594,18 @@ export default function FlowPool() {
         ]}
       >
         <div style={{ whiteSpace: 'pre-wrap' }}>{state.alert?.message}</div>
+      </Modal>
+      <Modal
+        open={!!promptView}
+        title={promptView?.title || '最终描述词'}
+        onCancel={() => setPromptView(null)}
+        width={720}
+        footer={[
+          <Button key="copy" onClick={async () => { await navigator.clipboard.writeText(promptView?.text || ''); message.success('已复制描述词'); }}>复制</Button>,
+          <Button key="close" type="primary" onClick={() => setPromptView(null)}>关闭</Button>,
+        ]}
+      >
+        <div style={{ whiteSpace: 'pre-wrap', maxHeight: '60vh', overflow: 'auto', lineHeight: 1.7, userSelect: 'text' }}>{promptView?.text}</div>
       </Modal>
     </div>
   );

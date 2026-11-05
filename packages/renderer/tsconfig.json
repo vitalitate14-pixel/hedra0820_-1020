@@ -11,17 +11,45 @@
     "experimentalDecorators": true,
     "allowSyntheticDefaultImports": true,
     "jsx": "react-jsx",
-    "types": ["node", "vite/client"],
+    "types": [
+      "node",
+      "vite/client"
+    ],
     "baseUrl": ".",
     "paths": {
-      "@renderer/*": ["./src/*"],
-      "@main/*": ["../main/src/*"],
-      "@mainIpc": ["../main/src/IPC/index.ts"],
-      "@mainTypes": ["../main/src/sharedTypes.ts"],
-      "#preload": ["../preload/src/index.ts"]
+      "@renderer/*": [
+        "./src/*"
+      ],
+      "@main/*": [
+        "../main/src/*"
+      ],
+      "@mainIpc": [
+        "../main/src/IPC/index.ts"
+      ],
+      "@mainTypes": [
+        "../main/src/sharedTypes.ts"
+      ],
+      "#preload": [
+        "../preload/src/index.ts"
+      ],
+      "@hello-pangea/dnd": [
+        "../../node_modules/@hello-pangea/dnd"
+      ]
     },
-    "lib": ["ESNext", "dom", "dom.iterable"]
+    "lib": [
+      "ESNext",
+      "dom",
+      "dom.iterable"
+    ]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx"],
-  "exclude": ["node_modules", "**/*.spec.ts", "**/*.test.ts", "../main"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx"
+  ],
+  "exclude": [
+    "node_modules",
+    "**/*.spec.ts",
+    "**/*.test.ts",
+    "../main"
+  ]
 }

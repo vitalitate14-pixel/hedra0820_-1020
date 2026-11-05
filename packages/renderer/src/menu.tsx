@@ -1,4 +1,4 @@
-import { HomeOutlined, SettingOutlined } from '@ant-design/icons';
+import { HomeOutlined, SettingOutlined, BookOutlined } from '@ant-design/icons';
 import { RouterNameEnum } from '@renderer/enums';
 import { MenuProps } from 'antd';
 
@@ -9,6 +9,11 @@ export default [
     key: RouterNameEnum.ACCOUNTS,
     icon: <HomeOutlined />,
     label: '账号管理',
+  },
+  {
+    key: RouterNameEnum.BOOKMARKS,
+    icon: <BookOutlined />,
+    label: '书签管理',
   },
   {
     key: RouterNameEnum.SETTINGS,

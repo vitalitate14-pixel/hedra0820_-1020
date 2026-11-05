@@ -11,6 +11,10 @@ import { join } from 'node:path';
 import { writeError } from '@main/utils/errors';
 import { resetAccountsInfo } from './helpers/resetAccountsInfoHelper';
 import { evdRemoteUrl } from './const';
+import { initNoteWidgetIPCHandlers } from './helpers/noteWidgetManager';
+import { openBrowserSwitcher } from './helpers/browserSwitcherManager';
+import { optimizeOversizedInlineNoteImages } from './helpers/metaMigration';
+
 
 /**
  * Prevent electron from running multiple instances.
@@ -21,11 +25,6 @@ if (!isSingleInstance) {
   process.exit(0);
 }
 app.on('second-instance', restoreOrCreateWindow);
-
-/**
- * Disable Hardware Acceleration to save more system resources.
- */
-app.disableHardwareAcceleration();
 
 /**
  * Shout down background process if all windows was closed
@@ -64,8 +63,15 @@ app
 
     return DBServer.init(path.join(app.getPath('userData'), 'db.sqlite')).then(() => {
       InitIPCHandler(IPC);
+      initNoteWidgetIPCHandlers();
+      const migration = optimizeOversizedInlineNoteImages();
+      if (migration.optimized > 0) {
+        console.log(`[MetaMigration] Optimized ${migration.optimized} inline image(s), saved ${Math.round(migration.savedBytes / 1024)} KB`);
+      }
       resetAccountsInfo();
-      return restoreOrCreateWindow();
+      return restoreOrCreateWindow().then(() => {
+        if (process.env.HEDRA_SHOW_BROWSER_SWITCHER === '1' || process.argv.includes('--show-browsers')) openBrowserSwitcher();
+      });
     });
   })
   .catch((e) => console.error('Failed create window:', e));

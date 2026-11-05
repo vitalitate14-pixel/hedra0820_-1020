@@ -1,0 +1,158 @@
+<svg width="1440" height="920" viewBox="0 0 1440 920" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#EFFAF7"/>
+      <stop offset="100%" stop-color="#E7F5F2"/>
+    </linearGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0F766E" flood-opacity="0.08"/>
+    </filter>
+    <style>
+      .title { font: 700 22px -apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif; fill: #0F4C46; }
+      .h2 { font: 700 16px -apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif; fill: #134E4A; }
+      .body { font: 500 13px -apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif; fill: #4B6B67; }
+      .muted { font: 500 12px Menlo, SFMono-Regular, Consolas, monospace; fill: #7B8CA5; }
+      .chip { font: 600 12px -apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif; fill: #2D5B57; }
+      .btn { font: 700 14px -apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif; fill: #0D5F57; }
+      .small { font: 600 11px -apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif; fill: #557E78; }
+      .white { fill: #fff; }
+      .line { stroke: #D1EFE8; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1440" height="920" fill="url(#bg)"/>
+
+  <!-- Sidebar -->
+  <rect x="20" y="20" width="244" height="880" rx="22" fill="#F7FCFB" stroke="#CFEDE5"/>
+  <text x="44" y="62" class="title" style="font-size:20px;">书签管理器 V2</text>
+
+  <rect x="38" y="90" width="208" height="34" rx="12" fill="#E7F7F3"/>
+  <text x="52" y="112" class="chip">📚 全部书签</text>
+  <text x="195" y="112" class="muted">428</text>
+
+  <rect x="38" y="138" width="208" height="34" rx="12" fill="#FFFFFF"/>
+  <text x="52" y="160" class="chip">⭐ 收藏夹</text>
+  <text x="195" y="160" class="muted">56</text>
+
+  <text x="40" y="204" class="small">分类</text>
+  <rect x="38" y="214" width="208" height="30" rx="10" fill="#FFFFFF"/>
+  <text x="52" y="234" class="body">💼 工作</text>
+  <rect x="38" y="250" width="208" height="30" rx="10" fill="#FFFFFF"/>
+  <text x="52" y="270" class="body">🎬 娱乐</text>
+  <rect x="38" y="286" width="208" height="30" rx="10" fill="#FFFFFF"/>
+  <text x="52" y="306" class="body">🛠 工具</text>
+
+  <text x="40" y="356" class="small">来源浏览器</text>
+  <rect x="38" y="366" width="208" height="30" rx="10" fill="#FFFFFF"/>
+  <text x="52" y="386" class="body">Chrome / Profile 6</text>
+  <rect x="38" y="402" width="208" height="30" rx="10" fill="#FFFFFF"/>
+  <text x="52" y="422" class="body">Chrome / Profile 15</text>
+
+  <!-- Main panel -->
+  <rect x="282" y="20" width="1138" height="880" rx="22" fill="#FFFFFF" stroke="#CFEDE5"/>
+
+  <!-- Top bar -->
+  <rect x="306" y="44" width="612" height="44" rx="14" fill="#F3FAF8" stroke="#D4EEE7"/>
+  <text x="326" y="71" class="body">🔍 搜索标题、域名、标签...</text>
+
+  <rect x="932" y="44" width="98" height="44" rx="14" fill="#EAF9F4" stroke="#BEE9DD"/>
+  <text x="965" y="71" class="btn">导入</text>
+  <rect x="1040" y="44" width="98" height="44" rx="14" fill="#EAF9F4" stroke="#BEE9DD"/>
+  <text x="1073" y="71" class="btn">导出</text>
+  <rect x="1148" y="44" width="98" height="44" rx="14" fill="#DFF7EE" stroke="#9FDCCB"/>
+  <text x="1182" y="71" class="btn">添加</text>
+  <rect x="1256" y="44" width="140" height="44" rx="14" fill="#FFF7ED" stroke="#FED7AA"/>
+  <text x="1285" y="71" class="btn" style="fill:#9A4D12;">批量操作</text>
+
+  <!-- Filter chips -->
+  <rect x="306" y="104" width="120" height="30" rx="11" fill="#F1F8F6"/>
+  <text x="326" y="124" class="chip">显示 428/428</text>
+  <rect x="436" y="104" width="84" height="30" rx="11" fill="#ECF7F4"/>
+  <text x="458" y="124" class="chip">卡片视图</text>
+  <rect x="530" y="104" width="80" height="30" rx="11" fill="#FFFFFF" stroke="#DCEFEA"/>
+  <text x="554" y="124" class="chip">列表视图</text>
+  <rect x="620" y="104" width="88" height="30" rx="11" fill="#FFFFFF" stroke="#DCEFEA"/>
+  <text x="650" y="124" class="chip">按时间</text>
+  <rect x="718" y="104" width="66" height="30" rx="11" fill="#FFFFFF" stroke="#DCEFEA"/>
+  <text x="744" y="124" class="chip">降序</text>
+
+  <!-- Grid zone -->
+  <rect x="306" y="150" width="1088" height="726" rx="16" fill="#F8FCFB" stroke="#D9EFEA"/>
+
+  <!-- Card template (fixed 252x168) -->
+  <g transform="translate(330,178)" filter="url(#soft)">
+    <rect width="252" height="168" rx="16" fill="#FFFFFF" stroke="#CFEDE5"/>
+    <rect x="14" y="14" width="32" height="32" rx="10" fill="#EEF8F5" stroke="#D8EEE8"/>
+    <text x="23" y="35" class="body" style="font-weight:700;">G</text>
+    <text x="56" y="30" class="h2">Google 表格</text>
+    <text x="56" y="48" class="muted" style="font-size:11px;">docs.google.com</text>
+
+    <rect x="14" y="58" width="224" height="26" rx="9" fill="#F2FBF8" stroke="#D8EEE8"/>
+    <text x="22" y="75" class="body">kg802596@gmail.com</text>
+
+    <rect x="14" y="90" width="52" height="22" rx="8" fill="#EEF4F3"/>
+    <text x="22" y="105" class="small">🛠 工具</text>
+    <rect x="72" y="90" width="98" height="22" rx="8" fill="#EEF4F3"/>
+    <text x="80" y="105" class="small">Chrome/P6</text>
+
+    <line x1="14" y1="126" x2="238" y2="126" class="line"/>
+    <text x="14" y="148" class="muted">3 天前</text>
+
+    <rect x="148" y="132" width="24" height="24" rx="8" fill="#F8FAFA" stroke="#E5EEEC"/>
+    <text x="156" y="148" class="small">✎</text>
+    <rect x="178" y="132" width="24" height="24" rx="8" fill="#F8FAFA" stroke="#E5EEEC"/>
+    <text x="186" y="148" class="small">⧉</text>
+    <rect x="208" y="132" width="24" height="24" rx="8" fill="#FFF7ED" stroke="#FDBA74"/>
+    <text x="216" y="148" class="small" style="fill:#9A4D12;">🗑</text>
+  </g>
+
+  <g transform="translate(598,178)" filter="url(#soft)">
+    <rect width="252" height="168" rx="16" fill="#FFFFFF" stroke="#CFEDE5"/>
+    <rect x="14" y="14" width="32" height="32" rx="10" fill="#EEF8F5" stroke="#D8EEE8"/>
+    <text x="24" y="35" class="body" style="font-weight:700;">M</text>
+    <text x="56" y="30" class="h2">Messenger</text>
+    <text x="56" y="48" class="muted" style="font-size:11px;">messenger.com</text>
+    <rect x="14" y="58" width="224" height="26" rx="9" fill="#F2FBF8" stroke="#D8EEE8"/>
+    <text x="22" y="75" class="body">jianyingff@gmail.com</text>
+    <rect x="14" y="90" width="52" height="22" rx="8" fill="#EEF4F3"/>
+    <text x="22" y="105" class="small">💬 社交</text>
+    <rect x="72" y="90" width="110" height="22" rx="8" fill="#EEF4F3"/>
+    <text x="80" y="105" class="small">Chrome/P15</text>
+    <line x1="14" y1="126" x2="238" y2="126" class="line"/>
+    <text x="14" y="148" class="muted">17 天前</text>
+    <rect x="148" y="132" width="24" height="24" rx="8" fill="#F8FAFA" stroke="#E5EEEC"/>
+    <text x="156" y="148" class="small">✎</text>
+    <rect x="178" y="132" width="24" height="24" rx="8" fill="#F8FAFA" stroke="#E5EEEC"/>
+    <text x="186" y="148" class="small">⧉</text>
+    <rect x="208" y="132" width="24" height="24" rx="8" fill="#FFF7ED" stroke="#FDBA74"/>
+    <text x="216" y="148" class="small" style="fill:#9A4D12;">🗑</text>
+  </g>
+
+  <g transform="translate(866,178)" filter="url(#soft)">
+    <rect width="252" height="168" rx="16" fill="#FFFFFF" stroke="#CFEDE5"/>
+    <rect x="14" y="14" width="32" height="32" rx="10" fill="#EEF8F5" stroke="#D8EEE8"/>
+    <text x="24" y="35" class="body" style="font-weight:700;">I</text>
+    <text x="56" y="30" class="h2">Instagram</text>
+    <text x="56" y="48" class="muted" style="font-size:11px;">instagram.com</text>
+    <rect x="14" y="58" width="224" height="26" rx="9" fill="#F2FBF8" stroke="#D8EEE8"/>
+    <text x="22" y="75" class="body">kg802596@gmail.com</text>
+    <rect x="14" y="90" width="52" height="22" rx="8" fill="#EEF4F3"/>
+    <text x="22" y="105" class="small">📸 媒体</text>
+    <rect x="72" y="90" width="98" height="22" rx="8" fill="#EEF4F3"/>
+    <text x="80" y="105" class="small">Chrome/P3</text>
+    <line x1="14" y1="126" x2="238" y2="126" class="line"/>
+    <text x="14" y="148" class="muted">4 个月前</text>
+    <rect x="148" y="132" width="24" height="24" rx="8" fill="#F8FAFA" stroke="#E5EEEC"/>
+    <text x="156" y="148" class="small">✎</text>
+    <rect x="178" y="132" width="24" height="24" rx="8" fill="#F8FAFA" stroke="#E5EEEC"/>
+    <text x="186" y="148" class="small">⧉</text>
+    <rect x="208" y="132" width="24" height="24" rx="8" fill="#FFF7ED" stroke="#FDBA74"/>
+    <text x="216" y="148" class="small" style="fill:#9A4D12;">🗑</text>
+  </g>
+
+  <text x="330" y="370" class="small" style="font-size:12px; fill:#4A6A66;">卡片规则：固定宽 252px / 高 168px，按钮固定底部，超长文本省略，滚动区域只垂直滚动。</text>
+
+  <!-- Scrollbar -->
+  <rect x="1382" y="168" width="8" height="690" rx="4" fill="#E2F2EE"/>
+  <rect x="1382" y="248" width="8" height="120" rx="4" fill="#8BCFC0"/>
+</svg>

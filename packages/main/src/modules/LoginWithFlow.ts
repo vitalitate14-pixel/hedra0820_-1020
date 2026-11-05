@@ -1,6 +1,8 @@
+import { dismissGoogleOptionalPrompt } from './GoogleOptionalPrompts';
+import { rejectGoogleDeviceVerification } from './GoogleDeviceVerification';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import totp from 'totp-generator';
-import type { Page } from 'playwright-core';
+import type { Page, Browser } from 'playwright-core';
 import {
   AccountInfo,
   BrowserSession,
@@ -9,6 +11,9 @@ import {
   sleep,
   addHighlightBorder,
   removeHighlightBorder,
+  isBrowserConnected,
+  BrowserDisconnectedError,
+  ensurePageReachedTarget,
 } from './LoginCommon';
 import { selectors, useSelector } from './CommonSelector';
 
@@ -42,6 +47,7 @@ async function clickFirstVisible(
 
 async function performFlowLogin(
   page: Page,
+  browser: Browser,
   accountInfo: AccountInfo,
   callbacks?: LoginCallbacks,
 ): Promise<void> {
@@ -57,12 +63,23 @@ async function performFlowLogin(
 
   const { clickBySelector, isElementExist } = useSelector(page);
 
+  // 检查浏览器连接状态的辅助函数
+  const checkBrowserConnected = () => {
+    if (!isBrowserConnected(browser)) {
+      throw new BrowserDisconnectedError();
+    }
+  };
+
   async function waitForManualVerification(urlPattern: string) {
+    await rejectGoogleDeviceVerification(page);
     await bringToFront(page, loginEmail);
     await addHighlightBorder(page);
 
     let isPassed = false;
     while (!isPassed) {
+      await rejectGoogleDeviceVerification(page);
+      if (await dismissGoogleOptionalPrompt(page)) continue;
+      checkBrowserConnected(); // 检查浏览器是否还在连接
       try {
         await sleep(1);
         const currentUrl = await page.url();
@@ -70,7 +87,15 @@ async function performFlowLogin(
           isPassed = true;
           break;
         }
-      } catch {
+      } catch (error) {
+        // 如果是浏览器断开错误，向上抛出
+        if (error instanceof BrowserDisconnectedError) {
+          throw error;
+        }
+        // 检查是否是因为浏览器断开导致的错误
+        if (!isBrowserConnected(browser)) {
+          throw new BrowserDisconnectedError();
+        }
         await sleep(1);
       }
     }
@@ -110,7 +135,21 @@ async function performFlowLogin(
   ];
 
   while (!isGoogleLogined) {
-    const url = (await page.url()).split('?')[0];
+    checkBrowserConnected(); // 每次循环检查浏览器连接状态
+
+    let url: string;
+    try {
+      url = (await page.url()).split('?')[0];
+    } catch (error) {
+      // 如果获取 URL 失败，检查是否浏览器已断开
+      if (!isBrowserConnected(browser)) {
+        throw new BrowserDisconnectedError();
+      }
+      throw error;
+    }
+    await rejectGoogleDeviceVerification(page);
+    if (await dismissGoogleOptionalPrompt(page)) continue;
+
     if (url === lastUrl && retryCount !== -1) {
       if (retryCount > 15) {
         if (url.includes('challenge/pwd')) {
@@ -153,9 +192,24 @@ async function performFlowLogin(
     }
 
     if (url.includes('signin/identifier')) {
-      await page.click('input[type="email"]');
-      await sleep(0.5);
-      await page.keyboard.type(loginEmail);
+      // 检查是否有"找不到账号"错误提示
+      const accountNotFound = await page.$("//*[contains(text(),'找不到您的 Google 账号') or contains(text(),'Couldn') or contains(text(),'無法找到您的 Google 帳戶')]");
+      if (accountNotFound) {
+        await sleep(3);
+        const error = new Error('Google 账号不存在！');
+        callbacks?.onError?.(error);
+        throw error;
+      }
+      // 检查是否有"邮箱格式无效"错误提示
+      const invalidEmail = await page.$("//*[contains(text(),'请输入有效的电子邮件地址') or contains(text(),'Enter a valid email') or contains(text(),'請輸入有效的電子郵件地址')]");
+      if (invalidEmail) {
+        await sleep(3);
+        const error = new Error('邮箱格式无效！');
+        callbacks?.onError?.(error);
+        throw error;
+      }
+      if (!page.url().includes('identifier')) continue;
+      await page.locator('#identifierId, input[name="identifier"]').first().fill(loginEmail);
       await page.click('#identifierNext');
       continue;
     }
@@ -189,7 +243,7 @@ async function performFlowLogin(
           throw error;
         }
 
-        const telInput = page.locator('input[type="tel"]');
+        const telInput = page.locator('input#totpPin, input[name="totpPin"]');
         await telInput.waitFor({ state: 'visible', timeout: 10000 });
 
         let ok = false;
@@ -269,13 +323,17 @@ async function performFlowLogin(
     }
 
     if (url.includes('challenge/iap')) {
-      await waitForManualVerification('challenge/iap');
-      continue;
+      await sleep(3);
+      const error = new Error('需要绑定手机号进行验证，无法自动登录！');
+      callbacks?.onError?.(error);
+      throw error;
     }
 
     if (url.includes('challenge/recaptcha')) {
-      await waitForManualVerification('challenge/recaptcha');
-      continue;
+      await sleep(3);
+      const error = new Error('触发了 reCAPTCHA 人机验证，无法自动登录！');
+      callbacks?.onError?.(error);
+      throw error;
     }
 
     if (url.includes('challenge/ipp/consent')) {
@@ -328,27 +386,25 @@ export async function loginWithFlow(
   try {
     const browserSession = await launchBrowserSession(accountInfo.email, callbacks);
 
-    performFlowLogin(browserSession.page, accountInfo, callbacks)
-      .then(() => {
+    performFlowLogin(browserSession.page, browserSession.browser, accountInfo, callbacks)
+      .then(async () => {
         if (closeMenuall) {
           return;
         }
-        bringToFront(browserSession.page, accountInfo.email);
-        callbacks?.onWaitingForActions?.();
-
-        browserSession.page.on('close', () => {
-          callbacks?.onSuccess?.();
-        });
-        browserSession.browser.on('disconnected', () => {
-          callbacks?.onSuccess?.();
-        });
+        void bringToFront(browserSession.page, accountInfo.email, { reason: 'success' }).catch(() => { });
+        await ensurePageReachedTarget(browserSession.page, callbacks?.targetUrl);
+        callbacks?.onSuccess?.();
       })
-      .catch((error) => {
+      .catch(async (error) => {
         if (closeMenuall) {
           return;
         }
-        callbacks?.onError?.(error as Error);
-        browserSession.closeBrowser();
+        if (error instanceof BrowserDisconnectedError) {
+          await callbacks?.onError?.(new Error('浏览器连接已断开，登录未完成'));
+          return;
+        }
+        await callbacks?.onError?.(error as Error);
+        await browserSession.closeBrowser();
       });
 
     return {

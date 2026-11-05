@@ -1,15 +1,30 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef, ReactElement, ReactNode } from 'react';
 import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd';
+import dayjs from 'dayjs';
+import relativeTime from 'dayjs/plugin/relativeTime';
+import 'dayjs/locale/zh-cn';
+
+dayjs.extend(relativeTime);
+dayjs.locale('zh-cn');
 import { useDBSWR } from '@renderer/hooks/useDBSWR';
 import {
   Table, Input, InputNumber, Flex, Space, Tag, Spin, message, Button, Modal, Switch, Checkbox,
-  Tooltip, Divider, Select, Typography, Popover, Dropdown, App, Avatar
+  Tooltip, Divider, Select, Typography, Popover, Dropdown, App, Avatar, List, Slider, Pagination
 } from 'antd';
 import type { ColumnsType, TableRowSelection } from 'antd/es/table/interface';
 import AddAccountsModal from './AddAccountsModal';
+import CopyExtensionsModal from '../BatchReplication/CopyExtensionsModal';
+
+import UsageHistoryPanel from './UsageHistoryPanel';
 import { IPC } from '@renderer/IPC';
-import { getSelectedGroup, getGroupUrlMap, getViewMode as storageGetViewMode, setViewMode as storageSetViewMode, getGroupCollapse, setGroupCollapse } from '@renderer/utils/storage';
-import { buildUrlMapByGroup } from '@renderer/utils/openStrategy';
+import { invoke } from '#preload';
+import {
+  getSelectedGroup, getGroupUrlMap, getViewMode as storageGetViewMode,
+  setViewMode as storageSetViewMode, getGroupCollapse, setGroupCollapse,
+  getPresetOpenLinks, setPresetOpenLinks, getActivePresetLinkId,
+  setActivePresetLinkId, PresetOpenLink
+} from '@renderer/utils/storage';
+import { buildUrlMapByGroup, resolveOpeningUrls } from '@renderer/utils/openStrategy';
 import GroupHeader from '@renderer/components/accounts/GroupHeader';
 import { AccountStatusEnum } from '@mainTypes';
 import { Icon } from '@iconify/react';
@@ -22,22 +37,71 @@ import { ORD_PREFIX, isHiddenOrdTag, stripOrdTags, getOrderFromMeta, ensureOrdTa
 import { AccountMeta } from '@main/helpers/metaStore';
 import NativeNoteEditor from './components/NativeNoteEditor';
 import CombinedStatusTag from './components/CombinedStatusTag';
-import { GROUP_TAG_STORAGE_KEY } from './constants';
+import { getAccountStatusLabel } from './utils/statusDisplay';
+import { AccountExtensionIcons, AccountHistoryBadge } from './components/AccountExtensionIcons';
+import { BrowserHistoryModal } from './components/BrowserHistoryModal';
+import { ColorableTag } from './components/ColorableTag';
+import { TagColorModal } from './components/TagColorModal';
+import { useAccountExtensions } from './hooks/useAccountExtensions';
+import { GROUP_TAG_STORAGE_KEY, TAG_COLORS_STORAGE_KEY, PRESET_TAG_COLORS } from './constants';
 import { useGroupManager } from './hooks/useGroupManager';
+import AccountTableView from './layouts/AccountTableView';
+import AccountDetailView from './layouts/AccountDetailView';
+import '@renderer/styles/new-views.less';
 // 不再单独渲染 SystemProfiles 组件，而是复用相同面板
 
-const { Search } = Input;
 const { Paragraph } = Typography;
 
 const statusColors = { waiting: 'default', running: 'processing', waiting_for_action: 'warning', error: 'error', success: 'success' } as const;
-const statusText = { waiting: '等待中', running: '运行中', waiting_for_action: '等待操作', error: '错误', success: '成功' } as const;
-const DEFAULT_PAGE_SIZES = [10, 20, 45, 80, 100, 200];
-const MAX_PAGE_SIZE = 500;
+const DEFAULT_PAGE_SIZES = [4, 10, 20, 45, 80, 100, 200];
+const MAX_PAGE_SIZE = 200;
+const CLASSIC_LIST_PAGE_SIZE = 100;
 const PAGE_SIZE_STORAGE_KEY = '__PAGE_SIZE__';
+const QUICK_GROUP_TARGET_STORAGE_KEY = '__QUICK_GROUP_TARGET__';
+const QUICK_GROUP_TARGET_UPDATED_EVENT = 'QUICK_GROUP_TARGET_UPDATED';
+const yieldToRenderer = () => new Promise<void>((resolve) => setTimeout(resolve, 16));
+
+type ColumnVisibility = {
+  email: boolean;
+  password: boolean;
+  twoFactor: boolean;
+  groupTags: boolean;
+  bookmarkTags: boolean;
+  note: boolean;
+  runStatus: boolean;
+  openStatus: boolean;
+  lastRunTime: boolean;
+  openButton: boolean;
+  closeButton: boolean;
+  menu: boolean;
+  badges: boolean;
+  actions: boolean;
+  ext: boolean;
+};
+
+const DEFAULT_COLUMN_VISIBILITY: ColumnVisibility = {
+  email: true,
+  password: true,
+  twoFactor: true,
+  groupTags: false,
+  bookmarkTags: false,
+  note: true,
+  runStatus: false,
+  openStatus: false,
+  lastRunTime: true,
+  openButton: true,
+  closeButton: true,
+  menu: false,
+  badges: true,
+  actions: true,
+  ext: true,
+};
 
 const heygenIconUrl = new URL('../../assets/icons/heygen.ico', import.meta.url).href;
 const flowIconUrl = new URL('../../assets/icons/Flow.ico', import.meta.url).href;
 const hedraIconUrl = new URL('../../assets/icons/hedra.ico', import.meta.url).href;
+const dreaminaIconUrl = new URL('../../assets/icons/dreamina.ico', import.meta.url).href;
+const hailuoIconUrl = new URL('../../assets/icons/hailuo.jpg', import.meta.url).href;
 type RunIconSource =
   | { type: 'iconify'; name: string }
   | { type: 'image'; src: string; alt: string };
@@ -55,16 +119,16 @@ const RUN_CONFIG = {
     icon: { type: 'image', src: flowIconUrl, alt: 'Flow' } as RunIconSource,
   },
   gmail: {
-    label: '仅登陆邮箱',
+    label: '仅登录 Google 账号',
     shortLabel: 'GM',
-    tooltip: '运行(GM) - 仅登录Gmail邮箱（不注册Hedra）',
+    tooltip: '运行(GM) - 登录 Google 账号中心并核对邮箱，无需进入 Gmail',
     icon: { type: 'image', src: 'https://cdn.simpleicons.org/gmail/EA4335', alt: 'Gmail' } as RunIconSource,
   },
   google: {
     label: 'Hedra - 谷歌登录',
     shortLabel: 'G',
     tooltip: '运行(G) - Hedra 谷歌账号登录',
-    icon: { type: 'image', src: 'https://www.hedra.com/apple-touch-icon.png', alt: 'Hedra' } as RunIconSource,
+    icon: { type: 'image', src: hedraIconUrl, alt: 'Hedra' } as RunIconSource,
   },
   email: {
     label: 'Hedra - 子邮箱登录',
@@ -72,9 +136,27 @@ const RUN_CONFIG = {
     tooltip: '运行(M) - Hedra 子邮箱注册或者其他邮箱注册',
     icon: { type: 'image', src: hedraIconUrl, alt: 'Hedra' } as RunIconSource,
   },
+  dreamina: {
+    label: 'Dreamina - 邮箱登录',
+    shortLabel: 'D',
+    tooltip: '运行(D) - Dreamina 邮箱登录',
+    icon: { type: 'image', src: dreaminaIconUrl, alt: 'Dreamina' } as RunIconSource,
+  },
+  dreamina_G: {
+    label: 'Dreamina - 谷歌登录',
+    shortLabel: 'D-G',
+    tooltip: '运行(D-G) - Dreamina 谷歌登录',
+    icon: { type: 'image', src: dreaminaIconUrl, alt: 'Dreamina' } as RunIconSource,
+  },
+  hailuo_G: {
+    label: 'Hailuo - 谷歌登录',
+    shortLabel: 'HL-G',
+    tooltip: '运行(HL-G) - Hailuo 谷歌登录',
+    icon: { type: 'image', src: hailuoIconUrl, alt: 'Hailuo' } as RunIconSource,
+  },
 } as const;
 type RunType = keyof typeof RUN_CONFIG;
-const ROW_RUN_ORDER: RunType[] = ['heygen', 'flow', 'gmail', 'google', 'email'];
+const ROW_RUN_ORDER: RunType[] = ['heygen', 'flow', 'gmail', 'google', 'email', 'dreamina', 'dreamina_G', 'hailuo_G'];
 const renderRunIcon = (icon: RunIconSource, size: number) => {
   if (icon.type === 'iconify') {
     return <Icon icon={icon.name} width={size} height={size} />;
@@ -89,8 +171,361 @@ interface AccountData {
   status: keyof typeof statusColors;
   logs: string;
   lastLoginTimestamp: number;
+  lastVerifiedTimestamp: number;
+  lastOpenedTimestamp: number;
 }
-type Meta = { tags: string[]; note: string };
+type Meta = { tags: string[]; note: string; badges?: string[]; thumbnails?: Array<{ id: string; data: string; label?: string }>; lastOpenTimeByGroup?: Record<string, number>; runningGroups?: string[] };
+type SystemProfile = {
+  directory: string;
+  name?: string;
+  gaiaName?: string;
+  userName?: string;
+  avatarUrl?: string;
+  email?: string;
+};
+
+interface ColumnSettingsProps {
+  columnVisibility: ColumnVisibility;
+  toggleColumnVisibility: (key: keyof ColumnVisibility) => void;
+  onReset: () => void;
+}
+
+const ColumnSettings = React.memo(({ columnVisibility, toggleColumnVisibility, onReset }: ColumnSettingsProps) => {
+  const [open, setOpen] = useState(false);
+
+  const items = useMemo(() => {
+    const list = [
+      { key: 'email', label: '邮箱' },
+      { key: 'password', label: '密码' },
+      { key: 'twoFactor', label: '二步验证码' },
+      { key: 'groupTags', label: '分组标签' },
+      { key: 'bookmarkTags', label: '书签标签' },
+      { key: 'note', label: '备注' },
+      { key: 'runStatus', label: '运行状态' },
+      { key: 'openStatus', label: '打开状态' },
+      { key: 'lastRunTime', label: '最新打开时间' },
+      { key: 'openButton', label: '打开按钮' },
+      { key: 'closeButton', label: '关闭按钮' },
+      { key: 'menu', label: '自动登录软件菜单' },
+      { key: 'badges', label: '用途标识' },
+      { key: 'actions', label: '操作' },
+      { key: 'ext', label: '插件' },
+    ];
+
+    const menuItems: any[] = list.map(item => ({
+      key: item.key,
+      label: (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 100 }}>
+          <Checkbox checked={columnVisibility[item.key as keyof ColumnVisibility]} />
+          <span>{item.label}</span>
+        </div>
+      ),
+      onClick: (e: any) => {
+        e.domEvent.stopPropagation();
+        toggleColumnVisibility(item.key as keyof ColumnVisibility);
+      }
+    }));
+
+    menuItems.push({ type: 'divider' });
+    menuItems.push({
+      key: 'reset',
+      label: '重置默认',
+      onClick: onReset
+    });
+
+    return menuItems;
+  }, [columnVisibility, toggleColumnVisibility, onReset]);
+
+  return (
+    <Dropdown
+      menu={{ items }}
+      open={open}
+      onOpenChange={(nextOpen, info) => {
+        if (info.source === 'menu') return;
+        setOpen(nextOpen);
+      }}
+      trigger={['click']}
+    >
+      <Button
+        type="text"
+        size="small"
+        icon={<Icon icon="mdi:cog" width={18} />}
+        title="列展示设置"
+      />
+    </Dropdown>
+  );
+});
+
+/* ===== 顶级分组管理 Modal（不依赖 GroupSplitLayout 的独立版本） ===== */
+function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups, appMessage }: {
+  open: boolean;
+  onClose: () => void;
+  groupList: string[];
+  writeGroups: (groups: string[]) => void;
+  readGroups: () => string[];
+  appMessage: any;
+}) {
+  const [groupName, setGroupName] = useState('');
+  const [groups, setGroups] = useState<string[]>([]);
+  const [detailMap, setDetailMap] = useState<Record<string, string>>({});
+  const [quickGroupTarget, setQuickGroupTarget] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    const gs = readGroups();
+    setGroups(gs);
+    try {
+      const raw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
+      setDetailMap(raw ? JSON.parse(raw) : {});
+    } catch {
+      setDetailMap({});
+    }
+    try {
+      setQuickGroupTarget(localStorage.getItem(QUICK_GROUP_TARGET_STORAGE_KEY) || '');
+    } catch {
+      setQuickGroupTarget('');
+    }
+  }, [open, readGroups]);
+
+  const handleAdd = useCallback(() => {
+    const name = (groupName || '').trim();
+    if (!name) { appMessage.warning('请输入分组名称'); return; }
+    if (groups.includes(name)) { appMessage.warning('分组已存在'); return; }
+    const next = [...groups, name];
+    writeGroups(next);
+    setGroups(next);
+    setGroupName('');
+  }, [groupName, groups, writeGroups, appMessage]);
+
+  return (
+    <Modal
+      open={open}
+      title="分组标签设置"
+      onOk={() => onClose()}
+      onCancel={() => { onClose(); setGroupName(''); }}
+      okText="完成"
+      cancelText="取消"
+    >
+      <Space direction="vertical" style={{ width: '100%' }}>
+        {/* 添加分组 */}
+        <Space.Compact style={{ width: '100%' }}>
+          <Input value={groupName} onChange={e => setGroupName(e.target.value)}
+            placeholder="输入新分组名称" onPressEnter={handleAdd} />
+          <Button type="primary" onClick={handleAdd}>添加</Button>
+        </Space.Compact>
+
+        {/* 分组列表（可拖拽、可删除、可设置默认链接） */}
+        <div style={{ maxHeight: 260, overflow: 'auto' }} className="p-base radius-4 border">
+          <DragDropContext onDragEnd={(result: any) => {
+            const { destination, source } = result;
+            if (!destination || destination.index === source.index) return;
+            const arr = Array.from(groups);
+            const [mv] = arr.splice(source.index, 1);
+            arr.splice(destination.index, 0, mv);
+            writeGroups(arr);
+            setGroups(arr);
+          }}>
+            <Droppable droppableId="top-level-group-list">
+              {(provided) => (
+                <div ref={provided.innerRef} {...provided.droppableProps}>
+                  {groups.length ? groups.map((g, index) => (
+                    <Draggable key={g} draggableId={g} index={index}>
+                      {(p2) => (
+                        <div ref={p2.innerRef} {...p2.draggableProps} {...p2.dragHandleProps}
+                          style={{ ...p2.draggableProps.style as any, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px', borderBottom: '1px solid var(--color-border)' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span style={{ cursor: 'grab' }} className="text-subtle">⋮⋮</span>
+                            <span>{g}</span>
+                            {quickGroupTarget === g && (
+                              <span style={{ fontSize: 12, color: '#1677ff', background: '#e6f4ff', borderRadius: 999, padding: '0 8px' }}>
+                                快捷分组
+                              </span>
+                            )}
+                          </div>
+                          <Space>
+                            <Button
+                              size="small"
+                              type={quickGroupTarget === g ? 'primary' : 'default'}
+                              onClick={() => {
+                                try {
+                                  localStorage.setItem(QUICK_GROUP_TARGET_STORAGE_KEY, g);
+                                  window.dispatchEvent(new CustomEvent(QUICK_GROUP_TARGET_UPDATED_EVENT, { detail: { group: g } }));
+                                } catch { }
+                                setQuickGroupTarget(g);
+                                appMessage.success(`已设「${g}」为快捷分组`);
+                              }}
+                            >
+                              {quickGroupTarget === g ? '已设快捷' : '设为快捷'}
+                            </Button>
+                            <Input
+                              size="small"
+                              style={{ width: 260 }}
+                              placeholder="默认链接（https://...）"
+                              value={detailMap[g] || ''}
+                              onChange={e => {
+                                const val = e.target.value;
+                                setDetailMap(prev => ({ ...prev, [g]: val }));
+                              }}
+                              onBlur={() => {
+                                localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detailMap));
+                              }}
+                            />
+                            <Button danger size="small" onClick={() => {
+                              Modal.confirm({
+                                title: '确认删除',
+                                content: `确定删除分组"${g}"？该分组下账号将变为未分组。`,
+                                onOk: async () => {
+                                  const arr = groups.filter(x => x !== g);
+                                  writeGroups(arr);
+                                  setGroups(arr);
+                                  const raw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
+                                  const detail = raw ? JSON.parse(raw) : {};
+                                  if (detail[g]) { delete detail[g]; localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail)); setDetailMap(detail); }
+                                }
+                              });
+                            }}>删除</Button>
+                          </Space>
+                        </div>
+                      )}
+                    </Draggable>
+                  )) : <span className="text-subtle">暂无分组</span>}
+                  {provided.placeholder}
+                </div>
+              )}
+            </Droppable>
+          </DragDropContext>
+        </div>
+      </Space>
+    </Modal>
+  );
+}
+
+interface PresetLinksModalProps {
+  open: boolean;
+  onClose: () => void;
+  presetLinks: PresetOpenLink[];
+  onPresetLinksChange: (links: PresetOpenLink[]) => void;
+  appMessage: any;
+}
+
+function PresetLinksModal({ open, onClose, presetLinks, onPresetLinksChange, appMessage }: PresetLinksModalProps) {
+  const [newLabel, setNewLabel] = useState('');
+  const [newUrl, setNewUrl] = useState('');
+
+  const handleAdd = () => {
+    const label = newLabel.trim();
+    let url = newUrl.trim();
+    if (!label) {
+      appMessage.warning('请输入链接名称');
+      return;
+    }
+    if (!url) {
+      appMessage.warning('请输入链接地址 (URL)');
+      return;
+    }
+    if (!/^(?:https?|chrome|chrome-extension):\/\//i.test(url)) {
+      url = `https://${url}`;
+    }
+
+    const nextLinks = [...presetLinks, { id: String(Date.now()), name: label, url }];
+    setPresetOpenLinks(nextLinks);
+    onPresetLinksChange(nextLinks);
+    setNewLabel('');
+    setNewUrl('');
+    appMessage.success('添加预设成功');
+  };
+
+  const handleDelete = (id: string, name: string) => {
+    Modal.confirm({
+      title: '确认删除',
+      content: `确定要删除预设链接「${name}」吗？`,
+      okText: '确认',
+      cancelText: '取消',
+      onOk: () => {
+        const nextLinks = presetLinks.filter(p => p.id !== id);
+        setPresetOpenLinks(nextLinks);
+        onPresetLinksChange(nextLinks);
+        
+        const activeId = getActivePresetLinkId();
+        if (activeId === id) {
+          setActivePresetLinkId('__FOLLOW_GROUP__');
+          window.dispatchEvent(new CustomEvent('ACTIVE_PRESET_LINK_CHANGED', { detail: { id: '__FOLLOW_GROUP__' } }));
+        }
+        
+        appMessage.success('删除预设成功');
+      }
+    });
+  };
+
+  return (
+    <Modal
+      open={open}
+      title="预设打开链接配置"
+      onOk={onClose}
+      onCancel={onClose}
+      okText="完成"
+      cancelButtonProps={{ style: { display: 'none' } }}
+      width={520}
+    >
+      <Space direction="vertical" style={{ width: '100%' }} size={16}>
+        <div style={{ background: '#f5f5f5', padding: 12, borderRadius: 6 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+            💡 这里可以配置多个常用链接（如：不同平台的登录入口）。配置后，可在账号管理功能区的“快速选择打开链接”下拉菜单中进行切换。
+          </Typography.Text>
+        </div>
+
+        <div className="border radius-4 p-base" style={{ padding: 12, background: 'var(--color-bg-container)' }}>
+          <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>添加新链接</Typography.Text>
+          <Space.Compact style={{ width: '100%' }}>
+            <Input
+              style={{ width: '35%' }}
+              placeholder="链接名称（如：Google）"
+              value={newLabel}
+              onChange={e => setNewLabel(e.target.value)}
+              onPressEnter={handleAdd}
+            />
+            <Input
+              style={{ width: '50%' }}
+              placeholder="链接地址（如：gmail.com）"
+              value={newUrl}
+              onChange={e => setNewUrl(e.target.value)}
+              onPressEnter={handleAdd}
+            />
+            <Button type="primary" style={{ width: '15%' }} onClick={handleAdd}>添加</Button>
+          </Space.Compact>
+        </div>
+
+        <div>
+          <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>已配置的预设（{presetLinks.length}）</Typography.Text>
+          <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid var(--color-border)', borderRadius: 4 }}>
+            {presetLinks.length ? (
+              <List
+                size="small"
+                dataSource={presetLinks}
+                renderItem={item => (
+                  <List.Item
+                    actions={[
+                      <Button key="delete" danger size="small" type="text" onClick={() => handleDelete(item.id, item.name)}>
+                        删除
+                      </Button>
+                    ]}
+                  >
+                    <List.Item.Meta
+                      title={item.name}
+                      description={<Typography.Text type="secondary" ellipsis title={item.url}>{item.url}</Typography.Text>}
+                    />
+                  </List.Item>
+                )}
+              />
+            ) : (
+              <div style={{ padding: '24px 0', textAlign: 'center', color: '#bfbfbf' }}>暂无预设链接</div>
+            )}
+          </div>
+        </div>
+      </Space>
+    </Modal>
+  );
+}
 
 export default function Accounts() {
   const { message: appMessage } = App.useApp();
@@ -98,10 +533,65 @@ export default function Accounts() {
   const [modal, modalHolder] = Modal.useModal();
 
   const [searchText, setSearchText] = useState('');
+  const handleSearch = useCallback((value: string) => setSearchText(value), []);
+  const [onlyNotRunToday, setOnlyNotRunToday] = useState(false);
+
+  const [forceUpdateCounter, setForceUpdateCounter] = useState(0);
+
+  const [columnVisibility, setColumnVisibility] = useState<ColumnVisibility>(() => {
+    try {
+      const saved = localStorage.getItem('__COLUMN_VISIBILITY__');
+      return saved ? { ...DEFAULT_COLUMN_VISIBILITY, ...JSON.parse(saved) } : DEFAULT_COLUMN_VISIBILITY;
+    } catch {
+      return DEFAULT_COLUMN_VISIBILITY;
+    }
+  });
+
+  const toggleColumnVisibility = useCallback((key: keyof ColumnVisibility) => {
+    setColumnVisibility(prev => {
+      const next = { ...prev, [key]: !prev[key] };
+      localStorage.setItem('__COLUMN_VISIBILITY__', JSON.stringify(next));
+      return next;
+    });
+    setForceUpdateCounter((c) => c + 1);
+  }, []);
+
+  const showGroupTags = columnVisibility.groupTags;
+  const showBookmarkTags = columnVisibility.bookmarkTags;
+
   const [selectedRowKeysState, setSelectedRowKeysState] = useState<React.Key[]>([]);
   const [isWaitToRun, setIsWaitToRun] = useState<boolean>(false);
   const [isCompact, setIsCompact] = useState<boolean>(true);
-  
+  const [rowHeight, setRowHeight] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('__ROW_HEIGHT__');
+      return saved ? parseInt(saved, 10) : 36;
+    } catch {
+      return 36;
+    }
+  });
+  const handleRowHeightChange = useCallback((val: number) => {
+    setRowHeight(val);
+    try {
+      localStorage.setItem('__ROW_HEIGHT__', String(val));
+    } catch {}
+  }, []);
+  const [layoutMode, setLayoutMode] = useState<'classic' | 'table' | 'detail'>(() => {
+    try { return (localStorage.getItem('__LAYOUT_MODE__') as any) || 'table'; } catch { return 'table'; }
+  });
+  const [classicListPage, setClassicListPage] = useState(1);
+  useEffect(() => { try { localStorage.setItem('__LAYOUT_MODE__', layoutMode); } catch { } }, [layoutMode]);
+
+  // 分组管理 Modal 状态（提升到顶级以便新视图可以访问）
+  const [quickGroupModalOpen, setQuickGroupModalOpen] = useState(false);
+  const [quickGroupTarget, setQuickGroupTarget] = useState<string>(() => {
+    try {
+      return localStorage.getItem(QUICK_GROUP_TARGET_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+
   // 滚动位置保持相关状态
   const savedScrollPosition = useRef<number>(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -111,6 +601,51 @@ export default function Accounts() {
   const [openMap, setOpenMap] = useState<Record<number, boolean>>({});
   const [metaMap, setMetaMap] = useState<Record<number, Meta>>({});
   const [sortOrder, setSortOrder] = useState<Record<number, number>>({});
+
+  const [colSortField, setColSortField] = useState<string | null>(() => {
+    try { return localStorage.getItem('__COL_SORT_FIELD__') || null; } catch { return null; }
+  });
+  const [colSortOrder, setColSortOrder] = useState<'asc' | 'desc' | null>(() => {
+    try { return (localStorage.getItem('__COL_SORT_ORDER__') as 'asc' | 'desc' | null) || null; } catch { return null; }
+  });
+
+  const handleSortChange = useCallback((field: string) => {
+    let nextField: string | null = field;
+    let nextOrder: 'asc' | 'desc' | null = 'asc';
+
+    if (colSortField === field) {
+      if (colSortOrder === 'asc') {
+        nextOrder = 'desc';
+      } else if (colSortOrder === 'desc') {
+        nextField = null;
+        nextOrder = null;
+      }
+    }
+
+    setColSortField(nextField);
+    setColSortOrder(nextOrder);
+    try {
+      if (nextField) {
+        localStorage.setItem('__COL_SORT_FIELD__', nextField);
+        localStorage.setItem('__COL_SORT_ORDER__', nextOrder || '');
+      } else {
+        localStorage.removeItem('__COL_SORT_FIELD__');
+        localStorage.removeItem('__COL_SORT_ORDER__');
+      }
+    } catch {}
+  }, [colSortField, colSortOrder]);
+
+  // 当切换到经典视图时清空表头排序以允许拖拽
+  useEffect(() => {
+    if (layoutMode === 'classic') {
+      setColSortField(null);
+      setColSortOrder(null);
+      try {
+        localStorage.removeItem('__COL_SORT_FIELD__');
+        localStorage.removeItem('__COL_SORT_ORDER__');
+      } catch {}
+    }
+  }, [layoutMode]);
 
   // 初始化排序状态（只在组件首次加载时执行一次）
   const [isSortInitialized, setIsSortInitialized] = useState(false);
@@ -135,6 +670,8 @@ export default function Accounts() {
     isAnyNoteEditingRef.current = editing;
   }, []);
 
+  const isActionsMenuOpenRef = useRef(false);
+
   // 清理定时器
   useEffect(() => {
     return () => {
@@ -147,8 +684,8 @@ export default function Accounts() {
   // —— 标签筛选与拖拽排序相关 ——
 
   const [tagFilter, setTagFilter] = useState<string[]>([]);
-  const [tagMode, setTagMode] = useState<'any'|'all'>('any');
-  const [isDragDisabled, setIsDragDisabled] = useState(false);
+  const [tagMode, setTagMode] = useState<'any' | 'all'>('any');
+  const isDragDisabled = !!colSortField;
   // 批量标签编辑弹窗
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchAdd, setBatchAdd] = useState<string[]>([]);
@@ -161,6 +698,98 @@ export default function Accounts() {
   const [sysBatchAdd, setSysBatchAdd] = useState<string[]>([]);
   const [sysBatchDelMode, setSysBatchDelMode] = useState(false);
   const [sysBatchRmPick, setSysBatchRmPick] = useState<string[]>([]);
+  const [copyExtensionsOpen, setCopyExtensionsOpen] = useState(false);
+
+  const [usageHistoryOpen, setUsageHistoryOpen] = useState(false);
+  const [isToolbarCollapsed, setIsToolbarCollapsed] = useState(false);
+
+  // 插件图标显示状态
+  const [extensionsCollapsed, setExtensionsCollapsed] = useState(() => {
+    return localStorage.getItem('__EXTENSIONS_COLLAPSED__') === 'true';
+  });
+  const [extensionMap, setExtensionMap] = useState<Record<string, any[]>>({});
+  const [extensionLoading, setExtensionLoading] = useState<Record<string, boolean>>({});
+  const requestedExtensionsRef = useRef<Set<string>>(new Set());
+
+  // 浏览器历史记录状态
+  const [historyMap, setHistoryMap] = useState<Record<string, { count: number; lastVisit?: number }>>({});
+  const [historyLoading, setHistoryLoading] = useState<Record<string, boolean>>({});
+  const requestedHistoryRef = useRef<Set<string>>(new Set());
+
+  // 离线会话状态映射 { accountId: { status, label } }
+  const [loginStatusMap, setLoginStatusMap] = useState<Record<number, { status: string; label: string }>>({});
+  const checkedIdsRef = useRef<Set<number>>(new Set());
+
+  // 系统账号（新视图使用）
+  const [sysProfilesView, setSysProfilesView] = useState<SystemProfile[]>([]);
+  const [sysStatesView, setSysStatesView] = useState<Record<string, boolean>>({});
+  const [sysMetaView, setSysMetaView] = useState<Record<string, { tags: string[]; note: string }>>({});
+  const [sysExtensionMapView, setSysExtensionMapView] = useState<Record<string, any[]>>({});
+  const [sysExtensionLoadingView, setSysExtensionLoadingView] = useState<Record<string, boolean>>({});
+  const requestedSystemDetailsRef = useRef<Set<string>>(new Set());
+  const visibleSystemDirsRef = useRef<string[]>([]);
+
+  // 全局历史弹窗状态（避免被列表刷新影响）
+  const [historyModalEmail, setHistoryModalEmail] = useState<string | null>(null);
+
+  // 标签颜色配置
+  const [tagColors, setTagColors] = useState<Record<string, string>>(() => {
+    try {
+      const saved = localStorage.getItem(TAG_COLORS_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  // 保存标签颜色
+  const saveTagColor = useCallback((tagName: string, color: string) => {
+    setTagColors(prev => {
+      const next = { ...prev };
+      if (color) {
+        next[tagName] = color;
+      } else {
+        delete next[tagName];
+      }
+      localStorage.setItem(TAG_COLORS_STORAGE_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  // 获取标签颜色
+  const getTagColor = useCallback((tagName: string) => {
+    return tagColors[tagName] || '';
+  }, [tagColors]);
+
+  // 标签颜色版本，用于触发 memo 行组件更新
+  const tagColorsVersion = useMemo(() => Object.keys(tagColors).join(',') + Object.values(tagColors).join(','), [tagColors]);
+
+  // 标签颜色选择弹窗状态
+  const [colorModalTag, setColorModalTag] = useState<string | null>(null);
+
+  // 预设打开链接状态与模态框控制
+  const [presetLinks, setPresetLinks] = useState<PresetOpenLink[]>(() => getPresetOpenLinks());
+  const [activePresetId, setActivePresetId] = useState<string>(() => getActivePresetLinkId());
+  const [presetModalOpen, setPresetModalOpen] = useState(false);
+
+  useEffect(() => {
+    const handleActiveChange = (e: Event) => {
+      const customEvent = e as CustomEvent<{ id: string }>;
+      if (customEvent?.detail?.id) {
+        setActivePresetId(customEvent.detail.id);
+      }
+    };
+    window.addEventListener('ACTIVE_PRESET_LINK_CHANGED', handleActiveChange);
+
+    const stored = getPresetOpenLinks();
+    if (stored.length > 0) {
+      setPresetLinks(stored);
+    }
+
+    return () => {
+      window.removeEventListener('ACTIVE_PRESET_LINK_CHANGED', handleActiveChange);
+    };
+  }, []);
 
   async function loadCandidateTags() {
     try {
@@ -178,7 +807,7 @@ export default function Accounts() {
       try {
         const raw = localStorage.getItem(GROUP_TAG_STORAGE_KEY) || '[]';
         grpArr = (JSON.parse(raw || '[]') || []).filter(Boolean).map(String);
-      } catch {}
+      } catch { }
       setCandidateBk(Array.from(bkSet).sort());
       setCandidateGrp(Array.from(new Set(grpArr)).sort());
     } catch (e) {
@@ -192,20 +821,26 @@ export default function Accounts() {
     selectedRef.current = selectedRowKeysState.map(Number);
   }, [selectedRowKeysState]);
 
+  // 初始化加载标签候选（用于筛选显示）
+  useEffect(() => {
+    loadCandidateTags();
+  }, []);
+
   // —— 分组视图（基于本地分组标签）——
-  const [viewMode, setViewMode] = useState<'list'|'group'>(() => 'group');
+  const [viewMode, setViewMode] = useState<'list' | 'group'>(() => 'group');
   // 用户类型：自动登录用户 / 系统用户
   const [userType, setUserType] = useState<'auto' | 'system'>(() => {
     try { return (localStorage.getItem('__USER_TYPE__') as any) || 'auto'; } catch { return 'auto'; }
   });
-  useEffect(() => { try { localStorage.setItem('__USER_TYPE__', userType); } catch {} }, [userType]);
+  useEffect(() => { try { localStorage.setItem('__USER_TYPE__', userType); } catch { } }, [userType]);
+  useEffect(() => { setSelectedRowKeysState([]); }, [userType]);
 
   // 窗口大小变化监听器，用于触发重新渲染
   const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight });
-  
+
   useEffect(() => {
     let timeoutId: NodeJS.Timeout;
-    
+
     const handleResize = () => {
       // 防抖处理，避免过于频繁的重新渲染
       clearTimeout(timeoutId);
@@ -213,7 +848,7 @@ export default function Accounts() {
         setWindowSize({ width: window.innerWidth, height: window.innerHeight });
       }, 100);
     };
-    
+
     window.addEventListener('resize', handleResize);
     return () => {
       window.removeEventListener('resize', handleResize);
@@ -227,10 +862,10 @@ export default function Accounts() {
       // 保存当前滚动位置
       const currentScrollTop = scrollContainerRef.current.scrollTop;
       savedScrollPosition.current = currentScrollTop;
-      
+
       // 更新选择状态
       setSelectedRowKeysState(newValue);
-      
+
       // 立即尝试恢复（在状态更新后）
       requestAnimationFrame(() => {
         if (scrollContainerRef.current && savedScrollPosition.current > 0) {
@@ -239,7 +874,7 @@ export default function Accounts() {
           setTimeout(() => { isRestoringScrollRef.current = false; }, 50);
         }
       });
-      
+
       // 额外的延迟恢复，确保渲染完成
       setTimeout(() => {
         if (scrollContainerRef.current && savedScrollPosition.current > 0) {
@@ -270,7 +905,7 @@ export default function Accounts() {
         }
       }, 10);
     }
-    
+
     // 强制更新虚拟列表的选择状态显示，但不重新渲染整个列表
     if (viewMode === 'group') {
       // 触发虚拟列表的选择状态更新，但不重新计算布局
@@ -289,16 +924,69 @@ export default function Accounts() {
   }, [selectedRowKeys, viewMode]);
 
 
-  useEffect(() => { try { storageSetViewMode('group'); } catch {} }, []);
+  useEffect(() => { try { storageSetViewMode('group'); } catch { } }, []);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
     try { return getGroupCollapse(); } catch { return {}; }
   });
   function saveCollapse(next: Record<string, boolean>) {
     setCollapsed(next);
-    try { setGroupCollapse(next); } catch {}
+    try { setGroupCollapse(next); } catch { }
   }
   const { readGroups, writeGroups, groupList, groupSet, getAccountTags, isAccountInNamedGroup } =
     useGroupManager(metaMap, { storageKey: GROUP_TAG_STORAGE_KEY });
+
+  useEffect(() => {
+    if (!groupList.length) {
+      if (quickGroupTarget) setQuickGroupTarget('');
+      try { localStorage.removeItem(QUICK_GROUP_TARGET_STORAGE_KEY); } catch { }
+      return;
+    }
+    if (!quickGroupTarget || !groupList.includes(quickGroupTarget)) {
+      const nextGroup = groupList[0] || '';
+      setQuickGroupTarget(nextGroup);
+      try {
+        if (nextGroup) localStorage.setItem(QUICK_GROUP_TARGET_STORAGE_KEY, nextGroup);
+        else localStorage.removeItem(QUICK_GROUP_TARGET_STORAGE_KEY);
+      } catch { }
+    }
+  }, [groupList, quickGroupTarget]);
+
+  useEffect(() => {
+    const syncQuickGroupTarget = (event?: Event) => {
+      const customEvent = event as CustomEvent<{ group?: string }> | undefined;
+      const nextGroup = typeof customEvent?.detail?.group === 'string'
+        ? (customEvent.detail.group || '')
+        : (() => {
+          try { return localStorage.getItem(QUICK_GROUP_TARGET_STORAGE_KEY) || ''; } catch { return ''; }
+        })();
+      setQuickGroupTarget(nextGroup);
+    };
+
+    window.addEventListener(QUICK_GROUP_TARGET_UPDATED_EVENT, syncQuickGroupTarget as EventListener);
+    return () => {
+      window.removeEventListener(QUICK_GROUP_TARGET_UPDATED_EVENT, syncQuickGroupTarget as EventListener);
+    };
+  }, []);
+
+  // 全局分组与主进程 IPC 双向同步
+  useEffect(() => {
+    try {
+      const groups = readGroups();
+      if (groups && groups.length) {
+        IPC.send('syncGroups', groups);
+      }
+      const groupUrls = getGroupUrlMap();
+      IPC.send('syncGroupUrls', groupUrls);
+      IPC.send('syncPresetOpenLinks', getPresetOpenLinks());
+    } catch {}
+
+    const remover = IPC.on('groupsChange', (newGroups: any) => {
+      if (Array.isArray(newGroups)) {
+        writeGroups(newGroups);
+      }
+    });
+    return () => remover();
+  }, [readGroups, writeGroups]);
 
   // 分组索引与渲染数据在 filteredData 定义后再声明（见下）
 
@@ -313,6 +1001,248 @@ export default function Accounts() {
   }, [mutateSettings]);
 
   const allIds = useMemo(() => (data || []).map((a: AccountData) => a.id), [data]);
+
+  // 新视图：系统账号数据加载与状态轮询
+  useEffect(() => {
+    if (userType !== 'system') return;
+    let mounted = true;
+    (async () => {
+      try {
+        const list = await IPC.send('getSystemChromeProfiles');
+        if (!mounted) return;
+        const arr = Array.isArray(list) ? list : [];
+        setSysProfilesView(arr);
+        if (!arr.length) {
+          setSysMetaView({});
+          setSysStatesView({});
+        }
+      } catch {
+        if (mounted) {
+          setSysProfilesView([]);
+          setSysMetaView({});
+          setSysStatesView({});
+        }
+      }
+    })();
+    return () => { mounted = false; };
+  }, [userType]);
+
+  useEffect(() => {
+    if (userType !== 'system') return;
+
+    const timer = setInterval(async () => {
+      const dirs = visibleSystemDirsRef.current;
+      if (!dirs.length) return;
+      try {
+        const st = await IPC.send('getSystemProfileOpenStates', dirs);
+        setSysStatesView((prev) => ({ ...prev, ...(st || {}) }));
+      } catch { }
+    }, 5000);
+
+    const onSysMetaUpdated = async (e: any) => {
+      try {
+        const dir = e?.detail?.directory;
+        if (dir) {
+          const m = await IPC.send('getSystemProfileMeta', [dir]);
+          setSysMetaView((prev) => ({ ...prev, ...(m || {}) }));
+        } else {
+          const m = await IPC.send('getSystemProfileMeta', visibleSystemDirsRef.current);
+          setSysMetaView((prev) => ({ ...prev, ...(m || {}) }));
+        }
+      } catch { }
+    };
+    window.addEventListener('SYS_META_UPDATED', onSysMetaUpdated as any);
+
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('SYS_META_UPDATED', onSysMetaUpdated as any);
+    };
+  }, [userType, sysProfilesView]);
+
+  // 只加载当前可见账号的插件数据，并在本次运行中缓存。
+  const loadVisibleExtensions = useCallback(async (visibleEmails: string[]) => {
+    const emails = Array.from(new Set(visibleEmails.filter(Boolean)))
+      .filter((email) => !requestedExtensionsRef.current.has(email));
+    if (!emails.length) return;
+    emails.forEach((email) => requestedExtensionsRef.current.add(email));
+
+    // 批量加载，限制并发
+    const BATCH_SIZE = 3;
+    const results: Record<string, any[]> = {};
+
+    for (let i = 0; i < emails.length; i += BATCH_SIZE) {
+      const batch = emails.slice(i, i + BATCH_SIZE);
+
+      // 设置 loading 状态
+      setExtensionLoading(prev => {
+        const next = { ...prev };
+        batch.forEach(email => { next[email] = true; });
+        return next;
+      });
+
+      const promises = batch.map(async (email) => {
+        try {
+          const exts = await IPC.send('getProfileExtensions', email);
+          return { email, extensions: exts || [] };
+        } catch {
+          return { email, extensions: [] };
+        }
+      });
+
+      const batchResults = await Promise.all(promises);
+      batchResults.forEach(({ email, extensions }) => {
+        results[email] = extensions;
+      });
+
+      // 每批完成后更新状态
+      setExtensionMap(prev => ({ ...prev, ...results }));
+      setExtensionLoading(prev => {
+        const next = { ...prev };
+        batch.forEach(email => { next[email] = false; });
+        return next;
+      });
+      await yieldToRenderer();
+    }
+  }, []);
+
+  // 只加载当前可见账号的浏览历史统计，并在本次运行中缓存。
+  const loadVisibleHistory = useCallback(async (visibleEmails: string[]) => {
+    const emails = Array.from(new Set(visibleEmails.filter(Boolean)))
+      .filter((email) => !requestedHistoryRef.current.has(email));
+    if (!emails.length) return;
+    emails.forEach((email) => requestedHistoryRef.current.add(email));
+
+    // 批量加载
+    const BATCH_SIZE = 3;
+
+    for (let i = 0; i < emails.length; i += BATCH_SIZE) {
+      const batch = emails.slice(i, i + BATCH_SIZE);
+
+      setHistoryLoading(prev => {
+        const next = { ...prev };
+        batch.forEach(email => { next[email] = true; });
+        return next;
+      });
+
+      const promises = batch.map(async (email) => {
+        try {
+          const stats = await IPC.send('getBrowserHistorySummary', email);
+          return {
+            email,
+            count: stats?.totalUrls || 0,
+            lastVisit: stats?.latestVisitTimestamp || undefined
+          };
+        } catch {
+          return { email, count: 0 };
+        }
+      });
+
+      const batchResults = await Promise.all(promises);
+      const results: Record<string, { count: number; lastVisit?: number }> = {};
+      batchResults.forEach(({ email, count, lastVisit }) => {
+        results[email] = { count, lastVisit };
+      });
+
+      setHistoryMap(prev => ({ ...prev, ...results }));
+      setHistoryLoading(prev => {
+        const next = { ...prev };
+        batch.forEach(email => { next[email] = false; });
+        return next;
+      });
+      await yieldToRenderer();
+    }
+  }, []);
+
+  const loadVisibleSessions = useCallback(async (visibleRows: any[]) => {
+    const uncheckedIds = visibleRows
+      .map((row) => Number(row.id))
+      .filter((id) => Number.isFinite(id) && !checkedIdsRef.current.has(id));
+    if (!uncheckedIds.length) return;
+    uncheckedIds.forEach((id) => checkedIdsRef.current.add(id));
+
+    setLoginStatusMap((prev) => {
+      const next = { ...prev };
+      uncheckedIds.forEach((id) => { next[id] = { status: 'checking', label: '检测中...' }; });
+      return next;
+    });
+
+    const BATCH_SIZE = 5;
+    for (let i = 0; i < uncheckedIds.length; i += BATCH_SIZE) {
+      const batch = uncheckedIds.slice(i, i + BATCH_SIZE);
+      try {
+        const results = await IPC.send('checkLoginSessions', batch);
+        setLoginStatusMap((prev) => {
+          const next = { ...prev };
+          for (const result of results) next[result.id] = { status: result.status, label: result.label };
+          return next;
+        });
+      } catch {
+        batch.forEach((id) => checkedIdsRef.current.delete(id));
+      }
+      await yieldToRenderer();
+    }
+  }, []);
+
+  const loadVisibleAccountData = useCallback((rows: any[]) => {
+    const visibleRows = rows.filter((row) => row?.email && Number.isFinite(Number(row.id)));
+    if (!visibleRows.length) return;
+
+    const emails = visibleRows.map((row) => String(row.email));
+    void loadVisibleExtensions(emails);
+    void loadVisibleHistory(emails);
+    void loadVisibleSessions(visibleRows);
+  }, [loadVisibleExtensions, loadVisibleHistory, loadVisibleSessions]);
+
+  // 插件列筛选：加载当前范围内全部账号的插件（已加载过的会自动跳过）
+  const loadExtensionsForAuto = useCallback((rows: any[]) => {
+    void loadVisibleExtensions(rows.map((row) => String(row?.email || '')).filter(Boolean));
+  }, [loadVisibleExtensions]);
+
+  const loadVisibleSystemAccountData = useCallback((rows: any[]) => {
+    const dirs = Array.from(new Set(rows.map((row) => String(row?.id || '')).filter(Boolean)));
+    visibleSystemDirsRef.current = dirs;
+    const pending = dirs.filter((dir) => !requestedSystemDetailsRef.current.has(dir));
+    if (!pending.length) return;
+    pending.forEach((dir) => requestedSystemDetailsRef.current.add(dir));
+
+    void (async () => {
+      const BATCH_SIZE = 10;
+      for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+        const batch = pending.slice(i, i + BATCH_SIZE);
+        setSysExtensionLoadingView((prev) => {
+          const next = { ...prev };
+          batch.forEach((dir) => { next[dir] = true; });
+          return next;
+        });
+        try {
+          const [meta, states, extensions] = await Promise.all([
+            IPC.send('getSystemProfileMeta', batch),
+            IPC.send('getSystemProfileOpenStates', batch),
+            IPC.send('getSystemProfileExtensions', batch),
+          ]);
+          setSysMetaView((prev) => ({ ...prev, ...(meta || {}) }));
+          setSysStatesView((prev) => ({ ...prev, ...(states || {}) }));
+          setSysExtensionMapView((prev) => ({ ...prev, ...(extensions || {}) }));
+        } catch {
+          batch.forEach((dir) => requestedSystemDetailsRef.current.delete(dir));
+        } finally {
+          setSysExtensionLoadingView((prev) => {
+            const next = { ...prev };
+            batch.forEach((dir) => { next[dir] = false; });
+            return next;
+          });
+        }
+        await yieldToRenderer();
+      }
+    })();
+  }, []);
+
+  // 系统账号的插件筛选：复用详情加载，但不改变“可见目录”轮询范围
+  const loadExtensionsForSystem = useCallback((rows: any[]) => {
+    const prevVisible = visibleSystemDirsRef.current;
+    loadVisibleSystemAccountData(rows);
+    visibleSystemDirsRef.current = prevVisible;
+  }, [loadVisibleSystemAccountData]);
 
   const handleRefresh = async <T extends Record<number, boolean | Meta>,>(
     setFunc: React.Dispatch<React.SetStateAction<T | {}>>,
@@ -348,28 +1278,103 @@ export default function Accounts() {
     await handleRefresh(setOpenMap, 'getBrowserOpenStates');
   };
 
-  const refreshMeta = async () => {
-    await handleRefresh(setMetaMap, 'getAccountMeta');
+  // 安全刷新 Meta：合并 lastOpenTimeByGroup（取最大值），其余字段以服务器为准
+  const refreshMetaSafe = async (silent = false) => {
+    if (silent && (isAnyNoteEditingRef.current || isActionsMenuOpenRef.current)) return;
+
+    if (!allIds.length) {
+      setMetaMap((prev) => (Object.keys(prev).length ? {} : prev));
+      return;
+    }
+
+    try {
+      const remoteMeta: Record<number, AccountMeta> = await IPC.send('getAccountMeta', allIds);
+      setMetaMap((prev) => {
+        const merged: Record<number, AccountMeta> = {};
+        const allKeys = new Set([...Object.keys(prev), ...Object.keys(remoteMeta)].map(Number));
+
+        for (const id of allKeys) {
+          const local = prev[id];
+          const remote = remoteMeta[id];
+
+          if (!remote) {
+            if (local) merged[id] = local;
+            continue;
+          }
+
+          if (!local) {
+            merged[id] = remote;
+            continue;
+          }
+
+          const mergedTimes: Record<string, number> = {};
+          const localTimes = local.lastOpenTimeByGroup || {};
+          const remoteTimes = remote.lastOpenTimeByGroup || {};
+          const groups = new Set([...Object.keys(localTimes), ...Object.keys(remoteTimes)]);
+          groups.forEach((g) => {
+            mergedTimes[g] = Math.max(localTimes[g] || 0, remoteTimes[g] || 0);
+          });
+
+          // 如果远程没有 runningGroups (可能是后端未更新)，则保留本地的
+          const mergedRunningGroups = remote.runningGroups !== undefined ? remote.runningGroups : local.runningGroups;
+
+          merged[id] = {
+            ...remote,
+            lastOpenTimeByGroup: Object.keys(mergedTimes).length ? mergedTimes : undefined,
+            runningGroups: mergedRunningGroups
+          };
+        }
+
+        return isEqual(prev, merged) ? prev : merged;
+      });
+    } catch (error: any) {
+      if (silent) {
+        console.warn('Silent meta refresh failed:', error);
+      } else {
+        appMessage.error(error?.message || String(error));
+      }
+    }
   };
 
+  const refreshMeta = async () => refreshMetaSafe(false);
+
   useEffect(() => {
-    refreshOpenStates(); refreshMeta();
+    refreshOpenStates();
+    refreshMetaSafe();
     const t1 = setInterval(() => {
-      // 只有在没有编辑备注时才刷新
+      // 浏览器打开状态变化频繁，只轮询轻量状态；Meta 由变更事件触发。
       if (!isAnyNoteEditingRef.current) {
-        refreshOpenStates();
+        silentRefreshOpenStates();
       }
     }, 5000);
     return () => { clearInterval(t1); };
   }, [allIds]);
 
   useEffect(() => {
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     const remover = IPC.on('accountDataChange', () => {
-      mutate();
-      setTimeout(() => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        mutate();
         refreshOpenStates();
-        refreshMeta();
-      }, 600);
+      }, 250);
+    });
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      remover();
+    };
+  }, [allIds]);
+
+  useEffect(() => {
+    const remover = IPC.on('accountMetaChange', async (id) => {
+      if (!Number.isFinite(id)) {
+        await refreshMetaSafe(true);
+        return;
+      }
+      try {
+        const changed = await IPC.send('getAccountMeta', [Number(id)]);
+        setMetaMap((prev) => ({ ...prev, ...changed }));
+      } catch { }
     });
     return () => remover();
   }, [allIds]);
@@ -377,8 +1382,8 @@ export default function Accounts() {
   // 创建一个不刷新状态的版本，用于在分组模式下保持状态
   const silentRefreshOpenStates = async () => {
     // 如果正在编辑备注，暂停刷新
-    if (isAnyNoteEditingRef.current) return;
-    
+    if (isAnyNoteEditingRef.current || isActionsMenuOpenRef.current) return;
+
     if (viewMode === 'group') {
       // 在分组模式下，只更新状态但不强制重新渲染
       try {
@@ -397,28 +1402,41 @@ export default function Accounts() {
     }
   };
 
-  const silentRefreshMeta = async () => {
-    // 如果正在编辑备注或操作菜单展开，暂停刷新
-    if (isAnyNoteEditingRef.current || isActionsMenuOpenRef.current) return;
-    
-    if (viewMode === 'group') {
-      try {
-        const meta: Record<number, AccountMeta> = await IPC.send('getAccountMeta', allIds);
-        setMetaMap(prev => {
-          const hasChanges = !isEqual(prev, meta);
-          return hasChanges ? meta : prev;
-        });
-      } catch (error) {
-        console.warn('Silent meta refresh failed:', error);
-      }
-    } else {
-      await refreshMeta();
-    }
-  };
-
-
   // 搜索过滤（不包含排序，避免编辑标签时重新排序）
   const prevDataRef = useRef<AccountData[]>();
+  const getCurrentSelectedGroup = useCallback(() => {
+    try {
+      const g = localStorage.getItem('selectedGroup');
+      const trimmed = (g || '').trim();
+      return trimmed || '全部';
+    } catch {
+      return '全部';
+    }
+  }, []);
+
+  const getLastOpenTimestampForFilter = useCallback(
+    (acc: AccountData) => {
+      const meta = metaMap[acc.id];
+      const baseTs = acc.lastOpenedTimestamp || 0;
+      const byGroup = meta?.lastOpenTimeByGroup || {};
+      const groupMax = Object.keys(byGroup).length ? Math.max(...Object.values(byGroup)) : 0;
+
+      // 分组模式：只看当前分组的时间，没有记录则视为未运行
+      if (viewMode === 'group') {
+        const currentGroup = getCurrentSelectedGroup();
+        if (currentGroup && currentGroup !== '全部') {
+          return byGroup[currentGroup] || 0;
+        }
+        // “全部”分组下沿用全局最大时间
+        return Math.max(baseTs, groupMax);
+      }
+
+      // 列表/非分组模式：取所有分组/全局时间的最大值
+      return Math.max(baseTs, groupMax);
+    },
+    [metaMap, viewMode, getCurrentSelectedGroup],
+  );
+
   const filteredData = useMemo(() => {
     let newData: AccountData[] = [];
     if (!data) {
@@ -427,13 +1445,20 @@ export default function Accounts() {
       newData = data;
     } else {
       const kw = searchText.toLowerCase();
-      newData = (data as AccountData[]).filter((a) =>
-        a.email.toLowerCase().includes(kw) ||
-        a.status.toLowerCase().includes(kw as any) ||
-        (a.logs || '').toLowerCase().includes(kw) ||
-        (metaMap[a.id]?.note || '').toLowerCase().includes(kw) ||
-        (metaMap[a.id]?.tags || []).join(',').toLowerCase().includes(kw)
-      );
+      newData = (data as AccountData[]).filter((a) => {
+        const cleanNote = metaMap[a.id]?.note ? metaMap[a.id].note.replace(/<[^>]*>/g, '') : '';
+        return a.email.toLowerCase().includes(kw) ||
+          a.status.toLowerCase().includes(kw as any) ||
+          (a.logs || '').toLowerCase().includes(kw) ||
+          cleanNote.toLowerCase().includes(kw) ||
+          (metaMap[a.id]?.tags || []).join(',').toLowerCase().includes(kw);
+      });
+    }
+
+    // 筛选今日未运行
+    if (onlyNotRunToday) {
+      const todayStart = dayjs().startOf('day').valueOf();
+      newData = newData.filter((a) => getLastOpenTimestampForFilter(a) < todayStart);
     }
 
     // 叠加标签筛选
@@ -450,11 +1475,63 @@ export default function Accounts() {
       prevDataRef.current = newData;
       return newData;
     }
-  }, [data, searchText, metaMap, tagFilter, tagMode]);
+  }, [data, searchText, metaMap, tagFilter, tagMode, onlyNotRunToday]);
 
   // 排序后的数据（使用独立的排序状态，完全避免编辑标签时重新排序）
   const sortedData = useMemo(() => {
     const arr = (filteredData || []).slice();
+    if (colSortField && colSortOrder) {
+      console.log('[Sort Debug] Active sort:', colSortField, colSortOrder);
+      console.log('[Sort Debug] Original order (emails):', arr.map(x => x.email));
+      arr.sort((a, b) => {
+        let valA: any = '';
+        let valB: any = '';
+
+        if (colSortField === 'email') {
+          valA = a.email || '';
+          valB = b.email || '';
+        } else if (colSortField === 'lastRunTime') {
+          valA = Math.max(a.lastOpenedTimestamp || 0, historyMap?.[a.email]?.lastVisit || 0);
+          valB = Math.max(b.lastOpenedTimestamp || 0, historyMap?.[b.email]?.lastVisit || 0);
+        } else if (colSortField === 'runStatus') {
+          valA = getAccountStatusLabel(a.status || 'waiting', a.lastVerifiedTimestamp, a.logs);
+          valB = getAccountStatusLabel(b.status || 'waiting', b.lastVerifiedTimestamp, b.logs);
+        } else if (colSortField === 'password') {
+          valA = a.password || '';
+          valB = b.password || '';
+        } else if (colSortField === 'twoFactor') {
+          valA = a.twoFactorCode || '';
+          valB = b.twoFactorCode || '';
+        } else if (colSortField === 'note') {
+          valA = (metaMap[a.id]?.note || '').replace(/<[^>]*>/g, '');
+          valB = (metaMap[b.id]?.note || '').replace(/<[^>]*>/g, '');
+        } else if (colSortField === 'badges') {
+          valA = (metaMap[a.id]?.badges || []).join(',');
+          valB = (metaMap[b.id]?.badges || []).join(',');
+        } else if (colSortField === 'groupTags') {
+          valA = (metaMap[a.id]?.tags || []).join(',');
+          valB = (metaMap[b.id]?.tags || []).join(',');
+        } else {
+          valA = (a as any)[colSortField] || '';
+          valB = (b as any)[colSortField] || '';
+        }
+
+        if (valA === valB) {
+          return a.id - b.id;
+        }
+
+        if (typeof valA === 'string' && typeof valB === 'string') {
+          const cmp = valA.localeCompare(valB, 'zh');
+          return colSortOrder === 'asc' ? cmp : -cmp;
+        } else {
+          const cmp = valA < valB ? -1 : 1;
+          return colSortOrder === 'asc' ? cmp : -cmp;
+        }
+      });
+      console.log('[Sort Debug] Sorted order (emails):', arr.map(x => x.email));
+      return arr;
+    }
+
     arr.sort((a, b) => {
       const orderA = sortOrder[a.id] ?? Number.POSITIVE_INFINITY;
       const orderB = sortOrder[b.id] ?? Number.POSITIVE_INFINITY;
@@ -462,7 +1539,131 @@ export default function Accounts() {
       return a.id - b.id;
     });
     return arr;
-  }, [filteredData, sortOrder]);
+  }, [filteredData, sortOrder, colSortField, colSortOrder, historyMap, metaMap]);
+
+  const classicListPageData = useMemo(() => {
+    const start = (classicListPage - 1) * CLASSIC_LIST_PAGE_SIZE;
+    return sortedData.slice(start, start + CLASSIC_LIST_PAGE_SIZE);
+  }, [classicListPage, sortedData]);
+  useEffect(() => {
+    const lastPage = Math.max(1, Math.ceil(sortedData.length / CLASSIC_LIST_PAGE_SIZE));
+    if (classicListPage > lastPage) setClassicListPage(lastPage);
+  }, [classicListPage, sortedData.length]);
+  useEffect(() => {
+    if (layoutMode === 'classic' && viewMode === 'list' && userType === 'auto') {
+      loadVisibleAccountData(classicListPageData);
+    }
+  }, [classicListPageData, layoutMode, loadVisibleAccountData, userType, viewMode]);
+
+  // 系统账号映射到新视图统一数据结构
+  const systemAllData = useMemo(() => {
+    return (sysProfilesView || []).map((p) => {
+      const dir = p.directory;
+      const displayEmail = p.email || p.userName || p.gaiaName || p.name || dir;
+      return {
+        id: dir as any,
+        email: displayEmail || dir,
+        password: '',
+        twoFactorCode: '',
+        status: sysStatesView[dir] ? 'success' : 'waiting',
+        logs: '',
+        lastLoginTimestamp: 0,
+        lastVerifiedTimestamp: 0,
+        lastOpenedTimestamp: 0,
+      } as any;
+    });
+  }, [sysProfilesView, sysStatesView]);
+
+  const systemFilteredData = useMemo(() => {
+    let rows = systemAllData;
+
+    if (searchText.trim()) {
+      const kw = searchText.toLowerCase();
+      rows = rows.filter((r: any) => {
+        const dir = String(r.id || '').toLowerCase();
+        const note = (sysMetaView[String(r.id)]?.note || '').toLowerCase();
+        const tags = (sysMetaView[String(r.id)]?.tags || []).join(',').toLowerCase();
+        return (
+          String(r.email || '').toLowerCase().includes(kw) ||
+          dir.includes(kw) ||
+          note.includes(kw) ||
+          tags.includes(kw)
+        );
+      });
+    }
+
+    if (tagFilter.length) {
+      rows = rows.filter((r: any) => {
+        const safe = stripOrdTags(sysMetaView[String(r.id)]?.tags || []);
+        return tagMode === 'all' ? tagFilter.every((x) => safe.includes(x)) : tagFilter.some((x) => safe.includes(x));
+      });
+    }
+
+    return rows;
+  }, [systemAllData, searchText, sysMetaView, tagFilter, tagMode]);
+
+  const systemSortedData = useMemo(() => {
+    const arr = (systemFilteredData || []).slice();
+    if (colSortField && colSortOrder) {
+      console.log('[System Sort Debug] Active sort:', colSortField, colSortOrder);
+      console.log('[System Sort Debug] Original order (emails):', arr.map(x => x.email));
+      arr.sort((a: any, b: any) => {
+        let valA: any = '';
+        let valB: any = '';
+
+        if (colSortField === 'email') {
+          valA = a.email || '';
+          valB = b.email || '';
+        } else if (colSortField === 'lastRunTime') {
+          valA = a.lastOpenedTimestamp || 0;
+          valB = b.lastOpenedTimestamp || 0;
+        } else if (colSortField === 'runStatus') {
+          valA = a.status || '';
+          valB = b.status || '';
+        } else if (colSortField === 'note') {
+          valA = (sysMetaView[String(a.id)]?.note || '').replace(/<[^>]*>/g, '');
+          valB = (sysMetaView[String(b.id)]?.note || '').replace(/<[^>]*>/g, '');
+        } else if (colSortField === 'groupTags') {
+          valA = (sysMetaView[String(a.id)]?.tags || []).join(',');
+          valB = (sysMetaView[String(b.id)]?.tags || []).join(',');
+        } else {
+          valA = a[colSortField] || '';
+          valB = b[colSortField] || '';
+        }
+
+        if (valA === valB) return String(a.id).localeCompare(String(b.id));
+
+        if (typeof valA === 'string' && typeof valB === 'string') {
+          const cmp = valA.localeCompare(valB, 'zh');
+          return colSortOrder === 'asc' ? cmp : -cmp;
+        } else {
+          const cmp = valA < valB ? -1 : 1;
+          return colSortOrder === 'asc' ? cmp : -cmp;
+        }
+      });
+      console.log('[System Sort Debug] Sorted order (emails):', arr.map(x => x.email));
+      return arr;
+    }
+
+    arr.sort((a: any, b: any) => String(a.email || '').localeCompare(String(b.email || '')));
+    return arr;
+  }, [systemFilteredData, colSortField, colSortOrder, sysMetaView]);
+
+  const systemMetaMapForView = useMemo(() => {
+    const out: Record<string, { tags: string[]; note: string }> = {};
+    (sysProfilesView || []).forEach((p) => {
+      out[p.directory] = sysMetaView[p.directory] || { tags: [], note: '' };
+    });
+    return out;
+  }, [sysProfilesView, sysMetaView]);
+
+  const systemOpenMapForView = useMemo(() => {
+    const out: Record<string, boolean> = {};
+    (sysProfilesView || []).forEach((p) => {
+      out[p.directory] = !!sysStatesView[p.directory];
+    });
+    return out;
+  }, [sysProfilesView, sysStatesView]);
 
   const getGroupMemberIds = useCallback(
     (groupName: string, base: AccountData[] = sortedData) => {
@@ -499,8 +1700,18 @@ export default function Accounts() {
     return Array.from(set).sort();
   }, [metaMap]);
 
-  // —— 分组索引与渲染（依赖 filteredData 与 metaMap），放在 filteredData 定义之后 ——
+  const shouldBuildGroupedRows = layoutMode === 'classic' && viewMode === 'group';
+
+  // —— 分组索引与渲染（仅经典分组模式启用）——
   const groupedIndex = useMemo(() => {
+    if (!shouldBuildGroupedRows) {
+      return {
+        byGroup: {} as Record<string, number[]>,
+        rest: [] as number[],
+        baseMap: {} as Record<number, any>,
+      };
+    }
+
     const byGroup: Record<string, number[]> = {};
     const tagCache = new Map<number, Set<string>>();
     const tagsOf = (id: number) => {
@@ -535,14 +1746,21 @@ export default function Accounts() {
     const rest: number[] = base.filter((acc) => !assigned.has(acc.id)).map((acc) => acc.id);
 
     return { byGroup, rest, baseMap: Object.fromEntries(base.map((a: any) => [a.id, a])) as Record<number, any> };
-  }, [sortedData, groupList, getAccountTags]);
+  }, [shouldBuildGroupedRows, sortedData, groupList, getAccountTags]);
 
   const groupedRows = useMemo(() => {
+    if (!shouldBuildGroupedRows) return [];
+
     const out: any[] = [];
     for (const name of groupList) {
       const ids = groupedIndex.byGroup[name] || [];
       const isCol = !!collapsed[name];
-      out.push({ __group: true, key: `grp:${name}`, name, count: ids.length, collapsed: isCol });
+      const todayStart = dayjs().startOf('day').valueOf();
+      const openedTodayCount = ids.filter(id => {
+        const acc = groupedIndex.baseMap[id];
+        return acc && acc.lastOpenedTimestamp >= todayStart;
+      }).length;
+      out.push({ __group: true, key: `grp:${name}`, name, count: ids.length, collapsed: isCol, openedTodayCount });
       if (!isCol) out.push(...ids.map((id) => ({ ...(groupedIndex.baseMap[id] || { id }), __rowKey: `${id}#${name}` })));
     }
     const restName = '未分组';
@@ -551,15 +1769,34 @@ export default function Accounts() {
     out.push({ __group: true, key: `grp:${restName}`, name: restName, count: restIds.length, collapsed: restCol });
     if (!restCol) out.push(...restIds.map((id) => ({ ...(groupedIndex.baseMap[id] || { id }), __rowKey: `${id}#${restName}` })));
     return out;
-  }, [groupedIndex, collapsed, openMap, groupList]);
+  }, [shouldBuildGroupedRows, groupedIndex, collapsed, groupList]);
 
   // 左右分栏分组模式：使用稳定的状态管理
-  const GroupSplitLayout = React.useMemo<React.FC<{ candidateBk: string[]; candidateGrp: string[]; defaultPageSize?: number }>>(() => {
-    return function GroupSplitLayoutInner({ candidateBk, candidateGrp, defaultPageSize }: { candidateBk: string[]; candidateGrp: string[]; defaultPageSize?: number }) {
+  // 依赖留空，组件引用保持稳定，避免刷新时重挂载导致闪烁
+  const GroupSplitLayout = React.useMemo<React.FC<any>>(() => {
+    return function GroupSplitLayoutInner({
+      candidateBk, candidateGrp, defaultPageSize,
+      columnVisibility, toggleColumnVisibility,
+      onlyNotRunToday, setOnlyNotRunToday,
+      setForceUpdateCounter,
+      sortedData, groupedRows,
+      metaMap, setMetaMap,
+      selectedRowKeys, setSelectedRowKeys,
+      userType, setUserType,
+      groupList, writeGroups, groupSet,
+      getAccountTags, isAccountInNamedGroup, getGroupMemberCount,
+      updateSelectionByGroup,
+      saveCollapse, collapsed,
+      RenderRowCard, RenderRowCompact,
+      isCompact, onVisibleAccountsChange
+    }: any) {
       const containerRef = scrollContainerRef;
+      const [isGroupListCollapsed, setIsGroupListCollapsed] = useState(true);
       const [selectedGroup, setSelectedGroup] = useState<string>(() => {
         // 从localStorage读取上次选择的分组，默认为'全部'
-        return localStorage.getItem('selectedGroup') || '全部';
+        const saved = localStorage.getItem('selectedGroup') || '全部';
+        const trimmed = saved.trim();
+        return trimmed || '全部';
       });
       const [currentPage, setCurrentPage] = useState(() => {
         // 从localStorage读取上次的页码，默认为0
@@ -570,14 +1807,14 @@ export default function Accounts() {
           return 0;
         }
       });
-      
+
       // 保存页码到localStorage
       useEffect(() => {
         try {
           localStorage.setItem('__CURRENT_PAGE__', currentPage.toString());
-        } catch {}
+        } catch { }
       }, [currentPage]);
-      
+
       const computedDefaultPageSize = useMemo(() => {
         const fromSettings = Number(defaultPageSize);
         const fallback = 45;
@@ -616,9 +1853,9 @@ export default function Accounts() {
       }, [computedDefaultPageSize, isPageSizeCustomized]);
       useEffect(() => {
         if (isPageSizeCustomized) {
-          try { localStorage.setItem(PAGE_SIZE_STORAGE_KEY, pageSize.toString()); } catch {}
+          try { localStorage.setItem(PAGE_SIZE_STORAGE_KEY, pageSize.toString()); } catch { }
         } else {
-          try { localStorage.removeItem(PAGE_SIZE_STORAGE_KEY); } catch {}
+          try { localStorage.removeItem(PAGE_SIZE_STORAGE_KEY); } catch { }
         }
       }, [pageSize, isPageSizeCustomized]);
       useEffect(() => {
@@ -633,7 +1870,7 @@ export default function Accounts() {
         set.add(pageSize);
         return Array.from(set)
           .sort((a, b) => a - b)
-          .map((value) => ({ label: `${value}条`, value }));
+          .map((value) => ({ label: `${value} 条`, value }));
       }, [pageSize]);
       const applyCustomPageSize = useCallback(() => {
         if (customPageSize == null || Number.isNaN(customPageSize)) {
@@ -670,7 +1907,7 @@ export default function Accounts() {
       const [sysBatchAdd, setSysBatchAdd] = useState<string[]>([]);
       const [sysBatchDelMode, setSysBatchDelMode] = useState(false);
       const [sysBatchRmPick, setSysBatchRmPick] = useState<string[]>([]);
-      
+
       // 分组管理状态
       const [groupModalVisible, setGroupModalVisible] = useState(false);
       const [groupModalType, setGroupModalType] = useState<'create' | 'rename' | 'defaultUrl'>('create');
@@ -678,6 +1915,8 @@ export default function Accounts() {
       const [currentGroupName, setCurrentGroupName] = useState('');
       const [forceRefresh, setForceRefresh] = useState(0);
       const [quickGroupModalVisible, setQuickGroupModalVisible] = useState(false);
+      // 同步顶级状态到嵌套状态
+      useEffect(() => { if (quickGroupModalOpen) { setQuickGroupModalVisible(true); } }, [quickGroupModalOpen]);
       const [quickGroupName, setQuickGroupName] = useState('');
       const [quickGroups, setQuickGroups] = useState<string[]>([]);
       const [quickDetailMap, setQuickDetailMap] = useState<Record<string, string>>({});
@@ -702,52 +1941,53 @@ export default function Accounts() {
         try { return localStorage.getItem('__COL_SYS__') === '1'; } catch { return false; }
       });
       const toggleCollapseAuto = useCallback(() => {
-        setCollapseAuto(prev => { const n = !prev; try { localStorage.setItem('__COL_AUTO__', n ? '1' : '0'); } catch {} return n; });
+        setCollapseAuto(prev => { const n = !prev; try { localStorage.setItem('__COL_AUTO__', n ? '1' : '0'); } catch { } return n; });
       }, []);
       const toggleCollapseSystem = useCallback(() => {
-        setCollapseSystem(prev => { const n = !prev; try { localStorage.setItem('__COL_SYS__', n ? '1' : '0'); } catch {} return n; });
+        setCollapseSystem(prev => { const n = !prev; try { localStorage.setItem('__COL_SYS__', n ? '1' : '0'); } catch { } return n; });
       }, []);
       // 仅保留大分类折叠（不折叠整列）
-      
+
       // 分组拖动排序处理函数
       const handleGroupDragEnd = useCallback((result: any) => {
         const { destination, source } = result;
-        
+
         // 没有拖拽到有效位置或拖拽到相同位置
         if (!destination || destination.index === source.index) return;
-        
+
         // 获取当前分组列表（排除'全部'和'未分组'）
         const newGroups = [...groupList];
-        
+
         // 调整索引：allGroups中'全部'在索引0，所以自定义分组的索引需要减1
         const adjustedSourceIndex = source.index - 1;
         const adjustedDestinationIndex = destination.index - 1;
-        
+
         // 确保索引在有效范围内
         if (adjustedSourceIndex < 0 || adjustedSourceIndex >= newGroups.length ||
-            adjustedDestinationIndex < 0 || adjustedDestinationIndex >= newGroups.length) {
+          adjustedDestinationIndex < 0 || adjustedDestinationIndex >= newGroups.length) {
           return;
         }
-        
+
         const [draggedGroup] = newGroups.splice(adjustedSourceIndex, 1);
         newGroups.splice(adjustedDestinationIndex, 0, draggedGroup);
-        
+
         // 更新分组顺序
         writeGroups(newGroups);
-        
+
         // 强制刷新状态
         setForceRefresh(prev => prev + 1);
-        
+
         appMessage.success('分组顺序已更新');
       }, [groupList]);
-      
+
       // 稳定的分组切换函数
       const handleGroupChange = useCallback((group: string) => {
         // 支持大类+分组形式：auto#分组名 / system#分组名
-        let nextType: 'auto'|'system' = userType;
-        let pureGroup = group;
+        let nextType: 'auto' | 'system' = userType;
+        let pureGroup = (group || '').trim();
         if (group.includes('#')) {
-          const [cat, name] = group.split('#');
+          const [cat, nameRaw] = group.split('#');
+          const name = (nameRaw || '').trim();
           if (cat === 'auto' || cat === 'system') {
             nextType = cat as any;
             pureGroup = name;
@@ -758,12 +1998,12 @@ export default function Accounts() {
         setSelectedGroup(pureGroup);
         localStorage.setItem('selectedGroup', pureGroup);
         localStorage.setItem('__USER_TYPE__', nextType);
-        
+
         // 只有在真正切换分组时才重置页码
         if (userType !== nextType || selectedGroup !== pureGroup) {
           setCurrentPage(0);
         }
-        
+
         // 如果设置了默认链接，自动打开 - 使用与设置页面相同的格式
         let defaultUrl = '';
         if (pureGroup !== '全部' && pureGroup !== '未分组' && pureGroup !== '系统用户') {
@@ -777,39 +2017,63 @@ export default function Accounts() {
               console.warn('解析__GROUP_TAGS_DETAIL__失败:', e);
             }
           }
-          
+
           // 如果设置页面格式没有找到，尝试旧格式
           if (!defaultUrl) {
-            defaultUrl = localStorage.getItem(`group_default_url_${pureGroup}`) || '';
+            defaultUrl =
+              localStorage.getItem(`group_default_url_${pureGroup}`) ||
+              localStorage.getItem(`group_default_url_${pureGroup} `) ||
+              '';
           }
         }
-        
-        if (defaultUrl && defaultUrl.trim() && nextType === 'auto') {
+
+        let activePresetUrl = '';
+        const activePresetIdVal = getActivePresetLinkId();
+        if (activePresetIdVal && activePresetIdVal !== '__FOLLOW_GROUP__') {
+          const presets = getPresetOpenLinks();
+          const activePreset = presets.find(p => p.id === activePresetIdVal);
+          if (activePreset && activePreset.url.trim()) {
+            activePresetUrl = activePreset.url.trim();
+          }
+        }
+
+        const urlToOpen = activePresetUrl || defaultUrl;
+
+        if (urlToOpen && urlToOpen.trim() && nextType === 'auto') {
           // 延迟执行，确保状态更新完成
-          setTimeout(() => {
+          setTimeout(async () => {
             const filteredData =
               pureGroup === '全部'
                 ? sortedData || []
                 : (sortedData || []).filter((item) => isAccountInNamedGroup(item.id, pureGroup));
-            
+
             if (filteredData.length > 0) {
-              // 找到第一个匹配的账号并打开
+              // 找到第一个匹配的账号并按分组默认链接/预设链接打开
               const firstAccount = filteredData[0];
-              if (firstAccount && (firstAccount as any).link) {
-                window.open((firstAccount as any).link, '_blank');
+              if (firstAccount?.id) {
+                const normalizedUrl = /^(?:https?|chrome|chrome-extension):\/\//i.test(urlToOpen.trim())
+                  ? urlToOpen.trim()
+                  : `https://${urlToOpen.trim()}`;
+                const notRegistered = await IPC.send('openBrowsersByIds', [firstAccount.id], { [firstAccount.id]: normalizedUrl });
+                if (notRegistered.length) {
+                  appMessage.warning('该分组首个账号打开失败');
+                } else {
+                  await silentRefreshOpenStates();
+                  setTimeout(silentRefreshOpenStates, 800);
+                }
               }
             }
           }, 100);
         }
         // 触发状态刷新，确保系统用户侧即时更新
         setForceRefresh(v => v + 1);
-      }, [sortedData, metaMap]);
-      
+      }, [userType, selectedGroup, sortedData, isAccountInNamedGroup, appMessage, silentRefreshOpenStates]);
+
       // 分组管理处理函数
       const handleGroupAction = useCallback((action: 'create' | 'rename' | 'defaultUrl', groupName?: string) => {
         setGroupModalType(action);
         setCurrentGroupName(groupName || '');
-        
+
         if (action === 'create') {
           setGroupModalValue('');
         } else if (action === 'rename') {
@@ -826,24 +2090,24 @@ export default function Accounts() {
               console.warn('解析__GROUP_TAGS_DETAIL__失败:', e);
             }
           }
-          
+
           // 如果设置页面格式没有找到，尝试旧格式
           if (!currentUrl) {
-            currentUrl = localStorage.getItem(`group_default_url_${groupName}`) || '';
+            currentUrl = localStorage.getItem(`group_default_url_${groupName} `) || '';
           }
-          
+
           setGroupModalValue(currentUrl);
         }
-        
+
         setGroupModalVisible(true);
       }, []);
-      
+
       const handleGroupModalOk = useCallback(async () => {
         if (!groupModalValue.trim()) {
           appMessage.warning('请输入有效内容');
           return;
         }
-        
+
         if (groupModalType === 'create') {
           const groups = [...groupList];
           if (groups.includes(groupModalValue.trim())) {
@@ -860,17 +2124,17 @@ export default function Accounts() {
           if (index !== -1) {
             const oldGroupName = currentGroupName;
             const newGroupName = groupModalValue.trim();
-            
+
             // 检查新分组名是否已存在
             if (groups.includes(newGroupName) && newGroupName !== oldGroupName) {
               appMessage.warning('分组名称已存在！');
               return;
             }
-            
+
             // 更新分组列表
             groups[index] = newGroupName;
             writeGroups(groups);
-            
+
             // 更新默认链接的localStorage键名 - 与设置页面保持同步
             // 首先尝试从设置页面的格式读取
             const detailRaw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
@@ -882,7 +2146,7 @@ export default function Accounts() {
                 console.warn('解析__GROUP_TAGS_DETAIL__失败:', e);
               }
             }
-            
+
             // 检查设置页面格式的URL
             const oldUrlFromDetail = detail[oldGroupName];
             if (oldUrlFromDetail) {
@@ -890,50 +2154,50 @@ export default function Accounts() {
               detail[newGroupName] = oldUrlFromDetail;
               delete detail[oldGroupName];
               localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
-              console.log(`默认链接已迁移(设置页面格式): ${oldGroupName} -> ${newGroupName}: ${oldUrlFromDetail}`);
+              console.log(`默认链接已迁移(设置页面格式): ${oldGroupName} -> ${newGroupName}: ${oldUrlFromDetail} `);
             } else {
               // 兼容旧格式
-              const oldDefaultUrl = localStorage.getItem(`group_default_url_${oldGroupName}`);
+              const oldDefaultUrl = localStorage.getItem(`group_default_url_${oldGroupName} `);
               if (oldDefaultUrl) {
                 // 同时更新两种格式
-                localStorage.setItem(`group_default_url_${newGroupName}`, oldDefaultUrl);
-                localStorage.removeItem(`group_default_url_${oldGroupName}`);
-                
+                localStorage.setItem(`group_default_url_${newGroupName} `, oldDefaultUrl);
+                localStorage.removeItem(`group_default_url_${oldGroupName} `);
+
                 // 也更新设置页面的格式
                 detail[newGroupName] = oldDefaultUrl;
                 localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
-                console.log(`默认链接已迁移(兼容格式): ${oldGroupName} -> ${newGroupName}: ${oldDefaultUrl}`);
+                console.log(`默认链接已迁移(兼容格式): ${oldGroupName} -> ${newGroupName}: ${oldDefaultUrl} `);
               }
             }
-            
+
             // 更新所有账号的标签，将旧分组名替换为新分组名
             const updatePromises = Object.keys(metaMap).map(async (idStr) => {
               const id = parseInt(idStr);
               const meta = metaMap[id];
               if (meta && meta.tags) {
                 const oldTags = meta.tags;
-                const newTags = oldTags.map(tag => 
+                const newTags = oldTags.map(tag =>
                   tag === oldGroupName ? newGroupName : tag
                 );
-                
+
                 // 只有当标签发生变化时才更新
                 if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
                   try {
                     await IPC.send('setAccountMeta', { id, tags: newTags });
                     return { id, newTags };
                   } catch (error) {
-                    console.error(`更新账号 ${id} 标签失败:`, error);
+                    console.error(`更新账号 ${id} 标签失败: `, error);
                     return null;
                   }
                 }
               }
               return null;
             });
-            
+
             // 等待所有更新完成
             const results = await Promise.all(updatePromises);
             const updatedIds = results.filter(r => r !== null).map(r => r.id);
-            
+
             // 更新本地状态
             setMetaMap((prev) => {
               const next = { ...prev };
@@ -945,17 +2209,17 @@ export default function Accounts() {
               });
               return next;
             });
-            
+
             // 更新选中的分组
             if (selectedGroup === currentGroupName) {
               setSelectedGroup(newGroupName);
               // 同时更新localStorage中的选中分组
               localStorage.setItem('selectedGroup', newGroupName);
             }
-            
+
             // 优化：减少强制刷新，只在必要时刷新一次
             setForceRefresh(prev => prev + 1);
-            
+
             appMessage.success(`分组重命名成功，已更新 ${updatedIds.length} 个账号的标签`);
           }
         } else if (groupModalType === 'defaultUrl') {
@@ -969,21 +2233,21 @@ export default function Accounts() {
               console.warn('解析__GROUP_TAGS_DETAIL__失败:', e);
             }
           }
-          
+
           // 更新设置页面格式
           detail[currentGroupName] = groupModalValue.trim();
           localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
-          
+
           // 同时更新旧格式以保持兼容性
-          localStorage.setItem(`group_default_url_${currentGroupName}`, groupModalValue.trim());
-          
+          localStorage.setItem(`group_default_url_${currentGroupName} `, groupModalValue.trim());
+
           appMessage.success('默认链接设置成功');
         }
-        
+
         setGroupModalVisible(false);
         setGroupModalValue('');
       }, [groupModalType, groupModalValue, currentGroupName, selectedGroup, setMetaMap]);
-      
+
       // 仅显示有成员的分组（保留“全部”“未分组”）
       const autoGroupsUsed = useMemo(() => {
         const counts: Record<string, number> = {};
@@ -1009,7 +2273,7 @@ export default function Accounts() {
         });
         return groupList.filter((g) => (counts[g] || 0) > 0);
       }, [sysProfiles, sysMeta, groupList, groupSet, forceRefresh]);
-      
+
       // 根据选中的分组过滤数据
       const filteredData = useMemo(() => {
         if (selectedGroup === '系统用户') {
@@ -1019,12 +2283,26 @@ export default function Accounts() {
         if (selectedGroup === '全部') {
           return sortedData || [];
         }
+        // 状态筛选：running 按 openMap（浏览器是否打开），其余按 status 字段
+        if (selectedGroup === 'running') {
+          return (sortedData || []).filter((item) => !!openMap[item.id]);
+        }
+        if (selectedGroup === 'success' || selectedGroup === 'error') {
+          return (sortedData || []).filter((item) => item.status === selectedGroup);
+        }
+        if (selectedGroup === 'waiting') {
+          return (sortedData || []).filter((item) =>
+            item.status === AccountStatusEnum.WAITING ||
+            item.status === AccountStatusEnum.RUNNING ||
+            item.status === AccountStatusEnum.WAITING_FOR_ACTION
+          );
+        }
         return (sortedData || []).filter((item) => isAccountInNamedGroup(item.id, selectedGroup));
-      }, [selectedGroup, sortedData, isAccountInNamedGroup]);
-      
+      }, [selectedGroup, sortedData, isAccountInNamedGroup, openMap]);
+
       // 计算总页数
       const totalPages = Math.ceil(filteredData.length / pageSize);
-      
+
       // 当总页数变化时，调整当前页码
       useEffect(() => {
         if (userType === 'system') return;
@@ -1032,7 +2310,7 @@ export default function Accounts() {
           setCurrentPage(totalPages - 1);
         }
       }, [userType, totalPages, currentPage]);
-      
+
       // 当页面大小变化时，调整当前页码
       useEffect(() => {
         if (userType === 'system') return;
@@ -1040,33 +2318,38 @@ export default function Accounts() {
           setCurrentPage(totalPages - 1);
         }
       }, [userType, pageSize, totalPages, currentPage]);
-      
+
       // 获取当前页数据
       const currentPageData = useMemo(() => {
         const start = currentPage * pageSize;
         const end = start + pageSize;
         return filteredData.slice(start, end);
-      }, [filteredData, currentPage, pageSize]);
-      
-      
+      }, [filteredData, currentPage, pageSize, columnVisibility]); // 添加显示状态以触发重新渲染
+
+      useEffect(() => {
+        if (userType === 'auto') onVisibleAccountsChange?.(currentPageData);
+      }, [currentPageData, onVisibleAccountsChange, userType]);
+
+
       // 滚动位置保持
       useEffect(() => {
         const el = containerRef.current;
         if (!el) return;
-        
+
         const onScroll = () => {
           savedScrollPosition.current = el.scrollTop || 0;
         };
-        
+
         el.addEventListener('scroll', onScroll, { passive: true } as any);
-        
-        return () => { 
-          el.removeEventListener('scroll', onScroll); 
+
+        return () => {
+          el.removeEventListener('scroll', onScroll);
         };
       }, [groupModalType, groupModalValue, appMessage, groupList, currentGroupName, writeGroups]);
 
       // 系统用户数据加载与状态轮询
       useEffect(() => {
+        if (userType !== 'system') return;
         let mounted = true;
         (async () => {
           try {
@@ -1078,20 +2361,16 @@ export default function Accounts() {
             try {
               const meta = await IPC.send('getSystemProfileMeta', dirs);
               if (mounted) setSysMeta(meta || {});
-            } catch {}
-            try {
-              const st = await IPC.send('getSystemProfileOpenStates', dirs);
-              if (mounted) setSysStates(st || {});
-            } catch {}
+            } catch { }
           } catch {
             if (mounted) { setSysProfiles([]); setSysMeta({}); setSysStates({}); }
           }
         })();
         return () => { mounted = false; };
-      }, []);
+      }, [userType]);
 
       useEffect(() => {
-        if (!sysProfiles.length) return;
+        if (userType !== 'system' || !sysProfiles.length) return;
         const dirs = sysProfiles.map(p => p.directory);
         const timer = setInterval(async () => {
           // 只有在没有编辑备注时才刷新
@@ -1099,9 +2378,9 @@ export default function Accounts() {
             try {
               const st = await IPC.send('getSystemProfileOpenStates', dirs);
               setSysStates(st || {});
-            } catch {}
+            } catch { }
           }
-        }, 2000);
+        }, 5000);
         const onSysMetaUpdated = async (e: any) => {
           try {
             const dir = e?.detail?.directory;
@@ -1112,11 +2391,14 @@ export default function Accounts() {
               const m = await IPC.send('getSystemProfileMeta', dirs);
               setSysMeta((prev) => ({ ...prev, ...(m || {}) }));
             }
-          } catch {}
+          } catch { }
         };
         window.addEventListener('SYS_META_UPDATED', onSysMetaUpdated as any);
-        return () => clearInterval(timer);
-      }, [sysProfiles]);
+        return () => {
+          clearInterval(timer);
+          window.removeEventListener('SYS_META_UPDATED', onSysMetaUpdated as any);
+        };
+      }, [sysProfiles, userType]);
 
       const isSysGroup = userType === 'system';
 
@@ -1174,7 +2456,7 @@ export default function Accounts() {
 
       const onToggleSelect = useCallback((id: number, checked: boolean) => {
         // 简单直接的状态更新
-        setSelectedRowKeys(prev => 
+        setSelectedRowKeys(prev =>
           checked ? (prev as number[]).concat(id) : (prev as number[]).filter(k => k !== id)
         );
       }, []);
@@ -1184,36 +2466,40 @@ export default function Accounts() {
         saveCollapse(next);
       }, [collapsed]);
 
-      // 完全独立的行组件，使用内部状态避免重新渲染
-      const RowItem = React.memo(function RowItem({ item, index, height }: { item: any; index: number; height?: number }) {
+      // 作为渲染模板调用，避免在父组件每次渲染时创建新的组件类型并重挂载整页。
+      const renderRowItem = ({ item, index, height, columnVisibility, selected, tagColorsVersion }: { item: any; index: number; height?: number; columnVisibility: ColumnVisibility; selected: boolean; tagColorsVersion: string }) => {
         if (item.__group) {
           const name = item.name;
           const isCol = !!item.collapsed;
           return (
             <div
               key={item.key}
-              style={{ 
-                height: height || 42, 
-                padding: 6, 
-                background: '#f8f9ff', 
-                borderTop: '1px solid #eaeaea', 
-                borderBottom: '1px solid #eee', 
-                display: 'flex', 
-                alignItems: 'center', 
-                justifyContent: 'space-between', 
+              style={{
+                height: height || 42,
+                padding: 6,
+                background: '#f8f9ff',
+                borderTop: '1px solid #eaeaea',
+                borderBottom: '1px solid #eee',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
                 cursor: 'pointer',
                 willChange: 'auto',
                 contain: 'layout style'
               }}
               draggable
-              onDragStart={(ev) => { try { ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', name); } catch {} }}
-              onDragOver={(ev) => { try { ev.preventDefault(); ev.dataTransfer.dropEffect = 'move'; } catch {} }}
-              onDrop={(ev) => { try { const from = ev.dataTransfer.getData('text/plain'); onHeaderDrop(from, name); } catch {} }}
+              onDragStart={(ev) => { try { ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', name); } catch { } }}
+              onDragOver={(ev) => { try { ev.preventDefault(); ev.dataTransfer.dropEffect = 'move'; } catch { } }}
+              onDrop={(ev) => { try { const from = ev.dataTransfer.getData('text/plain'); onHeaderDrop(from, name); } catch { } }}
               onClick={() => onToggleCollapse(name, isCol)}
               className="group-header-click"
             >
               <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
-                {(isCol ? '▸' : '▾') + ' ' + name + '（' + item.count + '）' + (isCol ? ' 👊' : ' 🖐️')}
+                {(isCol ? '▸' : '▾') + ' ' + name + '（' + item.count + '）'}
+                <span style={{ fontSize: '12px', fontWeight: 'normal', color: 'var(--text-subtle)' }}>
+                  {item.openedTodayCount > 0 ? `(${item.openedTodayCount} / ${item.count} 已运)` : ''}
+                </span>
+                {isCol ? ' 👊' : ' 🖐️'}
               </div>
               <Space onClick={(ev) => ev.stopPropagation()}>
                 <Button
@@ -1251,62 +2537,47 @@ export default function Accounts() {
             </div>
           );
         }
-        
+
         const recAny: any = item;
-        const selected = selectedRowKeys.includes(recAny.id);
+        // const selected = selectedRowKeys.includes(recAny.id); // 移除闭包依赖
         const itemHeight = height || undefined; // use CSS variable for consistency
-        
+
         return (
-          <div 
-            key={recAny.__rowKey || recAny.id} 
-            className={isCompact ? 'app-row-compact' : 'app-row-regular'} 
+          <div
+            key={recAny.__rowKey || recAny.id}
+            className={isCompact ? 'app-row-compact' : 'app-row-regular'}
             style={{ background: selected ? 'var(--row-selected-bg)' : 'white' }}
           >
             <div style={{ position: 'relative', width: '100%' }}>
-              <div style={{ position: 'absolute', left: 2, top: '50%', transform: 'translateY(-50%)', zIndex: 10 }}>
+              <div style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', zIndex: 10 }}>
                 <Checkbox
                   checked={selected}
                   onChange={(e) => onToggleSelect(recAny.id, e.target.checked)}
                 />
               </div>
-              <div style={{ paddingLeft: 24 }}>
-                {isCompact ? RenderRowCompact(recAny) : RenderRowCard(recAny)}
+              <div style={{ paddingLeft: 30 }}>
+                {isCompact ? RenderRowCompact(recAny, columnVisibility, getSelectedGroup()) : RenderRowCard(recAny, columnVisibility, getSelectedGroup())}
               </div>
             </div>
           </div>
         );
-      }, (prev, next) => {
-        if (prev.height !== next.height) return false;
-        if (prev.item.__group !== next.item.__group) return false;
-        if (prev.item.__group) {
-          return prev.item.name === next.item.name && 
-                 prev.item.count === next.item.count && 
-                 prev.item.collapsed === next.item.collapsed;
-        } else {
-          // 对于行项目，检查ID、选中状态和元数据
-          const prevId = prev.item.id;
-          const nextId = next.item.id;
-          const prevMeta = metaMap[prevId];
-          const nextMeta = metaMap[nextId];
-          return prevId === nextId && 
-                 selectedRowKeys.includes(prevId) === selectedRowKeys.includes(nextId) &&
-                 JSON.stringify(prevMeta) === JSON.stringify(nextMeta);
-        }
-      });
+      };
 
       // 左右分栏布局
       return (
         <div style={{ height: '100%', display: 'flex' }}>
           {/* 左侧分组列表 */}
-          <div style={{ 
-            width: 200, 
-            borderRight: '1px solid #f0f0f0', 
+          <div style={{
+            width: isGroupListCollapsed ? 0 : 200,
+            borderRight: isGroupListCollapsed ? 'none' : '1px solid #f0f0f0',
             background: '#fafafa',
-            display: 'flex',
-            flexDirection: 'column'
+            display: isGroupListCollapsed ? 'none' : 'flex',
+            flexDirection: 'column',
+            transition: 'all 0.3s ease',
+            overflow: 'hidden'
           }}>
-            <div style={{ 
-              padding: '12px 16px', 
+            <div style={{
+              padding: '12px 16px',
               borderBottom: '1px solid #e8e8e8',
               background: '#f0f0f0',
               fontWeight: 600,
@@ -1316,13 +2587,13 @@ export default function Accounts() {
               alignItems: 'center'
             }}>
               <span>分组列表</span>
-              <Button 
-                size="small" 
-                type="primary"
+              <Button
+                size="small"
+                type="text"
+                icon={<Icon icon="mdi:plus" width={20} />}
                 onClick={() => setQuickGroupModalVisible(true)}
-              >
-                + 新建
-              </Button>
+                title="新建分组"
+              />
             </div>
             <div style={{ flex: 1, overflow: 'auto' }}>
               {/* 自动登录用户分段 */}
@@ -1334,9 +2605,9 @@ export default function Accounts() {
                   {(provided, snapshot) => (
                     <div ref={provided.innerRef} {...provided.droppableProps} style={{ display: collapseAuto ? 'none' : 'block' }}>
                       {(['全部', ...autoGroupsUsed, '未分组']).map((group, index) => {
-                const count = group === '全部'
-                  ? (sortedData || []).length
-                  : getGroupMemberCount(group);
+                        const count = group === '全部'
+                          ? (sortedData || []).length
+                          : getGroupMemberCount(group);
                         const isDraggable = group !== '全部' && group !== '未分组';
                         const key = `auto#${group}`;
                         const itemBody = (
@@ -1350,59 +2621,61 @@ export default function Accounts() {
                             >
                               <div className={"flex items-center gap-base"}>
                                 {isDraggable && <div style={{ cursor: 'grab', padding: '2px', fontSize: '14px', lineHeight: 1 }} className={"text-subtle"} title="拖拽排序">⋮⋮</div>}
-                        <span>{group}</span>
-                      </div>
+                                <span>{group}</span>
+                              </div>
                               <div className={"flex items-center gap-base"} onClick={(e) => e.stopPropagation()}>
                                 <span style={{ padding: '2px 6px' }} className={(userType === 'auto' && selectedGroup === group) ? 'text-primary bg-primary-weak-strong' : 'text-subtle'}>
                                   <span className={"fs-12 radius-pill"}>{count}</span>
                                 </span>
                                 {group !== '全部' && group !== '未分组' && (
-                          <Dropdown
+                                  <Dropdown
                                     trigger={['click']}
-                              menu={{
-                                items: [
+                                    menu={{
+                                      items: [
                                         { key: 'rename', label: '重命名分组', onClick: () => handleGroupAction('rename', group) },
                                         { key: 'defaultUrl', label: '设置默认链接', onClick: () => handleGroupAction('defaultUrl', group) },
-                                        { key: 'delete', label: '删除分组', danger: true, onClick: () => {
-                                      Modal.confirm({
-                                        title: '确认删除',
-                                        content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
-                                        onOk: async () => {
-                                          const groups = [...groupList];
-                                          const index = groups.indexOf(group);
-                                          if (index !== -1) {
-                                            groups.splice(index, 1);
-                                            writeGroups(groups);
-                                            localStorage.removeItem(`group_default_url_${group}`);
-                                            const updatePromises = Object.keys(metaMap).map(async (idStr) => {
-                                              const id = parseInt(idStr);
-                                              const meta = metaMap[id];
-                                              if (meta && meta.tags) {
-                                                const oldTags = meta.tags;
-                                                    const newTags = oldTags.filter(t => t !== group);
-                                                if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
-                                                      try { await IPC.send('setAccountMeta', { id, tags: newTags }); return { id, newTags }; } catch { return null; }
+                                        {
+                                          key: 'delete', label: '删除分组', danger: true, onClick: () => {
+                                            Modal.confirm({
+                                              title: '确认删除',
+                                              content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
+                                              onOk: async () => {
+                                                const groups = [...groupList];
+                                                const index = groups.indexOf(group);
+                                                if (index !== -1) {
+                                                  groups.splice(index, 1);
+                                                  writeGroups(groups);
+                                                  localStorage.removeItem(`group_default_url_${group} `);
+                                                  const updatePromises = Object.keys(metaMap).map(async (idStr) => {
+                                                    const id = parseInt(idStr);
+                                                    const meta = metaMap[id];
+                                                    if (meta && meta.tags) {
+                                                      const oldTags = meta.tags;
+                                                      const newTags = oldTags.filter(t => t !== group);
+                                                      if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
+                                                        try { await IPC.send('setAccountMeta', { id, tags: newTags }); return { id, newTags }; } catch { return null; }
+                                                      }
+                                                    }
+                                                    return null;
+                                                  });
+                                                  const results = await Promise.all(updatePromises);
+                                                  const updatedIds = results.filter(r => r !== null).map(r => r.id);
+                                                  setMetaMap((prev) => {
+                                                    const next = { ...prev } as any;
+                                                    updatedIds.forEach(id => {
+                                                      const result = results.find(r => r && r.id === id);
+                                                      if (result) next[id] = { ...next[id], tags: result.newTags };
+                                                    });
+                                                    return next;
+                                                  });
+                                                  if (selectedGroup === group) setSelectedGroup('全部');
+                                                  setForceRefresh(v => v + 1);
+                                                  appMessage.success('分组删除成功');
                                                 }
                                               }
-                                              return null;
                                             });
-                                            const results = await Promise.all(updatePromises);
-                                            const updatedIds = results.filter(r => r !== null).map(r => r.id);
-                                            setMetaMap((prev) => {
-                                                  const next = { ...prev } as any;
-                                              updatedIds.forEach(id => {
-                                                const result = results.find(r => r && r.id === id);
-                                                    if (result) next[id] = { ...next[id], tags: result.newTags };
-                                              });
-                                              return next;
-                                            });
-                                                if (selectedGroup === group) setSelectedGroup('全部');
-                                                setForceRefresh(v => v + 1);
-                                                appMessage.success('分组删除成功');
-                                              }
-                                            }
-                                          });
-                                        } }
+                                          }
+                                        }
                                       ]
                                     }}
                                   >
@@ -1412,7 +2685,7 @@ export default function Accounts() {
                               </div>
                             </div>
                             {/* 组项菜单：重命名/默认链接/删除 */}
-                            
+
                           </div>
                         );
                         if (isDraggable) {
@@ -1451,18 +2724,18 @@ export default function Accounts() {
                   {(provided) => (
                     <div ref={provided.innerRef} {...provided.droppableProps} style={{ display: collapseSystem ? 'none' : 'block' }}>
                       {(['全部', ...sysGroupsUsed, '未分组']).map((group, index) => {
-                  // 统计系统用户数量（基于标签）
+                        // 统计系统用户数量（基于标签）
                         const count = group === '全部'
                           ? (sysProfiles || []).length
                           : group === '未分组'
                             ? (sysProfiles || []).filter((p) => {
-                                const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
-                                return !tags.some((t) => groupSet.has(t));
-                              }).length
+                              const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
+                              return !tags.some((t) => groupSet.has(t));
+                            }).length
                             : (sysProfiles || []).filter((p) => {
-                                const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
-                                return tags.includes(group);
-                              }).length;
+                              const tags = (sysMeta[p.directory]?.tags || []).filter(t => !isHiddenOrdTag(t));
+                              return tags.includes(group);
+                            }).length;
                         const key = `system#${group}`;
                         const isDraggable = group !== '全部' && group !== '未分组';
                         const body = (
@@ -1483,147 +2756,119 @@ export default function Accounts() {
                                       items: [
                                         { key: 'rename', label: '重命名分组', onClick: () => handleGroupAction('rename', group) },
                                         { key: 'defaultUrl', label: '设置默认链接', onClick: () => handleGroupAction('defaultUrl', group) },
-                                        { key: 'delete', label: '删除分组', danger: true, onClick: () => {
-                                          Modal.confirm({
-                                            title: '确认删除',
-                                            content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
-                                            onOk: async () => {
-                                              const groups = [...groupList];
-                                              const index = groups.indexOf(group);
-                                              if (index !== -1) {
-                                                groups.splice(index, 1);
-                                                writeGroups(groups);
-                                                localStorage.removeItem(`group_default_url_${group}`);
-                                                const updatePromises = Object.keys(metaMap).map(async (idStr) => {
-                                                  const id = parseInt(idStr);
-                                                  const meta = metaMap[id];
-                                                  if (meta && meta.tags) {
-                                                    const oldTags = meta.tags;
-                                                    const newTags = oldTags.filter(t => t !== group);
-                                                    if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
-                                                      try { await IPC.send('setAccountMeta', { id, tags: newTags }); return { id, newTags }; } catch { return null; }
+                                        {
+                                          key: 'delete', label: '删除分组', danger: true, onClick: () => {
+                                            Modal.confirm({
+                                              title: '确认删除',
+                                              content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
+                                              onOk: async () => {
+                                                const groups = [...groupList];
+                                                const index = groups.indexOf(group);
+                                                if (index !== -1) {
+                                                  groups.splice(index, 1);
+                                                  writeGroups(groups);
+                                                  localStorage.removeItem(`group_default_url_${group} `);
+                                                  const updatePromises = Object.keys(metaMap).map(async (idStr) => {
+                                                    const id = parseInt(idStr);
+                                                    const meta = metaMap[id];
+                                                    if (meta && meta.tags) {
+                                                      const oldTags = meta.tags;
+                                                      const newTags = oldTags.filter(t => t !== group);
+                                                      if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
+                                                        try { await IPC.send('setAccountMeta', { id, tags: newTags }); return { id, newTags }; } catch { return null; }
+                                                      }
                                                     }
-                                                  }
-                                                  return null;
-                                                });
-                                                const results = await Promise.all(updatePromises);
-                                                const updatedIds = results.filter(r => r !== null).map(r => r.id);
-                                                setMetaMap((prev) => {
-                                                  const next = { ...prev } as any;
-                                                  updatedIds.forEach(id => {
-                                                    const result = results.find(r => r && r.id === id);
-                                                    if (result) next[id] = { ...next[id], tags: result.newTags };
+                                                    return null;
                                                   });
-                                                  return next;
-                                                });
-                                                if (selectedGroup === group) setSelectedGroup('全部');
-                                                setForceRefresh(v => v + 1);
-                                                appMessage.success('分组删除成功');
+                                                  const results = await Promise.all(updatePromises);
+                                                  const updatedIds = results.filter(r => r !== null).map(r => r.id);
+                                                  setMetaMap((prev) => {
+                                                    const next = { ...prev } as any;
+                                                    updatedIds.forEach(id => {
+                                                      const result = results.find(r => r && r.id === id);
+                                                      if (result) next[id] = { ...next[id], tags: result.newTags };
+                                                    });
+                                                    return next;
+                                                  });
+                                                  if (selectedGroup === group) setSelectedGroup('全部');
+                                                  setForceRefresh(v => v + 1);
+                                                  appMessage.success('分组删除成功');
+                                                }
                                               }
-                                            }
-                                          });
-                                        } }
+                                            });
+                                          }
+                                        }
                                       ]
                                     }}
                                   >
                                     <Button size="small" type="text" className="btn-plain btn-char btn-compact">⋮</Button>
-                            </Dropdown>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
+                                  </Dropdown>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
                         return isDraggable ? (
                           <Draggable key={key} draggableId={key} index={index}>
                             {(p2) => (
                               <div ref={p2.innerRef} {...p2.draggableProps} {...p2.dragHandleProps} style={p2.draggableProps.style as any}>
                                 {body}
-                        </div>
-                      )}
-                    </Draggable>
+                              </div>
+                            )}
+                          </Draggable>
                         ) : body;
-              })}
-              {provided.placeholder}
+                      })}
+                      {provided.placeholder}
                     </div>
                   )}
                 </Droppable>
               </DragDropContext>
             </div>
           </div>
-          
+
           {/* 右侧数据列表（系统用户与账号共用同一面板） */}
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-            <>
             {/* 顶部工具栏 */}
-            <div style={{ 
-              padding: '12px 16px', 
-              borderBottom: '1px solid #f0f0f0', 
-              background: '#fafafa',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-                <span style={{ fontWeight: 600 }}>{selectedGroup}（{isSysGroup ? sysTotal : totalPages * pageSize > 0 ? filteredData.length : filteredData.length} 条）</span>
-                <Space size="small">
-                  <span className={"fs-12 text-muted"}>每页显示：</span>
-                  <Select
-                    value={pageSize}
-                    onChange={(value) => {
-                      setPageSize(value);
-                      setCurrentPage(0);
-                      setIsPageSizeCustomized(value !== computedDefaultPageSize);
-                    }}
-                    style={{ width: 96 }}
-                    size="small"
-                    options={pageSizeOptions}
-                  />
-                  <InputNumber
-                    size="small"
-                    style={{ width: 92 }}
-                    min={1}
-                    max={MAX_PAGE_SIZE}
-                    controls={false}
-                    placeholder="自定义"
-                    value={customPageSize ?? undefined}
-                    onChange={(value) => setCustomPageSize(value == null ? null : value)}
-                    onKeyDown={handleCustomPageKeyDown}
-                  />
-                  <Button size="small" onClick={applyCustomPageSize}>应用</Button>
-                </Space>
-                
-                {/* 当前页面选择操作 */}
-                <Space size="small">
-                  <Button 
-                    size="small" 
-                    onClick={() => {
+            {/* 顶部工具栏 - 合并为一行 */}
+            <div className="accounts-toolbar">
+              {/* 左侧：标题与视图设置 */}
+              <div className="toolbar-left">
+                <Button
+                  type="text"
+                  size="small"
+                  className="btn-plain btn-char toolbar-icon-btn"
+                  icon={<Icon icon={isGroupListCollapsed ? "mdi:menu-open" : "mdi:menu-close"} width={18} />}
+                  onClick={() => setIsGroupListCollapsed(!isGroupListCollapsed)}
+                  title={isGroupListCollapsed ? "展开分组" : "收起分组"}
+                />
+                <div className="toolbar-chip">
+                  <Checkbox
+                    indeterminate={(() => {
+                      const currentIds = isSysGroup
+                        ? sysCurrentPageData.map((it) => it.directory)
+                        : currentPageData.map((it: any) => it.id);
+                      const selectedCount = isSysGroup
+                        ? currentIds.filter((id) => sysSelected[id]).length
+                        : currentIds.filter((id) => selectedRowKeys.includes(id)).length;
+                      return selectedCount > 0 && selectedCount < currentIds.length;
+                    })()}
+                    checked={(() => {
+                      const currentIds = isSysGroup
+                        ? sysCurrentPageData.map((it) => it.directory)
+                        : currentPageData.map((it: any) => it.id);
+                      if (currentIds.length === 0) return false;
+                      const selectedCount = isSysGroup
+                        ? currentIds.filter((id) => sysSelected[id]).length
+                        : currentIds.filter((id) => selectedRowKeys.includes(id)).length;
+                      return selectedCount === currentIds.length;
+                    })()}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
                       if (isSysGroup) {
                         const dirs = sysCurrentPageData.map((it) => it.directory);
                         setSysSelected((prev) => {
                           const next = { ...prev } as Record<string, boolean>;
-                          dirs.forEach(d => next[d] = true);
-                          return next;
-                        });
-                      } else {
-                        const currentPageIds = currentPageData.map((item: any) => item.id);
-                        setSelectedRowKeys(prev => {
-                          const newSet = new Set(prev.map(Number));
-                          currentPageIds.forEach((id: number) => newSet.add(id));
-                          return Array.from(newSet);
-                        });
-                      }
-                    }}
-                  >
-                    本页全选
-                  </Button>
-                  <Button 
-                    size="small" 
-                    onClick={() => {
-                      if (isSysGroup) {
-                        const dirs = sysCurrentPageData.map((it) => it.directory);
-                        setSysSelected((prev) => {
-                          const next = { ...prev } as Record<string, boolean>;
-                          dirs.forEach(d => { next[d] = !next[d]; });
+                          dirs.forEach(d => next[d] = checked);
                           return next;
                         });
                       } else {
@@ -1631,214 +2876,190 @@ export default function Accounts() {
                         setSelectedRowKeys(prev => {
                           const newSet = new Set(prev.map(Number));
                           currentPageIds.forEach((id: number) => {
-                            if (newSet.has(id)) {
-                              newSet.delete(id);
-                            } else {
-                              newSet.add(id);
-                            }
+                            if (checked) newSet.add(id);
+                            else newSet.delete(id);
                           });
                           return Array.from(newSet);
                         });
                       }
                     }}
-                  >
-                    本页反选
-                  </Button>
-                  <Button 
-                    size="small" 
-                    onClick={() => {
-                      if (isSysGroup) {
-                        const dirs = new Set(sysCurrentPageData.map((it) => it.directory));
-                        setSysSelected((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [k, dirs.has(k) ? false : v])) as Record<string, boolean>);
-                      } else {
-                        const currentPageIds = currentPageData.map((item: any) => item.id);
-                        setSelectedRowKeys(prev => 
-                          prev.map(Number).filter(id => !currentPageIds.includes(id))
-                        );
-                      }
+                  />
+                  <Dropdown
+                    trigger={['click']}
+                    menu={{
+                      items: [
+                        {
+                          key: 'select-all',
+                          label: '全选所有',
+                          onClick: () => {
+                            if (isSysGroup) {
+                              const allDirs = sysFiltered.map(x => x.directory);
+                              const newSel: Record<string, boolean> = {};
+                              allDirs.forEach(d => newSel[d] = true);
+                              setSysSelected(newSel);
+                            } else {
+                              const allIds = filteredData.map((x: any) => x.id);
+                              setSelectedRowKeys(allIds);
+                            }
+                          }
+                        },
+                        {
+                          key: 'invert-page',
+                          label: '反选当页',
+                          onClick: () => {
+                            if (isSysGroup) {
+                              const pageDirs = sysCurrentPageData.map(x => x.directory);
+                              setSysSelected(prev => {
+                                const next = { ...prev };
+                                pageDirs.forEach(d => {
+                                  next[d] = !next[d];
+                                });
+                                return next;
+                              });
+                            } else {
+                              const pageIds = currentPageData.map((x: any) => x.id);
+                              setSelectedRowKeys(prev => {
+                                const currentSet = new Set(prev.map(Number));
+                                pageIds.forEach(id => {
+                                  if (currentSet.has(id)) currentSet.delete(id);
+                                  else currentSet.add(id);
+                                });
+                                return Array.from(currentSet);
+                              });
+                            }
+                          }
+                        },
+                        {
+                          key: 'clear-all',
+                          label: '清空所有',
+                          onClick: () => {
+                            if (isSysGroup) {
+                              setSysSelected({});
+                            } else {
+                              setSelectedRowKeys([]);
+                            }
+                          }
+                        }
+                      ]
                     }}
                   >
-                    清除本页
-                  </Button>
-                  {isSysGroup && (
-                    <>
-                      <Button size="small" onClick={async () => {
-                        const dirs = Object.keys(sysSelected).filter(k => sysSelected[k]);
-                        if (!dirs.length) return msg.warning('请先勾选账号');
-                        try {
-                          // 若选择了分组，尝试按分组默认链接批量打开
-                          let urlMap: Record<string, string> | undefined = undefined;
-                          if (selectedGroup && selectedGroup !== '全部' && selectedGroup !== '未分组') {
-                            let defaultUrl = '';
-                            const detailRaw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
-                            if (detailRaw) {
-                              try {
-                                const detail: Record<string, string> = JSON.parse(detailRaw);
-                                defaultUrl = detail[selectedGroup] || '';
-                              } catch {}
-                            }
-                            if (!defaultUrl) defaultUrl = localStorage.getItem(`group_default_url_${selectedGroup}`) || '';
-                            if (defaultUrl && defaultUrl.trim()) {
-                              urlMap = {};
-                              for (const d of dirs) urlMap[d] = defaultUrl.trim();
-                            }
-                          }
-                          await IPC.send('openSystemProfiles', dirs, urlMap);
-                          const st = await IPC.send('getSystemProfileOpenStates', dirs);
-                          setSysStates(prev => ({ ...prev, ...(st || {}) }));
-                        } catch (e) { msg.error(String(e)); }
-                      }}>批量打开</Button>
-                      <Button size="small" onClick={async () => { await loadCandidateTags(); setSysBatchOpen(true); }}>批量编辑标签</Button>
-                      {/* 系统用户：批量编辑标签弹窗（正确作用域） */}
-                      <Modal
-                        open={sysBatchOpen}
-                        title={'系统用户：批量编辑标签'}
-                        okText={sysBatchDelMode ? '删除' : '保存'}
-                        cancelText={'取消'}
-                        width={760}
-                        styles={{ body: { maxHeight: 480, overflow: 'auto' } }}
-                        onOk={async () => {
-                          const dirs = Object.keys(sysSelected).filter((k) => sysSelected[k]);
-                          if (!dirs.length) { msg.warning('请先勾选账号'); return; }
-                          try {
-                            const metaMap = await IPC.send('getSystemProfileMeta', dirs) as Record<string, { tags: string[]; note: string }>;
-                            for (const dir of dirs) {
-                              const meta = metaMap[dir] || { tags: [], note: '' } as any;
-                              const old = Array.isArray(meta.tags) ? meta.tags.slice() : [];
-                              let nextTags: string[];
-                              if (sysBatchDelMode) {
-                                const visible = (old || []).filter(Boolean).filter(t => !sysBatchRmPick.includes(t));
-                                nextTags = Array.from(new Set(visible));
-                              } else {
-                                const visible = (old || []).filter(Boolean);
-                                const merged = Array.from(new Set([...visible, ...sysBatchAdd]));
-                                nextTags = merged;
-                              }
-                              await IPC.send('setSystemProfileMeta', { directory: dir, tags: nextTags });
-                            }
-                            // 保存后刷新一次本地元数据，确保 UI 立即显示
-                            try {
-                              const fresh = await IPC.send('getSystemProfileMeta', dirs) as Record<string, { tags: string[]; note: string }>;
-                              setSysMeta((prev) => ({ ...prev, ...(fresh || {}) }));
-                            } catch {}
-                            msg.success(sysBatchDelMode ? '已批量删除所选标签' : '批量标签已保存');
-                          } finally {
-                            setSysBatchOpen(false); setSysBatchAdd([]); setSysBatchRmPick([]); setSysBatchDelMode(false);
-                          }
-                        }}
-                        onCancel={() => { setSysBatchOpen(false); setSysBatchAdd([]); setSysBatchRmPick([]); setSysBatchDelMode(false); }}
-                      >
-                        <Space direction="vertical" style={{ width: '100%' }} size={12}>
-                          <Space align="center">
-                            <span className={"text-muted"}>删除模式：</span>
-                            <Switch checked={sysBatchDelMode} onChange={v => { setSysBatchDelMode(!!v); setSysBatchRmPick([]); }} />
-                          </Space>
+                    <Button type="text" className="btn-plain btn-char toolbar-icon-btn" icon={<Icon icon="mdi:chevron-down" width={14} />} />
+                  </Dropdown>
+                </div>
+                <Dropdown
+                  menu={{
+                    items: [
+                      ...(isSysGroup ? [
+                        { key: 'all', label: `全部 (${sysTotal})`, onClick: () => handleGroupChange('system#全部') },
+                        { key: 'ungrouped', label: `未分组 (${(sysProfiles || []).filter(p => !(sysMeta[p.directory]?.tags || []).some(t => groupSet.has(t))).length})`, onClick: () => handleGroupChange('system#未分组') }
+                      ] : [
+                        { key: 'all', label: `全部 (${sortedData.length})`, onClick: () => handleGroupChange('auto#全部') },
+                        { key: 'ungrouped', label: `未分组 (${getGroupMemberCount('未分组')})`, onClick: () => handleGroupChange('auto#未分组') }
+                      ]),
+                      { type: 'divider' },
+                      ...groupList.filter(g => g !== '全部' && g !== '未分组').flatMap(g => {
+                        const autoCount = getGroupMemberCount(g);
+                        const sysCount = (sysProfiles || []).filter(p => (sysMeta[p.directory]?.tags || []).includes(g)).length;
 
-                          {sysBatchDelMode ? (
-                            <div style={{ maxHeight: 360, overflow: 'auto' }}>
-                              <div style={{ fontWeight: 600, marginBottom: 6 }}>可删除的标签</div>
-                              <Checkbox.Group value={sysBatchRmPick} onChange={(vals) => setSysBatchRmPick(vals as string[])} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                {(() => {
-                                  const dirs = Object.keys(sysSelected).filter(k => sysSelected[k]);
-                                  const union = new Set<string>();
-                                  dirs.forEach(d => { (sysMeta[d]?.tags || []).forEach(t => union.add(t)); });
-                                  const list = Array.from(union.values());
-                                  return list.length ? list.map(t => <Checkbox key={'rm_'+t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（当前选择无可删除标签）</span>;
-                                })()}
-                              </Checkbox.Group>
-                            </div>
-                          ) : (
-                            <div style={{ display: 'flex', gap: 12 }}>
-                              <div style={{ flex: 1, minWidth: 220 }}>
-                                <div style={{ fontWeight: 600, marginBottom: 6 }}>书签标签</div>
-                                <div style={{ maxHeight: 320, overflow: 'auto' }}>
-                                  <Checkbox.Group
-                                    value={sysBatchAdd.filter(t => candidateBk.includes(t))}
-                                    onChange={(vals) => {
-                                      const fromBk = (vals || []) as string[];
-                                      const keepGrp = sysBatchAdd.filter(t => candidateGrp.includes(t));
-                                      setSysBatchAdd(Array.from(new Set([...fromBk, ...keepGrp])));
-                                    }}
-                                    style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                                  >
-                                    {candidateBk.length ? candidateBk.map(t => <Checkbox key={'bk_'+t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
-                                  </Checkbox.Group>
-                                </div>
-                              </div>
-                              <div style={{ flex: 1, minWidth: 220 }}>
-                                <div style={{ fontWeight: 600, marginBottom: 6 }}>分组标签</div>
-                                <div style={{ maxHeight: 320, overflow: 'auto' }}>
-                                  <Checkbox.Group
-                                    value={sysBatchAdd.filter(t => candidateGrp.includes(t))}
-                                    onChange={(vals) => {
-                                      const fromGrp = (vals || []) as string[];
-                                      const keepBk = sysBatchAdd.filter(t => candidateBk.includes(t));
-                                      setSysBatchAdd(Array.from(new Set([...fromGrp, ...keepBk])));
-                                    }}
-                                    style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                                  >
-                                    {candidateGrp.length ? candidateGrp.map(t => <Checkbox key={'grp_'+t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
-                                  </Checkbox.Group>
-                                </div>
-                              </div>
-                            </div>
-                          )}
-                        </Space>
-                      </Modal>
-                    </>
-                  )}
-                </Space>
+                        if (autoCount > 0 && sysCount > 0) {
+                          return [
+                            { key: `auto#${g}`, label: `${g} (自动: ${autoCount})`, onClick: () => handleGroupChange(`auto#${g}`) },
+                            { key: `system#${g}`, label: `${g} (系统: ${sysCount})`, onClick: () => handleGroupChange(`system#${g}`) }
+                          ];
+                        } else if (sysCount > 0) {
+                          return [{ key: `system#${g}`, label: `${g} (${sysCount})`, onClick: () => handleGroupChange(`system#${g}`) }];
+                        } else {
+                          return [{ key: `auto#${g}`, label: `${g} (${autoCount})`, onClick: () => handleGroupChange(`auto#${g}`) }];
+                        }
+                      })
+                    ],
+                    style: { maxHeight: 400, overflow: 'auto' }
+                  }}
+                  trigger={['click']}
+                >
+                  <div className="toolbar-chip group-selector">
+                    <span className="group-name">{selectedGroup}</span>
+                    <span className="group-count">
+                      ({isSysGroup ? sysTotal : totalPages * pageSize > 0 ? filteredData.length : filteredData.length})
+                    </span>
+                    <Icon icon="mdi:chevron-down" width={14} color="var(--text-subtle)" />
+                  </div>
+                </Dropdown>
+                <div className="toolbar-chip" style={{ cursor: 'pointer' }} onClick={() => setOnlyNotRunToday((v) => !v)}>
+                  <Switch size="small" checked={onlyNotRunToday} onChange={setOnlyNotRunToday} />
+                  <span className="toolbar-label">今日未运行</span>
+                </div>
               </div>
-              
-              {/* 分页控制器 */}
-              {(isSysGroup ? (sysTotalPages > 1) : (totalPages > 1)) && (
-                <Space size="small">
-                  <span style={{ fontSize: '12px' }} className={"text-muted"}>
-                    第 {currentPage + 1} 页，共 {isSysGroup ? sysTotalPages : totalPages} 页
-                  </span>
-                  <Button 
-                    size="small" 
-                    disabled={currentPage === 0}
-                    onClick={() => setCurrentPage(0)}
-                  >
-                    首页
-                  </Button>
-                  <Button 
-                    size="small" 
-                    disabled={currentPage === 0}
-                    onClick={() => setCurrentPage((prev) => Math.max(0, prev - 1))}
-                  >
-                    上一页
-                  </Button>
-                  <Button 
-                    size="small" 
-                    disabled={isSysGroup ? currentPage >= sysTotalPages - 1 : currentPage >= totalPages - 1}
-                    onClick={() => setCurrentPage((prev) => {
-                      const last = (isSysGroup ? sysTotalPages : totalPages) - 1;
-                      return prev >= last ? Math.max(0, last) : prev + 1;
-                    })}
-                  >
-                    下一页
-                  </Button>
-                  <Button 
-                    size="small" 
-                    disabled={isSysGroup ? currentPage >= sysTotalPages - 1 : currentPage >= totalPages - 1}
-                    onClick={() => {
-                      const last = (isSysGroup ? sysTotalPages : totalPages) - 1;
-                      setCurrentPage(Math.max(0, last));
+
+              {/* 右侧：分页与操作 */}
+              <div className="toolbar-right">
+                <div className="toolbar-chip toolbar-pagination">
+                  <span className="toolbar-label subtle">{currentPage + 1}/{Math.max(1, isSysGroup ? sysTotalPages : totalPages)}</span>
+                  <Button size="small" className="btn-plain btn-char toolbar-icon-btn" disabled={currentPage <= 0} onClick={() => setCurrentPage(p => p - 1)} icon={<Icon icon="mdi:chevron-left" width={16} />} />
+                  <Button size="small" className="btn-plain btn-char toolbar-icon-btn" disabled={currentPage >= (isSysGroup ? sysTotalPages : totalPages) - 1} onClick={() => setCurrentPage(p => p + 1)} icon={<Icon icon="mdi:chevron-right" width={16} />} />
+                </div>
+                <div className="toolbar-chip">
+                  <Select
+                    value={pageSize}
+                    onChange={(value) => { setPageSize(value); setCurrentPage(0); setIsPageSizeCustomized(value !== computedDefaultPageSize); }}
+                    style={{ width: 88 }}
+                    size="small"
+                    options={pageSizeOptions}
+                    variant="borderless"
+                    className="toolbar-select"
+                  />
+                </div>
+                {isSysGroup && (
+                  <div className="toolbar-chip" style={{ gap: 6 }}>
+                    <Button size="small" onClick={async () => {
+                      const dirs = Object.keys(sysSelected).filter(k => sysSelected[k]);
+                      if (!dirs.length) return msg.warning('请先勾选账号');
+                      try {
+                        let urlMap: Record<string, string> | undefined = undefined;
+                        if (selectedGroup && selectedGroup !== '全部' && selectedGroup !== '未分组') {
+                          let defaultUrl = '';
+                          const detailRaw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
+                          if (detailRaw) {
+                            try {
+                              const detail: Record<string, string> = JSON.parse(detailRaw);
+                              defaultUrl = detail[selectedGroup] || '';
+                            } catch { }
+                          }
+                          if (!defaultUrl) defaultUrl = localStorage.getItem(`group_default_url_${selectedGroup} `) || '';
+                          if (defaultUrl && defaultUrl.trim()) {
+                            urlMap = {};
+                            for (const d of dirs) urlMap[d] = defaultUrl.trim();
+                          }
+                        }
+                        await IPC.send('openSystemProfiles', dirs, urlMap);
+                        const st = await IPC.send('getSystemProfileOpenStates', dirs);
+                        setSysStates(prev => ({ ...prev, ...(st || {}) }));
+                      } catch (e) { msg.error(String(e)); }
+                    }}>批量打开</Button>
+                    <Button size="small" onClick={async () => { await loadCandidateTags(); setSysBatchOpen(true); }}>批量编辑标签</Button>
+                  </div>
+                )}
+                <div className="toolbar-chip">
+                  <ColumnSettings
+                    columnVisibility={columnVisibility}
+                    toggleColumnVisibility={toggleColumnVisibility}
+                    onReset={() => {
+                      setColumnVisibility(DEFAULT_COLUMN_VISIBILITY);
+                      localStorage.setItem('__COLUMN_VISIBILITY__', JSON.stringify(DEFAULT_COLUMN_VISIBILITY));
+                      setForceUpdateCounter((c) => c + 1);
                     }}
-                  >
-                    末页
-                  </Button>
-                </Space>
-              )}
+                  />
+                </div>
+              </div>
+
+              {/* 工具栏结束，下面开始列表区域 */}
             </div>
-            
+
             {/* 数据列表 */}
-            <div 
-              ref={containerRef} 
-              className="group-list split-layout" 
-              style={{ 
+            <div
+              ref={containerRef}
+              className="group-list split-layout"
+              style={{
                 flex: 1,
                 overflow: 'auto',
                 contain: 'layout style paint'
@@ -1848,11 +3069,11 @@ export default function Accounts() {
                 sysCurrentPageData.length ? (
                   <div>
                     {sysCurrentPageData.map((item, index) => (
-                      <div 
+                      <div
                         key={item.directory}
                         className="v-row"
-                        style={{ 
-                          height: isCompact ? 40 : 72,
+                        style={{
+                          height: rowHeight,
                           display: 'flex', alignItems: 'center', padding: '0 4px',
                           borderBottom: '1px solid #f0f0f0', background: 'white', boxSizing: 'border-box'
                         }}
@@ -1864,95 +3085,95 @@ export default function Accounts() {
                               onChange={(e) => setSysSelected((p) => ({ ...p, [item.directory]: e.target.checked }))}
                             />
                           </div>
-              <div style={{ paddingLeft: 24, display: 'flex', alignItems: 'center', gap: 4, width: '100%' }}>
-                {/* 打开按钮（移动到头像前面） */}
-                <Button size="small" onClick={async () => {
-                  try {
-                    await IPC.send('openSystemProfiles', [item.directory]);
-                    const st = await IPC.send('getSystemProfileOpenStates', [item.directory]);
-                    setSysStates(prev => ({ ...prev, ...(st || {}) }));
-                  } catch {}
-                }}>打开</Button>
-                {/* 头像 */}
-                <Avatar size={30} src={item.avatarUrl} style={{ backgroundColor: 'var(--text-subtle)' }}>{(item.name || item.directory || '?').slice(0,1)}</Avatar>
+                          <div style={{ paddingLeft: 24, display: 'flex', alignItems: 'center', gap: 4, width: '100%' }}>
+                            {/* 打开按钮（移动到头像前面） */}
+                            <Button size="small" onClick={async () => {
+                              try {
+                                await IPC.send('openSystemProfiles', [item.directory]);
+                                const st = await IPC.send('getSystemProfileOpenStates', [item.directory]);
+                                setSysStates(prev => ({ ...prev, ...(st || {}) }));
+                              } catch { }
+                            }}>打开</Button>
+                            {/* 头像 */}
+                            <Avatar size={Math.max(20, Math.floor(rowHeight * 0.8) - 4)} src={item.avatarUrl} style={{ backgroundColor: 'var(--text-subtle)' }}>{(item.name || item.directory || '?').slice(0, 1)}</Avatar>
 
-                {/* 名字（与邮箱样式一致，无底色） */}
-                <span
-                  style={{
-                    padding: '1px 4px',
-                    margin: '0 2px',
-                    width: 100,
-                    textAlign: 'left',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    fontWeight: 600
-                  }}
-                >
-                  {item.gaiaName || item.name || item.userName || (item && item.email ? String(item.email).split('@')[0] : '')}
-                </span>
+                            {/* 名字（与邮箱样式一致，无底色） */}
+                            <span
+                              style={{
+                                padding: '1px 4px',
+                                margin: '0 2px',
+                                width: 100,
+                                textAlign: 'left',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                fontWeight: 600
+                              }}
+                            >
+                              {item.gaiaName || item.name || item.userName || (item && item.email ? String(item.email).split('@')[0] : '')}
+                            </span>
 
-                {/* 邮箱（无底色，与自动用户宽度一致） */}
+                            {/* 邮箱（无底色，与自动用户宽度一致） */}
                             {item.email ? (
                               <Tooltip title="点击复制邮箱地址">
-                    <Tag
-                      color="blue"
-                      onClick={() => { IPC.send('writeToClipboard', item.email || ''); msg.success('邮箱已复制'); }}
-                      style={{
-                        ...uniformTagStyle,
-                        width: 200,
-                        textAlign: 'left',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        margin: '0 2px'
-                      }}
-                    >
-                      {item.email}
-                    </Tag>
+                                <Tag
+                                  color="blue"
+                                  onClick={() => { IPC.send('writeToClipboard', item.email || ''); msg.success('邮箱已复制'); }}
+                                  style={{
+                                    ...uniformTagStyle,
+                                    width: 200,
+                                    textAlign: 'left',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    margin: '0 2px'
+                                  }}
+                                >
+                                  {item.email}
+                                </Tag>
                               </Tooltip>
                             ) : null}
 
-                {/* 标签 */}
-                <Space size={0} wrap={false} style={{ overflow: 'hidden', flex: '0 1 auto', minWidth: 0 }}>
-                  {(stripOrdTags(sysMeta[item.directory]?.tags || []) as string[]).map((t, i) => {
-                    const isGroup = groupTagsCache.includes(t);
-                    const cls = isGroup ? 'tag--group' : undefined;
-                    return <Tag key={i} className={cls} style={{ ...(isGroup ? (tagStyleCache as any).groupStyle : (tagStyleCache as any).baseStyle), marginRight: 4 }}>{t}</Tag>
-                  })}
-                  <Button size="small" type="link" style={{ padding: '2px 4px', minWidth: 'auto', height: 20 }} onClick={() => {
-                    const m = sysMeta[item.directory] || { tags: [], note: '' };
-                    (editTagsModalRef as any).current?.showSystem?.(item.directory, m.tags || []);
-                  }}>⊕</Button>
+                            {/* 标签 */}
+                            <Space size={0} wrap={false} style={{ overflow: 'hidden', flex: '0 1 auto', minWidth: 0 }}>
+                              {(stripOrdTags(sysMeta[item.directory]?.tags || []) as string[]).map((t, i) => {
+                                const isGroup = groupTagsCache.includes(t);
+                                const cls = isGroup ? 'tag--group' : undefined;
+                                return <Tag key={i} className={cls} style={{ ...(isGroup ? (tagStyleCache as any).groupStyle : (tagStyleCache as any).baseStyle), marginRight: 4 }}>{t}</Tag>
+                              })}
+                              <Button size="small" type="link" style={{ padding: '2px 4px', minWidth: 'auto', height: 20 }} onClick={() => {
+                                const m = sysMeta[item.directory] || { tags: [], note: '' };
+                                openEditTagsForSystem(item.directory, m.tags || []);
+                              }}>⊕</Button>
                             </Space>
 
-                {/* 备注就地编辑 */}
-                <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', display: 'flex', alignItems: 'center' }}>
-                  <NativeNoteEditor
-                    id={item.directory}
-                    value={sysMeta[item.directory]?.note || ''}
-                    onEditingChange={handleNoteEditingChange}
-                    onSave={async (val) => {
-                      try {
-                        await IPC.send('setSystemProfileMeta', { 
-                          directory: item.directory, 
-                          tags: sysMeta[item.directory]?.tags || [], 
-                          note: val 
-                        });
-                        // 更新本地状态
-                        setSysMeta((prev) => ({
-                          ...prev,
-                          [item.directory]: {
-                            ...prev[item.directory],
-                            note: val
-                          }
-                        }));
-                      } catch (error) {
-                        console.error('保存备注失败:', error);
-                      }
-                    }}
-                  />
-                </div>
+                            {/* 备注就地编辑 */}
+                            <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', display: 'flex', alignItems: 'center' }}>
+                              <NativeNoteEditor
+                                id={item.directory}
+                                value={sysMeta[item.directory]?.note || ''}
+                                onEditingChange={handleNoteEditingChange}
+                                onSave={async (val) => {
+                                  try {
+                                    await IPC.send('setSystemProfileMeta', {
+                                      directory: item.directory,
+                                      tags: sysMeta[item.directory]?.tags || [],
+                                      note: val
+                                    });
+                                    // 更新本地状态
+                                    setSysMeta((prev) => ({
+                                      ...prev,
+                                      [item.directory]: {
+                                        ...prev[item.directory],
+                                        note: val
+                                      }
+                                    }));
+                                  } catch (error) {
+                                    console.error('保存备注失败:', error);
+                                  }
+                                }}
+                              />
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -1965,14 +3186,14 @@ export default function Accounts() {
                 )
               ) : (
                 currentPageData.length ? (
-                  <div>
-                    {currentPageData.map((item, index) => (
-                      <RowItem 
-                        key={item.id} 
-                        item={item} 
-                        index={index} 
-                      />
-                    ))}
+                  <div key={`list-${JSON.stringify(columnVisibility)}`}>
+                    {currentPageData.map((item, index) => renderRowItem({
+                      item,
+                      index,
+                      columnVisibility,
+                      selected: selectedRowKeys.includes(item.id),
+                      tagColorsVersion,
+                    }))}
                   </div>
                 ) : (
                   <div style={{ textAlign: 'center', padding: 40 }} className={"text-subtle"}>
@@ -1981,15 +3202,110 @@ export default function Accounts() {
                 )
               )}
             </div>
-            </>
-          </div>
-          
+          </div >
+
+          {/* 系统用户：批量编辑标签弹窗 */}
+          <Modal
+            open={sysBatchOpen}
+            title={'系统用户：批量编辑标签'}
+            okText={sysBatchDelMode ? '删除' : '保存'}
+            cancelText={'取消'}
+            width={760}
+            styles={{ body: { maxHeight: 480, overflow: 'auto' } }}
+            onOk={async () => {
+              const dirs = Object.keys(sysSelected).filter((k) => sysSelected[k]);
+              if (!dirs.length) { msg.warning('请先勾选账号'); return; }
+              try {
+                const metaMap = await IPC.send('getSystemProfileMeta', dirs) as Record<string, { tags: string[]; note: string }>;
+                for (const dir of dirs) {
+                  const meta = metaMap[dir] || { tags: [], note: '' } as any;
+                  const old = Array.isArray(meta.tags) ? meta.tags.slice() : [];
+                  let nextTags: string[];
+                  if (sysBatchDelMode) {
+                    const visible = (old || []).filter(Boolean).filter(t => !sysBatchRmPick.includes(t));
+                    nextTags = Array.from(new Set(visible));
+                  } else {
+                    const visible = (old || []).filter(Boolean);
+                    const merged = Array.from(new Set([...visible, ...sysBatchAdd]));
+                    nextTags = merged;
+                  }
+                  await IPC.send('setSystemProfileMeta', { directory: dir, tags: nextTags });
+                }
+                try {
+                  const fresh = await IPC.send('getSystemProfileMeta', dirs) as Record<string, { tags: string[]; note: string }>;
+                  setSysMeta((prev) => ({ ...prev, ...(fresh || {}) }));
+                } catch { }
+                msg.success(sysBatchDelMode ? '已批量删除所选标签' : '批量标签已保存');
+              } finally {
+                setSysBatchOpen(false); setSysBatchAdd([]); setSysBatchRmPick([]); setSysBatchDelMode(false);
+              }
+            }}
+            onCancel={() => { setSysBatchOpen(false); setSysBatchAdd([]); setSysBatchRmPick([]); setSysBatchDelMode(false); }}
+          >
+            <Space direction="vertical" style={{ width: '100%' }} size={12}>
+              <Space align="center">
+                <span className={"text-muted"}>删除模式：</span>
+                <Switch checked={sysBatchDelMode} onChange={v => { setSysBatchDelMode(!!v); setSysBatchRmPick([]); }} />
+              </Space>
+
+              {sysBatchDelMode ? (
+                <div style={{ maxHeight: 360, overflow: 'auto' }}>
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>可删除的标签</div>
+                  <Checkbox.Group value={sysBatchRmPick} onChange={(vals) => setSysBatchRmPick(vals as string[])} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {(() => {
+                      const dirs = Object.keys(sysSelected).filter(k => sysSelected[k]);
+                      const union = new Set<string>();
+                      dirs.forEach(d => { (sysMeta[d]?.tags || []).forEach(t => union.add(t)); });
+                      const list = Array.from(union.values());
+                      return list.length ? list.map(t => <Checkbox key={'rm_' + t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（当前选择无可删除标签）</span>;
+                    })()}
+                  </Checkbox.Group>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', gap: 12 }}>
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <div style={{ fontWeight: 600, marginBottom: 6 }}>书签标签</div>
+                    <div style={{ maxHeight: 320, overflow: 'auto' }}>
+                      <Checkbox.Group
+                        value={sysBatchAdd.filter(t => candidateBk.includes(t))}
+                        onChange={(vals) => {
+                          const fromBk = (vals || []) as string[];
+                          const keepGrp = sysBatchAdd.filter(t => candidateGrp.includes(t));
+                          setSysBatchAdd(Array.from(new Set([...fromBk, ...keepGrp])));
+                        }}
+                        style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                      >
+                        {candidateBk.length ? candidateBk.map(t => <Checkbox key={'bk_' + t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
+                      </Checkbox.Group>
+                    </div>
+                  </div>
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <div style={{ fontWeight: 600, marginBottom: 6 }}>分组标签</div>
+                    <div style={{ maxHeight: 320, overflow: 'auto' }}>
+                      <Checkbox.Group
+                        value={sysBatchAdd.filter(t => candidateGrp.includes(t))}
+                        onChange={(vals) => {
+                          const fromGrp = (vals || []) as string[];
+                          const keepBk = sysBatchAdd.filter(t => candidateBk.includes(t));
+                          setSysBatchAdd(Array.from(new Set([...fromGrp, ...keepBk])));
+                        }}
+                        style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                      >
+                        {candidateGrp.length ? candidateGrp.map(t => <Checkbox key={'grp_' + t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
+                      </Checkbox.Group>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </Space>
+          </Modal>
+
           {/* 分组管理Modal */}
           <Modal
             title={
               groupModalType === 'create' ? '新建分组' :
-              groupModalType === 'rename' ? '重命名分组' :
-              '设置默认链接'
+                groupModalType === 'rename' ? '重命名分组' :
+                  '设置默认链接'
             }
             open={groupModalVisible}
             onOk={handleGroupModalOk}
@@ -2003,34 +3319,36 @@ export default function Accounts() {
             <div style={{ marginBottom: 16 }}>
               <label style={{ display: 'block', marginBottom: 8 }}>
                 {groupModalType === 'create' ? '分组名称：' :
-                 groupModalType === 'rename' ? '新分组名称：' :
-                 '默认链接地址：'}
+                  groupModalType === 'rename' ? '新分组名称：' :
+                    '默认链接地址：'}
               </label>
               <Input
                 value={groupModalValue}
                 onChange={(e) => setGroupModalValue(e.target.value)}
                 placeholder={
                   groupModalType === 'create' ? '请输入分组名称' :
-                  groupModalType === 'rename' ? '请输入新分组名称' :
-                  '请输入默认链接地址'
+                    groupModalType === 'rename' ? '请输入新分组名称' :
+                      '请输入默认链接地址'
                 }
                 onPressEnter={handleGroupModalOk}
                 autoFocus
               />
             </div>
-            {groupModalType === 'defaultUrl' && (
-              <div style={{ fontSize: '12px' }} className={"text-muted"}>
-                设置后，切换到该分组时会自动打开第一个账号的链接
-              </div>
-            )}
+            {
+              groupModalType === 'defaultUrl' && (
+                <div style={{ fontSize: '12px' }} className={"text-muted"}>
+                  设置后，切换到该分组时会自动打开第一个账号的链接
+                </div>
+              )
+            }
           </Modal>
 
           {/* 快速分组设置（与设置页体验一致的简化版）*/}
           <Modal
             open={quickGroupModalVisible}
             title={'分组标签设置'}
-            onOk={async () => { setQuickGroupModalVisible(false); }}
-            onCancel={() => { setQuickGroupModalVisible(false); setQuickGroupName(''); }}
+            onOk={async () => { setQuickGroupModalVisible(false); setQuickGroupModalOpen(false); }}
+            onCancel={() => { setQuickGroupModalVisible(false); setQuickGroupModalOpen(false); setQuickGroupName(''); }}
             okText={'完成'}
             cancelText={'取消'}
           >
@@ -2108,7 +3426,7 @@ export default function Accounts() {
                                         writeGroups(arr);
                                         setQuickGroups(arr);
                                         // 清除默认链接
-                                        localStorage.removeItem(`group_default_url_${g}`);
+                                        localStorage.removeItem(`group_default_url_${g} `);
                                         const raw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
                                         const detail = raw ? JSON.parse(raw) : {};
                                         if (detail[g]) { delete detail[g]; localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail)); setQuickDetailMap(detail); }
@@ -2132,7 +3450,7 @@ export default function Accounts() {
           {/* 系统用户 标签/备注 编辑 */}
           <Modal
             open={!!sysEditing}
-            title={sysEditing ? `编辑：${sysEditing.directory}` : ''}
+            title={sysEditing ? `编辑：${sysEditing.directory} ` : ''}
             onOk={async () => {
               if (!sysEditing) return;
               const tags = (sysEditing.tags || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -2140,7 +3458,7 @@ export default function Accounts() {
                 await IPC.send('setSystemProfileMeta', { directory: sysEditing.directory, tags, note: sysEditing.note || '' });
                 const m = await IPC.send('getSystemProfileMeta', [sysEditing.directory]);
                 setSysMeta((prev) => ({ ...prev, ...(m || {}) }));
-              } catch {}
+              } catch { }
               setSysEditing(null);
             }}
             onCancel={() => setSysEditing(null)}
@@ -2159,22 +3477,8 @@ export default function Accounts() {
         </div>
       );
     };
-  }, [
-    groupedRows,
-    isCompact,
-    collapsed,
-    sortedData,
-    metaMap,
-    selectedRowKeys,
-    userType,
-    groupList,
-    groupSet,
-    writeGroups,
-    getGroupMemberCount,
-    isAccountInNamedGroup,
-    getAccountTags,
-    updateSelectionByGroup,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // 当前选中账号的可删除标签（去隐藏）
   const selectedRemovableTags = useMemo(() => {
@@ -2185,16 +3489,41 @@ export default function Accounts() {
     return Array.from(set).sort();
   }, [selectedRowKeys, metaMap]);
 
+  const getCurrentCopyGroupName = useCallback(() => {
+    if (layoutMode !== 'classic') {
+      try {
+        const raw = String(localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部').trim();
+        if (!raw) return '全部';
+        return raw.startsWith('group:') ? raw.slice('group:'.length).trim() || '全部' : raw;
+      } catch {
+        return '全部';
+      }
+    }
+
+    if (viewMode === 'group') {
+      return getSelectedGroup();
+    }
+
+    return '全部';
+  }, [layoutMode, viewMode, getSelectedGroup]);
+
   // 复制选中 TSV
   function copySelectedTSV() {
     const ids = selectedRowKeys.map(Number);
     if (!ids.length) return msg.warning('请先勾选账号');
     const rows = (data || []).filter((a: any) => ids.includes(a.id));
     if (!rows.length) return;
-    const lines = rows.map((a: any) => [a.email || '', a.password || '', a.twoFactorCode || ''].join('\t'));
+    const currentGroupName = getCurrentCopyGroupName();
+    const lines = rows.map((a: any) => [
+      a.email || '',
+      a.password || '',
+      a.twoFactorCode || '',
+      currentGroupName,
+      getAccountStatusLabel(a.status || 'waiting', a.lastVerifiedTimestamp, a.logs),
+    ].join('\t'));
     const text = lines.join('\n');
     IPC.send('writeToClipboard', text);
-    msg.success(`已复制 ${rows.length} 条（email / password / twoFactorCode）`);
+    msg.success(`已复制 ${rows.length} 条（邮箱 / 密码 / 二步验证密钥 / 当前分组 / 登录情况）`);
   }
 
   // 排序：基础排序、预览构建与保存（已移除，使用独立的 sortOrder 状态）
@@ -2202,7 +3531,7 @@ export default function Accounts() {
     const sel = selectedRef.current || [];
     return sel.includes(fromId) && sel.length ? sel.slice() : [fromId];
   }
-  function buildPreview(fromId: number, toId: number, pos: 'top'|'bottom') {
+  function buildPreview(fromId: number, toId: number, pos: 'top' | 'bottom') {
     const base = sortedData;
     const ids = base.map((x: any) => x.id);
     const move = getDragIds(fromId).filter(id => ids.includes(id));
@@ -2245,271 +3574,199 @@ export default function Accounts() {
   // 新的拖拽处理函数
   const handleDragEnd = useCallback(async (result: any) => {
     const { destination, source, draggableId } = result;
-    
+
     // 没有拖拽到有效位置
     if (!destination) return;
-    
+
     // 拖拽到相同位置
     if (destination.index === source.index) return;
-    
+
     const currentData = sortedData;
+    const pageOffset = (classicListPage - 1) * CLASSIC_LIST_PAGE_SIZE;
     const draggedId = parseInt(draggableId);
-    
+
     // 重新排序
     const newOrder = Array.from(currentData);
-    const [draggedItem] = newOrder.splice(source.index, 1);
-    newOrder.splice(destination.index, 0, draggedItem);
-    
+    const [draggedItem] = newOrder.splice(pageOffset + source.index, 1);
+    newOrder.splice(pageOffset + destination.index, 0, draggedItem);
+
     // 应用新顺序
     const newIds = newOrder.map((item: any) => item.id);
     await applyNewOrder(newIds);
-  }, [sortedData, metaMap]);
+  }, [classicListPage, sortedData, metaMap]);
 
   // 样式注入：复选框样式 + 分组模式优化
   useEffect(() => {
     const css = `
-    .ant-table-tbody .ant-checkbox-inner, .ant-table-thead .ant-checkbox-inner { width: 22px; height: 22px; }
-    .ant-table-tbody .ant-checkbox-inner::after, .ant-table-thead .ant-checkbox-inner::after { transform: rotate(45deg) scale(1.15) translate(-50%, -50%); }
-    .group-header { background: #f8f9ff !important; }
-    
+            .ant - table - tbody.ant - checkbox - inner, .ant - table - thead.ant - checkbox - inner {width: 22px; height: 22px; }
+            .ant - table - tbody.ant - checkbox - inner:: after, .ant - table - thead.ant - checkbox - inner::after {transform: rotate(45deg) scale(1.15) translate(-50 %, -50 %); }
+            .group - header {background: #f8f9ff!important; }
+
     /* 分组模式：去除表格行间距 */
-    .ant-table-tbody > tr > td {
-      padding: 2px 8px !important;
-      border-bottom: 1px solid #f0f0f0 !important;
-    }
-    .ant-table-tbody > tr {
-      margin: 0 !important;
-    }
-    .ant-table-tbody > tr:hover > td {
-      background-color: #f5f5f5 !important;
-    }
-    
+    .ant - table - tbody > tr > td {
+              padding: 2px 8px!important;
+            border - bottom: 1px solid #f0f0f0!important;
+  }
+    .ant - table - tbody > tr {
+              margin: 0!important;
+  }
+    .ant - table - tbody > tr: hover > td {
+              background - color: #f5f5f5!important;
+  }
+
     /* 复选框选中状态高亮 */
-    .ant-table-tbody > tr.ant-table-row-selected > td {
-      background-color: #f6ffed !important;
-      border-color: #52c41a !important;
-    }
-    .ant-table-tbody > tr.ant-table-row-selected:hover > td {
-      background-color: #f6ffed !important;
-    }
-    
+    .ant - table - tbody > tr.ant - table - row - selected > td {
+              background - color: #f6ffed!important;
+            border - color: #52c41a!important;
+  }
+    .ant - table - tbody > tr.ant - table - row - selected: hover > td {
+              background - color: #f6ffed!important;
+  }
+
     /* 复选框选中时的行高亮 */
-    .ant-table-tbody > tr:has(.ant-checkbox-checked) > td {
-      background-color: #f6ffed !important;
-      border-color: #52c41a !important;
-    }
-    .ant-table-tbody > tr:has(.ant-checkbox-checked):hover > td {
-      background-color: #f6ffed !important;
-    }
-    
-    /* 优化分组列表渲染性能 */
-    .group-list {
-      contain: layout style paint;
-      transform: translateZ(0);
-      backface-visibility: hidden;
-    }
-    .group-list .v-row {
-      contain: layout style;
-      transform: translateZ(0);
-      will-change: auto;
-    }
-    .group-list .v-row:hover {
-      background-color: #f5f5f5 !important;
-      transition: background-color 0.1s ease;
-    }
-    .group-header-click {
-      contain: layout style;
-      transform: translateZ(0);
-    }
-    .group-header-click:hover {
-      background-color: #e6f0ff !important;
-      transition: background-color 0.1s ease;
-    }
-    `;
+    .ant - table - tbody > tr: has(.ant - checkbox - checked) > td {
+              background - color: #f6ffed!important;
+            border - color: #52c41a!important;
+  }
+    .ant - table - tbody > tr: has(.ant - checkbox - checked): hover > td {
+              background - color: #f6ffed!important;
+  }
+
+            /* 优化分组列表渲染性能 */
+            .group - list {
+              contain: layout style paint;
+            transform: translateZ(0);
+            backface - visibility: hidden;
+  }
+            .group - list.v - row {
+              contain: layout style;
+            transform: translateZ(0);
+            will - change: auto;
+  }
+            .group - list.v - row:hover {
+              background - color: #f5f5f5!important;
+            transition: background - color 0.1s ease;
+  }
+            .group - header - click {
+              contain: layout style;
+            transform: translateZ(0);
+  }
+            .group - header - click:hover {
+              background - color: #e6f0ff!important;
+            transition: background - color 0.1s ease;
+  }
+            `;
     const id = 'drag-row-style';
     let st = document.getElementById(id) as HTMLStyleElement | null;
     if (!st) { st = document.createElement('style'); st.id = id; document.head.appendChild(st); }
     st.textContent = css;
   }, []);
 
-  /* 编辑标签 */
-  const editTagsModalRef = useRef(null);
-  const EditTagsModal = React.forwardRef((props, ref) => {
-    const [open, setOpen] = useState(false);
-    const [editTagsForId, setEditTagsForId] = useState<number | null>(null);
-    const [editingTags, setEditingTags] = useState<string[]>([]);
-    const [tagListBk, setTagListBk] = useState<string[]>([]);
-    const [tagListGrp, setTagListGrp] = useState<string[]>([]);
-    const [delMode, setDelMode] = useState(false);
-    const [rmPick, setRmPick] = useState<string[]>([]);
-    // 模式：账号/系统用户
-    const [isSystemMode, setIsSystemMode] = useState(false);
-    const [sysDirectory, setSysDirectory] = useState<string | null>(null);
+  /* 编辑标签（父级状态控制，避免弹窗在父组件刷新时重置） */
+  const [editTagsOpen, setEditTagsOpen] = useState(false);
+  const [editTagsForId, setEditTagsForId] = useState<number | null>(null);
+  const [editingTags, setEditingTags] = useState<string[]>([]);
+  const [tagListBk, setTagListBk] = useState<string[]>([]);
+  const [tagListGrp, setTagListGrp] = useState<string[]>([]);
+  const [delMode, setDelMode] = useState(false);
+  const [rmPick, setRmPick] = useState<string[]>([]);
+  const [isSystemTagMode, setIsSystemTagMode] = useState(false);
+  const [sysDirectoryForTagEdit, setSysDirectoryForTagEdit] = useState<string | null>(null);
 
-    // 将方法挂到 ref 上
-    React.useImperativeHandle(ref, () => ({
-      show: (id: number) => {
-        setIsSystemMode(false);
-        setSysDirectory(null);
-        setEditTagsForId(id);
-        setEditingTags(metaMap[id]?.tags || []);
-        setRmPick([]);
-        setDelMode(false);
-        setOpen(true);
-      },
-      showSystem: (directory: string, currentTags: string[]) => {
-        setIsSystemMode(true);
-        setSysDirectory(directory || null);
-        setEditTagsForId(null);
-        setEditingTags((currentTags || []).slice());
-        // 删除模式下需要显示可删除标签（系统标签同样可见）
-        setRmPick([]);
-        setDelMode(false);
-        setOpen(true);
-      }
-    }));
+  const openEditTagsForAccount = useCallback((id: number) => {
+    setIsSystemTagMode(false);
+    setSysDirectoryForTagEdit(null);
+    setEditTagsForId(id);
+    setEditingTags(metaMap[id]?.tags || []);
+    setRmPick([]);
+    setDelMode(false);
+    setEditTagsOpen(true);
+  }, [metaMap]);
 
-    useEffect(() => {
-      (async () => {
-        const bk = new Set<string>();
-        const grp: string[] = [];
-        try {
-          const { data } = await IPC.send('getPresetBookmarks');
-          // bookmark_bar
-          let bookmarks = data?.roots?.bookmark_bar?.children;
-          if (bookmarks && bookmarks.length) {
-            bookmarks.forEach((item: any) => item?.name && bk.add(String(item.name)));
-          }
-          // other
-          bookmarks = data?.roots?.other?.children;
-          if (bookmarks && bookmarks.length) {
-            bookmarks.forEach((item: any) => item?.name && bk.add(String(item.name)));
-          }
-          // synced
-          bookmarks = data?.roots?.synced?.children;
-          if (bookmarks && bookmarks.length) {
-            bookmarks.forEach((item: any) => item?.name && bk.add(String(item.name)));
-          }
-        } catch {}
-        // 分组标签（来自设置）
-        try {
-          const raw = localStorage.getItem('__GROUP_TAGS__') || '[]';
-          (JSON.parse(raw || '[]') || []).forEach((name: any) => { if (name && typeof name === 'string') grp.push(String(name)); });
-        } catch {}
-        setTagListBk(Array.from(bk).sort());
-        setTagListGrp(Array.from(new Set(grp)).sort());
-      })();
-    })
+  const openEditTagsForSystem = useCallback((directory: string, currentTags: string[] = []) => {
+    setIsSystemTagMode(true);
+    setSysDirectoryForTagEdit(directory || null);
+    setEditTagsForId(null);
+    setEditingTags((currentTags || []).slice());
+    setRmPick([]);
+    setDelMode(false);
+    setEditTagsOpen(true);
+  }, []);
 
-    const closeEditTags = () => {
-      setEditTagsForId(null);
-      setEditingTags([]);
-      setRmPick([]);
-      setDelMode(false);
-      setOpen(false);
-    };
-    const handleSaveTags = async () => {
+  useEffect(() => {
+    if (!editTagsOpen) return;
+    let cancelled = false;
+
+    (async () => {
+      const bk = new Set<string>();
+      const grp: string[] = [];
       try {
-        let nextTags = editingTags;
-        if (delMode) {
-          // 删除模式：从当前账号的可见标签中删除所选，保留隐藏排序标签
-          const meta = isSystemMode ? { tags: editingTags } as any : (metaMap[editTagsForId!] || { tags: [], note: '' });
-          const old = Array.isArray(meta.tags) ? meta.tags.slice() : [];
-          const keptHidden = old.filter(isHiddenOrdTag);
-          const visible = stripOrdTags(old).filter(t => !rmPick.includes(t));
-          nextTags = visible.concat(keptHidden) as any;
-          // 不重新生成排序标签，保持现有排序
-        }
-        if (isSystemMode) {
-          if (!sysDirectory) return;
-          await IPC.send('setSystemProfileMeta', { directory: sysDirectory, tags: nextTags });
-          try {
-            // 通知系统用户面板刷新指定目录的元数据
-            window.dispatchEvent(new CustomEvent('SYS_META_UPDATED', { detail: { directory: sysDirectory } }));
-          } catch {}
-          msg.success(delMode ? '已删除所选标签' : '标签已保存');
-        } else {
-          if (editTagsForId == null) return;
+        const { data } = await IPC.send('getPresetBookmarks');
+        let bookmarks = data?.roots?.bookmark_bar?.children;
+        if (bookmarks?.length) bookmarks.forEach((item: any) => item?.name && bk.add(String(item.name)));
+        bookmarks = data?.roots?.other?.children;
+        if (bookmarks?.length) bookmarks.forEach((item: any) => item?.name && bk.add(String(item.name)));
+        bookmarks = data?.roots?.synced?.children;
+        if (bookmarks?.length) bookmarks.forEach((item: any) => item?.name && bk.add(String(item.name)));
+      } catch { }
+      try {
+        const raw = localStorage.getItem('__GROUP_TAGS__') || '[]';
+        (JSON.parse(raw || '[]') || []).forEach((name: any) => { if (name && typeof name === 'string') grp.push(String(name)); });
+      } catch { }
+
+      if (cancelled) return;
+      setTagListBk(Array.from(bk).sort());
+      setTagListGrp(Array.from(new Set(grp)).sort());
+    })();
+
+    return () => { cancelled = true; };
+  }, [editTagsOpen]);
+
+  const closeEditTags = useCallback(() => {
+    setEditTagsForId(null);
+    setEditingTags([]);
+    setRmPick([]);
+    setDelMode(false);
+    setEditTagsOpen(false);
+  }, []);
+
+  const handleSaveTags = useCallback(async () => {
+    try {
+      let nextTags = editingTags;
+      if (delMode) {
+        const meta = isSystemTagMode ? ({ tags: editingTags } as any) : (metaMap[editTagsForId!] || { tags: [], note: '' });
+        const old = Array.isArray(meta.tags) ? meta.tags.slice() : [];
+        const keptHidden = old.filter(isHiddenOrdTag);
+        const visible = stripOrdTags(old).filter((t) => !rmPick.includes(t));
+        nextTags = visible.concat(keptHidden) as any;
+      }
+
+      if (isSystemTagMode) {
+        if (!sysDirectoryForTagEdit) return;
+        await IPC.send('setSystemProfileMeta', { directory: sysDirectoryForTagEdit, tags: nextTags });
+        try {
+          window.dispatchEvent(new CustomEvent('SYS_META_UPDATED', { detail: { directory: sysDirectoryForTagEdit } }));
+        } catch { }
+        msg.success(delMode ? '已删除所选标签' : '标签已保存');
+      } else {
+        if (editTagsForId == null) return;
         const error = await IPC.send('setAccountMeta', { id: editTagsForId, tags: nextTags });
         if (!error) {
-          setMetaMap(prev => {
+          setMetaMap((prev) => {
             const current = prev[editTagsForId] || { note: '' };
-              return { ...prev, [editTagsForId]: { ...current, tags: nextTags } } as any;
+            return { ...prev, [editTagsForId]: { ...current, tags: nextTags } } as any;
           });
           msg.success(delMode ? '已删除所选标签' : '标签已保存');
         } else {
           msg.error(error);
-          }
         }
-      } catch (error) {
-        msg.error(error.message || String(error));
-      } finally {
-        closeEditTags();
       }
-    };
-    return (
-      <Modal
-        open={open}
-        title='编辑标签'
-        okText={delMode ? '删除' : '保存'}
-        cancelText='取消'
-        width={760}
-        styles={{ body: { maxHeight: 480, overflow: 'auto' } }}
-        onOk={handleSaveTags}
-        onCancel={closeEditTags}
-      >
-        <Space align="center" style={{ marginBottom: 8 }}>
-          <span style={{ color: 'var(--color-danger)' }}>删除模式：</span>
-          <Switch checked={delMode} onChange={v => { setDelMode(!!v); setRmPick([]); }} />
-        </Space>
-        {delMode ? (
-          <div style={{ maxHeight: 360, overflow: 'auto' }}>
-            <Checkbox.Group value={rmPick} onChange={(vals) => setRmPick(vals as string[])} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {(isSystemMode
-                ? (editingTags || [])
-                : stripOrdTags(metaMap[editTagsForId || -1]?.tags || [])
-              ).map((t: string) => <Checkbox key={'rm_'+t} value={t}>{t}</Checkbox>)}
-            </Checkbox.Group>
-          </div>
-        ) : (
-          <div style={{ display: 'flex', gap: 12 }}>
-            <div style={{ flex: 1, minWidth: 220 }}>
-              <div style={{ fontWeight: 600, marginBottom: 6 }}>书签标签</div>
-              <div style={{ maxHeight: 320, overflow: 'auto' }}>
-                <Checkbox.Group
-                  value={editingTags.filter(t => tagListBk.includes(t))}
-                  onChange={(vals: any) => {
-                    const fromBk = (vals || []) as string[];
-                    const keepGrp = editingTags.filter(t => tagListGrp.includes(t));
-                    setEditingTags(Array.from(new Set([...fromBk, ...keepGrp])));
-                  }}
-                  style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                >
-                  {tagListBk.length ? tagListBk.map(tag => <Checkbox key={'bk_'+tag} value={tag}>{tag}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
-                </Checkbox.Group>
-              </div>
-            </div>
-            <div style={{ flex: 1, minWidth: 220 }}>
-              <div style={{ fontWeight: 600, marginBottom: 6 }}>分组标签</div>
-              <div style={{ maxHeight: 320, overflow: 'auto' }}>
-                <Checkbox.Group
-                  value={editingTags.filter(t => tagListGrp.includes(t))}
-                  onChange={(vals: any) => {
-                    const fromGrp = (vals || []) as string[];
-                    const keepBk = editingTags.filter(t => tagListBk.includes(t));
-                    setEditingTags(Array.from(new Set([...fromGrp, ...keepBk])));
-                  }}
-                  style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                >
-                  {tagListGrp.length ? tagListGrp.map(tag => <Checkbox key={'grp_'+tag} value={tag}>{tag}</Checkbox>) : <span className={"text-primary"}>（空）</span>}
-                </Checkbox.Group>
-              </div>
-            </div>
-          </div>
-        )}
-      </Modal >
-    )
-  });
+    } catch (error: any) {
+      msg.error(error?.message || String(error));
+    } finally {
+      closeEditTags();
+    }
+  }, [editingTags, delMode, isSystemTagMode, metaMap, editTagsForId, rmPick, sysDirectoryForTagEdit, IPC, msg, setMetaMap, closeEditTags]);
 
 
   // 运行
@@ -2524,13 +3781,23 @@ export default function Accounts() {
     const selected = (data || []).filter((a: AccountData) => accountIDs.includes(a.id));
     const hasWaiting = selected.some((a) => a.status === AccountStatusEnum.WAITING_FOR_ACTION);
 
+    const currentGroup = getOpenGroupByCurrentLayout();
+    const groupUrlMap = getGroupUrlMap();
+    const rawTargetUrl = String(groupUrlMap[currentGroup] || '').trim() || undefined;
+    const targetUrl = (() => {
+      // 此入口只验证 Google 账号，不打开分组里保存的 Gmail 或其他网址。
+      if (type === 'gmail') return undefined;
+      if (!rawTargetUrl) return undefined;
+      return rawTargetUrl;
+    })();
+
     if (hasWaiting) {
       modal.confirm({
         title: '有账号正在等待操作，重新执行将会覆盖操作，是否继续？',
-        onOk: () => IPC.send('runAccountsByIDs', accountIDs, type),
+        onOk: () => IPC.send('runAccountsByIDs', accountIDs, type, targetUrl),
       });
     } else {
-      IPC.send('runAccountsByIDs', accountIDs, type);
+      IPC.send('runAccountsByIDs', accountIDs, type, targetUrl);
     }
   }
   const handleRunClick = useCallback(async (runType: RunType) => {
@@ -2561,7 +3828,7 @@ export default function Accounts() {
           msg.success(`已删除 ${r.removed || 0} 个账号并清理配置`);
           setSelectedRowKeys([]);
           await mutate();
-          setTimeout(() => { refreshOpenStates(); refreshMeta(); }, 600);
+          setTimeout(() => { refreshOpenStates(); refreshMetaSafe(true); }, 600);
         }
         if (r.errors?.length) {
           for (const { id, error } of r.errors) {
@@ -2577,7 +3844,7 @@ export default function Accounts() {
     return (
       // 如果没有值就不显示
       value &&
-      <Tooltip title={`点击复制${name}`}>
+      <Tooltip title={`点击复制${name} `}>
         <span
           style={{
             cursor: 'pointer',
@@ -2599,55 +3866,58 @@ export default function Accounts() {
 
   // 缓存统一的标签样式，避免重复创建对象
   const uniformTagStyle = useMemo(() => ({
-      fontSize: 12,
-      padding: '4px 8px',
-      cursor: 'pointer',
-      userSelect: 'none' as any,
-      height: '24px',
-      lineHeight: '16px',
-      display: 'inline-flex',
-      alignItems: 'center',
-      whiteSpace: 'nowrap',
-      overflow: 'hidden',
-      textOverflow: 'ellipsis'
+    fontSize: 12,
+    padding: '4px 8px',
+    cursor: 'pointer',
+    userSelect: 'none' as any,
+    height: '24px',
+    lineHeight: '16px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis'
   }), []);
 
-  const BaseInfo = React.memo(function BaseInfo({ rec }: { rec: AccountData }) {
-
+  const BaseInfo = function BaseInfo({ rec, columnVisibility }: { rec: AccountData; columnVisibility: ColumnVisibility }) {
     return (
-      <div style={{ 
-        display: 'flex', 
-        alignItems: 'center', 
-        whiteSpace: 'nowrap', 
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        whiteSpace: 'nowrap',
         overflow: 'hidden',
         flexShrink: 0
       }}>
-        <Tooltip title="点击复制邮箱地址">
-          <Tag
-            className={"tag--field"}
-            style={{
-              ...uniformTagStyle,
-              width: 200,
-              textAlign: 'left',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap'
-            }}
-            onClick={() => { IPC.send('writeToClipboard', rec.email || ''); msg.success('邮箱已复制'); }}
-          >
-            {rec.email}
-          </Tag>
-        </Tooltip>
-        <Tooltip title="点击复制密码">
-          <Tag
-            className={"tag--field"}
-            style={uniformTagStyle}
-            onClick={() => { IPC.send('writeToClipboard', rec.password || ''); msg.success('密码已复制'); }}
-          >
-            PWD
-          </Tag>
-        </Tooltip>
-        {rec.twoFactorCode ? (
+        {columnVisibility.email && (
+          <Tooltip title="点击复制邮箱地址">
+            <Tag
+              className={"tag--field"}
+              style={{
+                ...uniformTagStyle,
+                width: 200,
+                textAlign: 'left',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap'
+              }}
+              onClick={() => { IPC.send('writeToClipboard', rec.email || ''); msg.success('邮箱已复制'); }}
+            >
+              {rec.email}
+            </Tag>
+          </Tooltip>
+        )}
+        {columnVisibility.password && (
+          <Tooltip title="点击复制密码">
+            <Tag
+              className={"tag--field"}
+              style={uniformTagStyle}
+              onClick={() => { IPC.send('writeToClipboard', rec.password || ''); msg.success('密码已复制'); }}
+            >
+              PWD
+            </Tag>
+          </Tooltip>
+        )}
+        {columnVisibility.twoFactor && rec.twoFactorCode ? (
           <Tooltip title="点击复制二步验证码">
             <Tag
               className={"tag--field"}
@@ -2662,46 +3932,66 @@ export default function Accounts() {
             </Tag>
           </Tooltip>
         ) : null}
+        {/* 插件图标 */}
+        <AccountExtensionIcons
+          extensions={extensionMap[rec.email] || []}
+          collapsed={extensionsCollapsed}
+          loading={extensionLoading[rec.email]}
+        />
+        {/* 浏览历史 */}
+        <AccountHistoryBadge
+          email={rec.email}
+          historyCount={historyMap[rec.email]?.count || 0}
+          lastVisitTime={historyMap[rec.email]?.lastVisit}
+          loading={historyLoading[rec.email]}
+          onShowHistory={(email) => setHistoryModalEmail(email)}
+        />
       </div>
     );
-  }, (prevProps, nextProps) => {
-    // 只比较关键属性
-    return prevProps.rec.id === nextProps.rec.id &&
-           prevProps.rec.email === nextProps.rec.email &&
-           prevProps.rec.password === nextProps.rec.password &&
-           prevProps.rec.twoFactorCode === nextProps.rec.twoFactorCode;
-  });
+  };
 
   // 分组标签列表 - 每次都重新读取以确保最新数据
   const groupTagsCache = groupList;
-  
+
   // 缓存标签样式，避免重复计算
   const tagStyleCache = useMemo(() => {
-      const baseStyle = {
-        height: '24px',
-        lineHeight: '16px',
-        display: 'inline-flex',
-        alignItems: 'center',
-        fontSize: 12,
-        padding: '4px 8px',
-        marginRight: 4,
-        marginBottom: 4
-      };
-      
+    const baseStyle = {
+      height: '24px',
+      lineHeight: '16px',
+      display: 'inline-flex',
+      alignItems: 'center',
+      fontSize: 12,
+      padding: '4px 8px',
+      marginRight: 4,
+      marginBottom: 4
+    };
+
     const groupStyle = {
-          ...baseStyle,
+      ...baseStyle,
       backgroundColor: 'var(--group-tag-bg)',
       color: 'var(--group-tag-text)',
-          border: 'var(--border-width) solid var(--group-tag-border)'
+      border: 'var(--border-width) solid var(--group-tag-border)'
     };
-    
+
     return { baseStyle, groupStyle };
   }, []);
 
-  const EditTag = React.memo(function EditTag({ id, tags, compact = false }: { id: number; tags: string[]; compact?: boolean }) {
-    // 过滤掉ord标签
-    const visibleTags = useMemo(() => stripOrdTags(tags || []), [tags]);
-    
+  // 移除 React.memo 以确保颜色变化时能正确更新
+  const EditTag = function EditTag({ id, tags, compact = false, columnVisibility, _colorVersion }: { id: number; tags: string[]; compact?: boolean; columnVisibility: ColumnVisibility; _colorVersion?: string }) {
+    // 过滤掉ord标签，并根据设置过滤分组/书签标签
+    const visibleTags = useMemo(() => {
+      const allTags = stripOrdTags(tags || []);
+      const filtered = allTags.filter(t => {
+        const isGroup = groupTagsCache.includes(t);
+        const isBookmark = candidateBk.includes(t);
+        if (isGroup && !columnVisibility.groupTags) return false;
+        if (isBookmark && !columnVisibility.bookmarkTags) return false;
+        return true;
+      });
+
+      return filtered;
+    }, [tags, columnVisibility.groupTags, columnVisibility.bookmarkTags, groupTagsCache, candidateBk, id]);
+
     // 根据窗口宽度动态调整显示的标签数量
     const max = useMemo(() => {
       if (compact) {
@@ -2715,23 +4005,44 @@ export default function Accounts() {
         return 8;
       }
     }, [compact, windowSize.width]);
-    
+
     const head = visibleTags.slice(0, max);
     const rest = visibleTags.slice(max);
     const extra = rest.length;
-    
-    // 为标签设置样式的函数
+
+    // 为标签设置样式的函数（支持自定义颜色）
     const getTagStyle = useCallback((tagName: string) => {
-      return groupTagsCache.includes(tagName) ? tagStyleCache.groupStyle : tagStyleCache.baseStyle;
-    }, [groupTagsCache, tagStyleCache]);
-    
+      const baseStyle = groupTagsCache.includes(tagName) ? tagStyleCache.groupStyle : tagStyleCache.baseStyle;
+      // 直接从 tagColors 获取颜色，确保实时更新
+      const customColor = tagColors[tagName] || '';
+      if (customColor) {
+        return {
+          ...baseStyle,
+          backgroundColor: `${customColor}20`,
+          color: customColor,
+          borderColor: customColor,
+        };
+      }
+      return baseStyle;
+    }, [groupTagsCache, tagStyleCache, tagColors]);
+
     const more = extra > 0 ? (
       <Popover content={
         <Space wrap>
           {rest.map((t, i) => {
             const isGroup = groupTagsCache.includes(t);
             const cls = isGroup ? 'tag--group' : undefined;
-            return <Tag key={i} className={cls} style={getTagStyle(t)}>{t}</Tag>;
+            return (
+              <ColorableTag
+                key={i}
+                tagName={t}
+                isGroup={isGroup}
+                className={cls}
+                style={getTagStyle(t)}
+                color={getTagColor(t)}
+                onOpenColorModal={setColorModalTag}
+              />
+            );
           })}
         </Space>
       }>
@@ -2740,11 +4051,11 @@ export default function Accounts() {
     ) : null;
 
     return (
-      <div style={{ 
-        display: 'flex', 
-        alignItems: 'center', 
-        overflow: 'hidden', 
-        whiteSpace: 'nowrap', 
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        overflow: 'hidden',
+        whiteSpace: 'nowrap',
         flexWrap: 'nowrap',
         maxWidth: '100%',
         minWidth: 0
@@ -2755,8 +4066,18 @@ export default function Accounts() {
               {head.length ? head.map((t, i) => {
                 const isGroup = groupTagsCache.includes(t);
                 const cls = isGroup ? 'tag--group' : undefined;
-                return <Tag key={i} className={cls} style={{ ...getTagStyle(t), marginRight: 4 }}>{t}</Tag>;
-              }) : <span className={"text-subtle"}>无标签</span>}
+                return (
+                  <ColorableTag
+                    key={i}
+                    tagName={t}
+                    isGroup={isGroup}
+                    className={cls}
+                    style={{ ...getTagStyle(t), marginRight: 4 }}
+                    color={getTagColor(t)}
+                    onOpenColorModal={setColorModalTag}
+                  />
+                );
+              }) : null}
               {more}
             </>
           ) :
@@ -2764,17 +4085,26 @@ export default function Accounts() {
               visibleTags.map((t, i) => {
                 const isGroup = groupTagsCache.includes(t);
                 const cls = isGroup ? 'tag--group' : undefined;
-                return <Tag key={i} className={cls} style={{ ...getTagStyle(t), marginRight: 4, marginBottom: 4 }}>{t}</Tag>;
-              }) :
-              <span className={"text-subtle"}>无标签</span>
+                return (
+                  <ColorableTag
+                    key={i}
+                    tagName={t}
+                    isGroup={isGroup}
+                    className={cls}
+                    style={{ ...getTagStyle(t), marginRight: 4, marginBottom: 4 }}
+                    color={getTagColor(t)}
+                    onOpenColorModal={setColorModalTag}
+                  />
+                );
+              }) : null
         }
         <Tooltip title="编辑标签">
-          <Button 
-            size="small" 
-            type="link" 
-            onClick={() => editTagsModalRef.current.show(id)}
-            style={{ 
-              padding: '2px 4px', 
+          <Button
+            size="small"
+            type="link"
+            onClick={() => openEditTagsForAccount(id)}
+            style={{
+              padding: '2px 4px',
               minWidth: 'auto',
               height: '20px',
               display: 'inline-flex',
@@ -2789,21 +4119,15 @@ export default function Accounts() {
             ⊕
           </Button>
         </Tooltip>
-        
+
       </div>
-    )
-  }, (prevProps, nextProps) => {
-
-    // 只比较关键属性，避免不必要的重新渲染
-    return prevProps.id === nextProps.id && 
-           prevProps.compact === nextProps.compact &&
-           JSON.stringify(prevProps.tags) === JSON.stringify(nextProps.tags);
-  });
+    );
+  };
 
 
 
-  
-  const isActionsMenuOpenRef = useRef(false);
+
+
 
   const OpenBrowserButton = useMemo(() => ({ id, groupName }: { id: number; groupName?: string }) => {
     return (
@@ -2813,26 +4137,113 @@ export default function Accounts() {
           onClick={async () => {
             // 读取分组默认链接，按账号标签匹配（忽略大小写/前后空格，过滤隐藏排序标签；自动补协议）
             let urlMap: Record<number, string> | undefined;
+            let currentGroup = '';
             try {
               const map = getGroupUrlMap();
               // 当前行分组优先，否则回退到当前选中的分组
-              const currentGroup = groupName || getSelectedGroup();
-              const ids = [id];
-              const built = buildUrlMapByGroup(ids, currentGroup, map);
+              currentGroup = groupName || getSelectedGroup();
+              const built = resolveOpeningUrls([id], currentGroup, map);
               urlMap = Object.keys(built).length ? built : undefined;
               // 未匹配到分组默认链接时，不再按标签回退，保持为空以打开默认空白页
-            } catch {}
+            } catch { }
             const notRegistered = await IPC.send('openBrowsersByIds', [id], urlMap || undefined);
             if (notRegistered.length) {
               msg.error("打开失败");
+            } else {
+              // 记录打开的分组名称和时间
+              const currentMeta = metaMap[id] || { tags: [], note: '' };
+              const groupName = currentGroup || '全部';
+              const now = Date.now();
+
+              // 更新分组的打开时间
+              const updatedTimeByGroup = {
+                ...(currentMeta.lastOpenTimeByGroup || {}),
+                [groupName]: now
+              };
+
+              // 更新运行中的分组列表
+              // 如果当前浏览器未打开（openMap[id]为false），说明是新的一次运行，重置列表
+              // 如果已打开，则追加当前分组
+              // 修正：如果最近一次运行时间在15秒内，也视为"已打开"（避免快速点击多个分组时，因openMap延迟导致列表重置）
+              const isBrowserOpen = !!openMap[id];
+              const allTimes = currentMeta.lastOpenTimeByGroup ? Object.values(currentMeta.lastOpenTimeByGroup) : [];
+              const maxPrevTime = allTimes.length ? Math.max(...allTimes) : 0;
+              const isRecentRun = (Date.now() - maxPrevTime) < 15000;
+
+              let newRunningGroups: string[] = [];
+
+              if (!isBrowserOpen && !isRecentRun) {
+                newRunningGroups = [groupName];
+              } else {
+                const oldGroups = currentMeta.runningGroups || [];
+                newRunningGroups = Array.from(new Set([...oldGroups, groupName]));
+              }
+
+              const error = await IPC.send('setAccountMeta', {
+                id,
+                tags: currentMeta.tags || [],
+                note: currentMeta.note || '',
+                lastOpenTimeByGroup: updatedTimeByGroup,
+                runningGroups: newRunningGroups
+              });
+
+              if (error) {
+                // console.error('保存分组信息失败:', error);
+              }
             }
             // 在分组模式下使用静默刷新，保持位置状态
             await silentRefreshOpenStates();
             setTimeout(silentRefreshOpenStates, 700);
+
+            // 刷新完成后再更新本地状态，确保不被覆盖
+            if (!notRegistered.length) {
+              const updateLocalState = () => {
+                // console.log('[DEBUG] 更新本地状态');
+                const groupName = currentGroup || '全部';
+                const now = Date.now();
+                const isBrowserOpen = !!openMap[id];
+
+                setMetaMap(prev => {
+                  const currentMeta = prev[id] || { tags: [], note: '' };
+                  const updatedTimeByGroup = {
+                    ...(currentMeta.lastOpenTimeByGroup || {}),
+                    [groupName]: now
+                  };
+
+                  const allTimes = currentMeta.lastOpenTimeByGroup ? Object.values(currentMeta.lastOpenTimeByGroup) : [];
+                  const maxPrevTime = allTimes.length ? Math.max(...allTimes) : 0;
+                  const isRecentRun = (Date.now() - maxPrevTime) < 15000;
+
+                  let newRunningGroups: string[] = [];
+                  if (!isBrowserOpen && !isRecentRun) {
+                    newRunningGroups = [groupName];
+                  } else {
+                    const oldGroups = currentMeta.runningGroups || [];
+                    newRunningGroups = Array.from(new Set([...oldGroups, groupName]));
+                  }
+
+                  return {
+                    ...prev,
+                    [id]: {
+                      ...currentMeta,
+                      lastOpenTimeByGroup: updatedTimeByGroup,
+                      runningGroups: newRunningGroups
+                    }
+                  };
+                });
+                // console.log('[DEBUG] 本地状态更新完成');
+              };
+
+              // 立即更新一次
+              updateLocalState();
+              // 在所有刷新完成后再更新一次，确保不被覆盖
+              setTimeout(updateLocalState, 1000);
+              setTimeout(updateLocalState, 2000);
+            }
           }}>开</Button>
       </Tooltip>
     )
-  }, [metaMap, viewMode]);
+  }, [metaMap, viewMode, openMap]);
 
   const CloseBrowserButton = useMemo(() => ({ id }: { id: number }) => {
     return (
@@ -2844,6 +4255,14 @@ export default function Accounts() {
           style={{ flexShrink: 0, minWidth: 'fit-content' }}
           onClick={async () => {
             await IPC.send('closeBrowsersByIds', [id]);
+            // 立即清空本地运行标记并更新打开状态，避免 UI 继续显示“运行中”
+            setOpenMap((prev) => prev[id] ? { ...prev, [id]: false } : prev);
+            setMetaMap((prev) => {
+              const current = prev[id];
+              if (!current) return prev;
+              if (!current.runningGroups || !current.runningGroups.length) return prev;
+              return { ...prev, [id]: { ...current, runningGroups: [] } };
+            });
             // 在分组模式下使用静默刷新，保持位置状态
             await silentRefreshOpenStates();
             setTimeout(() => {
@@ -2856,7 +4275,7 @@ export default function Accounts() {
 
   const RowActions = React.memo(function RowActions({ id }: { id: number }) {
     return (
-      <Space size={4}>
+      <Space size={2}>
         {ROW_RUN_ORDER.map((type) => {
           const config = RUN_CONFIG[type];
           return (
@@ -2864,15 +4283,14 @@ export default function Accounts() {
               <Button
                 size="small"
                 type="text"
-                className="btn-plain btn-char"
-                onMouseDown={(e) => { e.stopPropagation(); }}
+                className="btn-plain btn-char btn-compact"
+                style={{ minWidth: 24, padding: '0 2px', fontSize: 12, fontWeight: 500 }}
                 onClick={async (e) => {
                   e.stopPropagation();
                   await runAccountsByIDs(type, [id]);
                   await silentRefreshOpenStates();
                   setTimeout(silentRefreshOpenStates, 1200);
                 }}
-                style={{ minWidth: 28 }}
               >
                 {config.shortLabel}
               </Button>
@@ -2887,40 +4305,99 @@ export default function Accounts() {
 
   /* 列表组件 */
   // 卡片渲染（3 行）
-  function RenderRowCard(rec: AccountData) {
+  function RenderRowCard(rec: AccountData, columnVisibility: ColumnVisibility, selectedGroup: string) {
     const meta = metaMap[rec.id] || { tags: [], note: '' };
 
     return (
       <div style={{ padding: 0, lineHeight: 1.0 }}>
         <Flex align="center" justify="space-between" wrap={false} style={{ minHeight: 34 }}>
           <Space size={1} wrap={false} style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
-            <BaseInfo rec={rec} />
+            <BaseInfo rec={rec} columnVisibility={columnVisibility} />
           </Space>
           <div style={{ flexShrink: 0, minWidth: 'fit-content' }}>
             <CombinedStatusTag
               status={rec.status}
-              label={statusText[rec.status]}
+              label={getAccountStatusLabel(rec.status, rec.lastVerifiedTimestamp, rec.logs)}
+              logs={rec.logs}
+              lastVerifiedTimestamp={rec.lastVerifiedTimestamp}
               opened={!!openMap[rec.id]}
+              currentGroup={(rec as any).__rowKey ? String((rec as any).__rowKey).split('#')[1]?.trim() : selectedGroup}
+              lastOpenTimeByGroup={meta.lastOpenTimeByGroup}
+              runningGroups={meta.runningGroups}
+              showRunStatus={columnVisibility.openStatus}
+              showOpenStatus={columnVisibility.runStatus}
+              showLastRunTime={columnVisibility.lastRunTime}
             />
           </div>
         </Flex>
 
         <Flex align="center" justify="space-between" wrap={false} style={{ marginTop: 0, minHeight: 24 }}>
           <div style={{ flex: '1 1 auto', minWidth: 0, overflow: 'hidden', display: 'flex', alignItems: 'center' }}>
-            <Space size={0} wrap={false} style={{ overflow: 'hidden', flex: '1 1 auto', minWidth: 0 }}>
-              <EditTag id={rec.id} tags={meta.tags} />
+            <Space size={0} wrap={false} style={{ overflow: 'hidden', flex: '1 1 auto', minWidth: 0, marginLeft: 8 }}>
+              <EditTag id={rec.id} tags={meta.tags} columnVisibility={columnVisibility} _colorVersion={tagColorsVersion} />
             </Space>
-            <div style={{ flex: '1 1 auto', minWidth: 0, overflow: 'hidden' }}>
+            {columnVisibility.note && (
+              <div style={{ flex: '1 1 auto', minWidth: 0, overflow: 'hidden' }}>
+                <NativeNoteEditor
+                  id={rec.id}
+                  value={meta.note || ''}
+                  onEditingChange={handleNoteEditingChange}
+                  onSave={async (val) => {
+                    try {
+                      await IPC.send('setAccountMeta', {
+                        id: rec.id,
+                        tags: meta.tags || [],
+                        note: val
+                      });
+                      // 更新本地状态
+                      setMetaMap(prev => ({
+                        ...prev,
+                        [rec.id]: {
+                          ...prev[rec.id],
+                          note: val
+                        }
+                      }));
+                    } catch (error) {
+                      console.error('保存备注失败:', error);
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </div>
+          <Space size={0} wrap={false} style={{ flexShrink: 0, minWidth: 'fit-content', marginLeft: 8 }}>
+            {columnVisibility.openButton && <OpenBrowserButton id={rec.id} groupName={(rec as any).__rowKey ? String((rec as any).__rowKey).split('#')[1]?.trim() : undefined} />}
+            {columnVisibility.closeButton && <CloseBrowserButton id={rec.id} />}
+            {columnVisibility.menu && <RowActions id={rec.id} />}
+          </Space>
+        </Flex>
+      </div>
+    );
+  };
+
+  // 精简一行
+  function RenderRowCompact(rec: AccountData, columnVisibility: ColumnVisibility, selectedGroup: string) {
+    const meta = metaMap[rec.id] || { tags: [], note: '' };
+
+    return (
+      <div style={{ padding: 0 }}>
+        <Flex align="center" justify="space-between" wrap={false} style={{ minHeight: 32 }}>
+          <Space size={1} wrap={false} style={{ flex: '1 1 auto', minWidth: 0, alignItems: 'center', overflow: 'hidden' }}>
+            <BaseInfo rec={rec} columnVisibility={columnVisibility} />
+            <Space size={0} wrap={false} style={{ overflow: 'hidden', flex: '1 1 auto', minWidth: 0, marginLeft: 8 }}>
+              <EditTag id={rec.id} tags={meta.tags} compact={true} columnVisibility={columnVisibility} _colorVersion={tagColorsVersion} />
+            </Space>
+            {columnVisibility.note && (
               <NativeNoteEditor
                 id={rec.id}
                 value={meta.note || ''}
                 onEditingChange={handleNoteEditingChange}
                 onSave={async (val) => {
                   try {
-                    await IPC.send('setAccountMeta', { 
-                      id: rec.id, 
-                      tags: meta.tags || [], 
-                      note: val 
+                    await IPC.send('setAccountMeta', {
+                      id: rec.id,
+                      tags: meta.tags || [],
+                      note: val
                     });
                     // 更新本地状态
                     setMetaMap(prev => ({
@@ -2935,65 +4412,26 @@ export default function Accounts() {
                   }
                 }}
               />
-            </div>
-          </div>
-          <Space size={0} wrap={false} style={{ flexShrink: 0, minWidth: 'fit-content', marginLeft: 8 }}>
-            <OpenBrowserButton id={rec.id} groupName={(rec as any).__rowKey ? String((rec as any).__rowKey).split('#')[1] : undefined} />
-            <CloseBrowserButton id={rec.id} />
-            <RowActions id={rec.id} />
-          </Space>
-        </Flex>
-      </div>
-    );
-  };
-
-  // 精简一行
-  function RenderRowCompact(rec: AccountData) {
-    const meta = metaMap[rec.id] || { tags: [], note: '' };
-
-    return (
-      <div style={{ padding: 0 }}>
-        <Flex align="center" justify="space-between" wrap={false} style={{ minHeight: 32 }}>
-          <Space size={1} wrap={false} style={{ flex: '1 1 auto', minWidth: 0, alignItems: 'center', overflow: 'hidden' }}>
-            <BaseInfo rec={rec} />
-            <Space size={0} wrap={false} style={{ overflow: 'hidden', flex: '1 1 auto', minWidth: 0 }}>
-              <EditTag id={rec.id} tags={meta.tags} compact={true} />
-            </Space>
-            <NativeNoteEditor
-              id={rec.id}
-              value={meta.note || ''}
-              onEditingChange={handleNoteEditingChange}
-              onSave={async (val) => {
-                try {
-                  await IPC.send('setAccountMeta', { 
-                    id: rec.id, 
-                    tags: meta.tags || [], 
-                    note: val 
-                  });
-                  // 更新本地状态
-                  setMetaMap(prev => ({
-                    ...prev,
-                    [rec.id]: {
-                      ...prev[rec.id],
-                      note: val
-                    }
-                  }));
-                } catch (error) {
-                  console.error('保存备注失败:', error);
-                }
-              }}
-            />
+            )}
           </Space>
 
           <Space size={0} style={{ flexShrink: 0, minWidth: 'fit-content' }}>
             <CombinedStatusTag
               status={rec.status}
-              label={statusText[rec.status]}
+              label={getAccountStatusLabel(rec.status, rec.lastVerifiedTimestamp, rec.logs)}
+              logs={rec.logs}
+              lastVerifiedTimestamp={rec.lastVerifiedTimestamp}
               opened={!!openMap[rec.id]}
+              currentGroup={(rec as any).__rowKey ? String((rec as any).__rowKey).split('#')[1]?.trim() : selectedGroup}
+              lastOpenTimeByGroup={meta.lastOpenTimeByGroup}
+              runningGroups={meta.runningGroups}
+              showRunStatus={columnVisibility.openStatus}
+              showOpenStatus={columnVisibility.runStatus}
+              showLastRunTime={columnVisibility.lastRunTime}
             />
-            <OpenBrowserButton id={rec.id} groupName={(rec as any).__rowKey ? String((rec as any).__rowKey).split('#')[1] : undefined} />
-            <CloseBrowserButton id={rec.id} />
-            <RowActions id={rec.id} />
+            {columnVisibility.openButton && <OpenBrowserButton id={rec.id} groupName={(rec as any).__rowKey ? String((rec as any).__rowKey).split('#')[1]?.trim() : undefined} />}
+            {columnVisibility.closeButton && <CloseBrowserButton id={rec.id} />}
+            {columnVisibility.menu && <RowActions id={rec.id} />}
           </Space>
         </Flex>
       </div>
@@ -3002,54 +4440,56 @@ export default function Accounts() {
 
   // 使用函数的方式调用，识别为函数模板而不是组件，不然渲染的时候会识别为新组件造成图标重新挂载会闪烁
   const columns: ColumnsType<any> = [
-    { title: '账号', key: '__card', render: (_v, rec) => {
-      if (rec && rec.__group) {
-        const name = rec.name as string;
-        const isCol = !!rec.collapsed;
-        return (
-          <GroupHeader
-            name={name}
-            count={rec.count}
-            collapsed={isCol}
-            onToggleCollapse={(n, col) => { const next = { ...collapsed, [n]: !col }; saveCollapse(next); }}
-            onSelectAll={(n) => updateSelectionByGroup(n, (ids, prev) => [...prev, ...ids])}
-            onInvert={(n) =>
-              updateSelectionByGroup(n, (ids, prev) => {
-                const current = new Set(prev);
-                const keep = prev.filter((id) => !ids.includes(id));
-                const toggleAdd = ids.filter((id) => !current.has(id));
-                return [...keep, ...toggleAdd];
-              })
-            }
-            onClear={(n) =>
-              updateSelectionByGroup(n, (ids, prev) => prev.filter((id) => !ids.includes(id)))
-            }
-            onHeaderDrop={(from, to) => {
-              const arr = [...groupList];
-              const iFrom = arr.indexOf(from);
-              const iTo = arr.indexOf(to);
-              if (iFrom === -1 || iTo === -1) return;
-              arr.splice(iFrom, 1);
-              arr.splice(iTo, 0, from);
-              writeGroups(arr);
-            }}
-          />
-        );
+    {
+      title: '账号', key: '__card', render: (_v, rec) => {
+        if (rec && rec.__group) {
+          const name = rec.name as string;
+          const isCol = !!rec.collapsed;
+          return (
+            <GroupHeader
+              name={name}
+              count={rec.count}
+              collapsed={isCol}
+              onToggleCollapse={(n, col) => { const next = { ...collapsed, [n]: !col }; saveCollapse(next); }}
+              onSelectAll={(n) => updateSelectionByGroup(n, (ids, prev) => [...prev, ...ids])}
+              onInvert={(n) =>
+                updateSelectionByGroup(n, (ids, prev) => {
+                  const current = new Set(prev);
+                  const keep = prev.filter((id) => !ids.includes(id));
+                  const toggleAdd = ids.filter((id) => !current.has(id));
+                  return [...keep, ...toggleAdd];
+                })
+              }
+              onClear={(n) =>
+                updateSelectionByGroup(n, (ids, prev) => prev.filter((id) => !ids.includes(id)))
+              }
+              onHeaderDrop={(from, to) => {
+                const arr = [...groupList];
+                const iFrom = arr.indexOf(from);
+                const iTo = arr.indexOf(to);
+                if (iFrom === -1 || iTo === -1) return;
+                arr.splice(iFrom, 1);
+                arr.splice(iTo, 0, from);
+                writeGroups(arr);
+              }}
+            />
+          );
+        }
+        return (isCompact ? RenderRowCompact(rec as AccountData, columnVisibility, getSelectedGroup()) : RenderRowCard(rec as AccountData, columnVisibility, getSelectedGroup()));
       }
-      return (isCompact ? RenderRowCompact(rec as AccountData) : RenderRowCard(rec as AccountData));
-    } },
+    },
   ];
 
   const rowSelection: TableRowSelection<any> = {
     selectedRowKeys: (viewMode === 'group')
-      ? (function() {
-          const rows = groupedRows;
-          const map: Record<number, string[]> = {};
-          rows.forEach((r: any) => { if (!r.__group) { (map[r.id] ||= []).push(r.__rowKey || String(r.id)); } });
-          const out: Array<string|number> = [];
-          selectedRowKeys.map(Number).forEach(id => { (map[id] || []).forEach(k => out.push(k)); });
-          return out;
-        })()
+      ? (function () {
+        const rows = groupedRows;
+        const map: Record<number, string[]> = {};
+        rows.forEach((r: any) => { if (!r.__group) { (map[r.id] ||= []).push(r.__rowKey || String(r.id)); } });
+        const out: Array<string | number> = [];
+        selectedRowKeys.map(Number).forEach(id => { (map[id] || []).forEach(k => out.push(k)); });
+        return out;
+      })()
       : selectedRowKeys,
     onChange: (keys) => {
       if (viewMode === 'group') {
@@ -3062,9 +4502,25 @@ export default function Accounts() {
     columnWidth: 40,
   };
 
-  if (isLoading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 400 }}><Spin size="large" /></div>;
-  }
+  const getOpenGroupByCurrentLayout = useCallback((): string => {
+    // 新视图（table/detail）使用侧边栏分组；仅当选中的是 group:xxx 时才参与默认链接策略
+    if (layoutMode !== 'classic') {
+      try {
+        const raw = String(localStorage.getItem('__NV_SIDEBAR_GROUP__') || '').trim();
+        if (!raw.startsWith('group:')) return '';
+        const g = raw.slice('group:'.length).trim();
+        return g && g !== '全部' && g !== '未分组' && g !== '系统用户' ? g : '';
+      } catch {
+        return '';
+      }
+    }
+
+    // 经典视图沿用原有分组选择
+    return viewMode === 'group' ? getSelectedGroup() : '';
+  }, [layoutMode, viewMode]);
+
+  // NOTE: 不能在此处 early return，因为后续还有 useCallback hooks（React 规则：hooks 数量不能在渲染间变化）
+  // isLoading 的处理移至 JSX return 中条件渲染
 
   // === 批量选择操作 ===
   // 仅对“当前可见”的账号进行全选/反选
@@ -3100,14 +4556,14 @@ export default function Accounts() {
   const exportAllConfig = async () => {
     try {
       msg.loading('正在导出配置...', 0);
-      
+
       // 1. 获取账号数据
       const accountsData = data || [];
       const accountMeta = metaMap || {};
-      
+
       // 2. 获取设置数据
       const settingsData = settings || {};
-      
+
       // 3. 获取本地存储数据
       const localStorage_data = {
         __GROUP_TAGS__: localStorage.getItem('__GROUP_TAGS__'),
@@ -3115,11 +4571,11 @@ export default function Accounts() {
         __VIEW_MODE__: localStorage.getItem('__VIEW_MODE__'),
         __GROUP_COLLAPSE__: localStorage.getItem('__GROUP_COLLAPSE__')
       };
-      
+
       // 4. 获取书签数据
       const bookmarksResult = await IPC.send('getPresetBookmarks');
       const bookmarksData = bookmarksResult?.data || null;
-      
+
       // 5. 组装导出数据
       const exportData = {
         version: '1.0',
@@ -3132,56 +4588,56 @@ export default function Accounts() {
           bookmarks: bookmarksData
         }
       };
-      
+
       // 6. 生成文件并下载
       const jsonStr = JSON.stringify(exportData, null, 2);
       const blob = new Blob([jsonStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
-      
+
       const a = document.createElement('a');
       a.href = url;
-      a.download = `hedra-config-backup-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
+      a.download = `hedra - config - backup - ${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      
+
       msg.destroy();
       msg.success(`配置导出成功！包含 ${accountsData.length} 个账号`);
-      
+
     } catch (error: any) {
       msg.destroy();
-      msg.error(`导出失败: ${error?.message || String(error)}`);
+      msg.error(`导出失败: ${error?.message || String(error)} `);
     }
   };
 
   const importAllConfig = async (file: File) => {
     try {
       msg.loading('正在导入配置...', 0);
-      
+
       // 0. 记录导入前的状态
       console.log('导入前的分组:', localStorage.getItem('__GROUP_TAGS__'));
-      
+
       // 1. 读取文件内容
       const text = await file.text();
       const importData = JSON.parse(text);
-      
+
       console.log('导入的数据:', importData);
-      
+
       // 2. 验证数据格式
       if (!importData.data) {
         throw new Error('无效的配置文件格式');
       }
-      
+
       const { accounts, accountMeta, settings, localStorage: localStorageData, bookmarks } = importData.data;
-      
+
       // 3. 确认导入
       const confirmed = await new Promise((resolve) => {
         modal.confirm({
           title: '确认导入配置？',
           content: (
             <div>
-              <p>即将导入以下数据，<strong style={{color: 'var(--color-danger)'}}>当前数据将被覆盖</strong>：</p>
+              <p>即将导入以下数据，<strong style={{ color: 'var(--color-danger)' }}>当前数据将被覆盖</strong>：</p>
               <ul>
                 <li>账号数据: {accounts?.length || 0} 个账号</li>
                 <li>账号元数据: {Object.keys(accountMeta || {}).length} 个账号的标签和备注</li>
@@ -3190,14 +4646,14 @@ export default function Accounts() {
                 <li>书签数据: {bookmarks ? (() => {
                   try {
                     const count = bookmarks.roots?.bookmark_bar?.children?.filter((x: any) => x && x.type === 'url').length || 0;
-                    return `${count}个书签`;
+                    return `${count} 个书签`;
                   } catch {
                     return '包含';
                   }
                 })() : '不包含'}</li>
               </ul>
-              <p style={{color: 'var(--color-danger)', fontWeight: 'bold'}}>建议先备份当前配置！</p>
-              <p className={"text-primary"} style={{fontSize: '12px'}}>导入完成后，账号数据和对应的标签、备注都会自动恢复。</p>
+              <p style={{ color: 'var(--color-danger)', fontWeight: 'bold' }}>建议先备份当前配置！</p>
+              <p className={"text-primary"} style={{ fontSize: '12px' }}>导入完成后，账号数据和对应的标签、备注都会自动恢复。</p>
             </div>
           ),
           okText: '确认导入',
@@ -3207,21 +4663,21 @@ export default function Accounts() {
           onCancel: () => resolve(false),
         });
       });
-      
+
       if (!confirmed) {
         msg.destroy();
         return;
       }
-      
+
       // 4. 导入本地存储数据
       if (localStorageData) {
         Object.entries(localStorageData).forEach(([key, value]) => {
           if (value !== null && typeof value === 'string') {
             localStorage.setItem(key, value);
-            console.log(`导入本地存储: ${key} = ${value}`);
+            console.log(`导入本地存储: ${key} = ${value} `);
           }
         });
-        
+
         // 特别检查分组数据
         if (localStorageData.__GROUP_TAGS__) {
           try {
@@ -3232,7 +4688,7 @@ export default function Accounts() {
           }
         }
       }
-      
+
       // 5. 导入书签数据 (如果存在)
       if (bookmarks) {
         try {
@@ -3257,7 +4713,7 @@ export default function Accounts() {
           console.warn('书签导入失败:', error);
         }
       }
-      
+
       // 6. 导入账号数据 (如果存在且不为空)
       if (accounts && Array.isArray(accounts) && accounts.length > 0) {
         try {
@@ -3270,7 +4726,7 @@ export default function Accounts() {
               password: String(acc.password || '').trim(),
               twoFactorCode: String(acc.twoFactorCode || '').trim()
             }));
-          
+
           if (validAccounts.length > 0) {
             await window.db.Account.addAccounts(validAccounts);
             console.log(`成功导入 ${validAccounts.length} 个账号`);
@@ -3279,13 +4735,13 @@ export default function Accounts() {
           console.warn('账号数据导入失败:', error);
         }
       }
-      
+
       // 7. 导入账号元数据（通过邮箱匹配）
       if (accountMeta && typeof accountMeta === 'object' && accounts && Array.isArray(accounts)) {
         // 等待账号数据刷新
         await mutate();
         const currentAccounts = data || [];
-        
+
         // 创建邮箱到元数据的映射
         const emailToMeta: Record<string, any> = {};
         for (const [idStr, meta] of Object.entries(accountMeta)) {
@@ -3295,7 +4751,7 @@ export default function Accounts() {
             emailToMeta[oldAccount.email.toLowerCase()] = meta as { tags?: string[]; note?: string };
           }
         }
-        
+
         // 为当前账号设置元数据
         for (const account of currentAccounts) {
           const email = String(account.email || '').toLowerCase();
@@ -3304,40 +4760,40 @@ export default function Accounts() {
             try {
               await IPC.send('setAccountMeta', { id: account.id, tags: metaObj.tags, note: metaObj.note });
             } catch (error) {
-              console.warn(`账号${account.email}元数据导入失败:`, error);
+              console.warn(`账号${account.email} 元数据导入失败: `, error);
             }
           }
         }
       }
-      
+
       // 8. 刷新数据
       await mutate(); // 刷新账号数据
       await mutateSettings(); // 刷新设置数据
-      await refreshMeta(); // 刷新元数据
-      
+      await refreshMetaSafe(); // 刷新元数据
+
       // 9. 刷新页面状态
       setViewMode(localStorageData?.__VIEW_MODE__ || 'list');
       if (localStorageData?.__GROUP_COLLAPSE__) {
         try {
           setCollapsed(JSON.parse(localStorageData.__GROUP_COLLAPSE__));
-        } catch {}
+        } catch { }
       }
-      
+
       // 10. 强制触发分组重新加载
       if (localStorageData?.__GROUP_TAGS__) {
         try {
           // 触发组件重新渲染以显示分组
           setMetaMap(prev => ({ ...prev }));
-        } catch {}
+        } catch { }
       }
-      
+
       msg.destroy();
-      
+
       // 统计导入结果
       const importResults = [];
       if (accounts && Array.isArray(accounts) && accounts.length > 0) {
         const validCount = accounts.filter((acc: any) => acc && acc.email && acc.password && acc.email.includes('@')).length;
-        if (validCount > 0) importResults.push(`${validCount}个账号`);
+        if (validCount > 0) importResults.push(`${validCount} 个账号`);
       }
       if (localStorageData) {
         importResults.push('本地配置');
@@ -3346,9 +4802,9 @@ export default function Accounts() {
           try {
             const groups = JSON.parse(localStorageData.__GROUP_TAGS__);
             if (Array.isArray(groups) && groups.length > 0) {
-              importResults.push(`${groups.length}个分组`);
+              importResults.push(`${groups.length} 个分组`);
             }
-          } catch {}
+          } catch { }
         }
       }
       if (bookmarks) {
@@ -3357,21 +4813,21 @@ export default function Accounts() {
           if (bookmarks.roots && bookmarks.roots.bookmark_bar && bookmarks.roots.bookmark_bar.children) {
             bookmarkCount = bookmarks.roots.bookmark_bar.children.filter((x: any) => x && x.type === 'url').length;
           }
-          importResults.push(`${bookmarkCount}个书签`);
+          importResults.push(`${bookmarkCount} 个书签`);
         } catch {
           importResults.push('书签数据');
         }
       }
       if (accountMeta && Object.keys(accountMeta).length > 0) {
-        importResults.push(`${Object.keys(accountMeta).length}个账号的元数据`);
+        importResults.push(`${Object.keys(accountMeta).length} 个账号的元数据`);
       }
-      
-      const resultText = importResults.length > 0 
-        ? `已导入: ${importResults.join('、')}`
+
+      const resultText = importResults.length > 0
+        ? `已导入: ${importResults.join('、')} `
         : '配置导入完成';
-      
+
       msg.success(`${resultText}！页面将自动刷新`);
-      
+
       // 立即尝试刷新分组状态
       try {
         const currentGroups = readGroups();
@@ -3383,15 +4839,15 @@ export default function Accounts() {
       } catch (e) {
         console.warn('分组状态刷新失败:', e);
       }
-      
+
       // 延迟刷新页面以确保数据同步
       setTimeout(() => {
         window.location.reload();
       }, 1500);
-      
+
     } catch (error: any) {
       msg.destroy();
-      msg.error(`导入失败: ${error?.message || String(error)}`);
+      msg.error(`导入失败: ${error?.message || String(error)} `);
     }
   };
 
@@ -3408,12 +4864,511 @@ export default function Accounts() {
     input.click();
   };
 
+  const isSystemView = userType === 'system';
+  const newViewAllData = isSystemView ? systemAllData : (data || []);
+  const newViewSortedData = isSystemView ? systemSortedData : sortedData;
+  const newViewMetaMap = isSystemView ? (systemMetaMapForView as any) : metaMap;
+  const newViewOpenMap = isSystemView ? (systemOpenMapForView as any) : openMap;
+  const newViewExtensionMap = isSystemView ? sysExtensionMapView : extensionMap;
+  const newViewExtensionLoading = isSystemView ? sysExtensionLoadingView : extensionLoading;
+  const newViewHistoryMap = isSystemView ? {} : historyMap;
+  const newViewHistoryLoading = isSystemView ? {} : historyLoading;
+
+
+
+  const handleOpenByUserType = async (ids: any[]) => {
+    const currentGroup = getOpenGroupByCurrentLayout();
+    const groupUrlMap = getGroupUrlMap();
+
+    if (isSystemView) {
+      const dirs = (ids || []).map((id) => String(id)).filter(Boolean);
+      if (!dirs.length) return;
+      let urlMap: Record<string, string> | undefined;
+      
+      let activePresetUrl = '';
+      const activePresetIdVal = getActivePresetLinkId();
+      if (activePresetIdVal && activePresetIdVal !== '__FOLLOW_GROUP__') {
+        const presets = getPresetOpenLinks();
+        const activePreset = presets.find(p => p.id === activePresetIdVal);
+        if (activePreset && activePreset.url.trim()) {
+          activePresetUrl = activePreset.url.trim();
+        }
+      }
+
+      const rawUrl = activePresetUrl || String(groupUrlMap[currentGroup] || '').trim();
+      if (rawUrl) {
+        const normalized = /^(?:https?|chrome|chrome-extension):\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+        urlMap = {};
+        dirs.forEach((d) => { urlMap![d] = normalized; });
+      }
+      await IPC.send('openSystemProfiles', dirs, urlMap);
+      const st = await IPC.send('getSystemProfileOpenStates', dirs);
+      setSysStatesView((prev) => ({ ...prev, ...(st || {}) }));
+      return;
+    }
+    const accountIds = (ids || []).map((id) => Number(id)).filter((id) => Number.isFinite(id));
+    if (!accountIds.length) return;
+    const urlMap = resolveOpeningUrls(accountIds, currentGroup, groupUrlMap);
+    const notRegistered = await IPC.send('openBrowsersByIds', accountIds, urlMap);
+    if (notRegistered.length) msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
+    await silentRefreshOpenStates();
+    setTimeout(silentRefreshOpenStates, 800);
+  };
+
+  const handleCloseByUserType = async (ids: any[]) => {
+    if (isSystemView) {
+      const dirs = (ids || []).map((id) => String(id)).filter(Boolean);
+      if (!dirs.length) return;
+      await IPC.send('closeSystemProfiles', dirs);
+      const next: Record<string, boolean> = {};
+      dirs.forEach((d) => { next[d] = false; });
+      setSysStatesView((prev) => ({ ...prev, ...next }));
+      return;
+    }
+    const accountIds = (ids || []).map((id) => Number(id)).filter((id) => Number.isFinite(id));
+    if (!accountIds.length) return;
+    await IPC.send('closeBrowsersByIds', accountIds);
+    await silentRefreshOpenStates();
+    setTimeout(silentRefreshOpenStates, 700);
+  };
+
+  const handleBatchTagByUserType = async () => {
+    if (isSystemView) {
+      msg.info('系统账号批量标签编辑暂在经典分组面板里使用');
+      return;
+    }
+    if (!selectedRowKeys.length) return msg.warning('请先勾选账号');
+    await loadCandidateTags();
+    setBatchOpen(true);
+  };
+
+  const handleQuickGroupTargetChange = useCallback((group: string) => {
+    setQuickGroupTarget(group);
+    try {
+      if (group) localStorage.setItem(QUICK_GROUP_TARGET_STORAGE_KEY, group);
+      else localStorage.removeItem(QUICK_GROUP_TARGET_STORAGE_KEY);
+    } catch { }
+  }, []);
+
+  const getCurrentSidebarCustomGroup = useCallback(() => {
+    try {
+      const raw = String(localStorage.getItem('__NV_SIDEBAR_GROUP__') || '').trim();
+      if (!raw.startsWith('group:')) return '';
+      return raw.slice('group:'.length).trim();
+    } catch {
+      return '';
+    }
+  }, []);
+
+  const handleQuickAssignGroupByUserType = useCallback(async (idsOverride?: React.Key[]) => {
+    if (!quickGroupTarget) {
+      msg.warning('请先选择快捷分组');
+      return;
+    }
+
+    if (isSystemView) {
+      const directories = (idsOverride || selectedRowKeys).map(String).filter(Boolean);
+      if (!directories.length) {
+        msg.warning('请先勾选账号');
+        return;
+      }
+
+      for (const directory of directories) {
+        const meta = sysMetaView[directory] || { tags: [], note: '' };
+        const oldTags = Array.isArray(meta.tags) ? meta.tags : [];
+        const hiddenTags = oldTags.filter(isHiddenOrdTag);
+        const visibleTags = stripOrdTags(oldTags);
+        const nextTags = Array.from(new Set([...visibleTags, quickGroupTarget, ...hiddenTags]));
+        await IPC.send('setSystemProfileMeta', { directory, tags: nextTags, note: meta.note || '' });
+      }
+
+      setSysMetaView((prev) => {
+        const next = { ...prev };
+        directories.forEach((directory) => {
+          const meta = next[directory] || { tags: [], note: '' };
+          const oldTags = Array.isArray(meta.tags) ? meta.tags : [];
+          const hiddenTags = oldTags.filter(isHiddenOrdTag);
+          const visibleTags = stripOrdTags(oldTags);
+          next[directory] = {
+            ...meta,
+            tags: Array.from(new Set([...visibleTags, quickGroupTarget, ...hiddenTags])),
+          };
+        });
+        return next;
+      });
+      msg.success(`已将 ${directories.length} 个系统账号放入「${quickGroupTarget}」`);
+      return;
+    }
+
+    const accountIds = (idsOverride || selectedRowKeys).map(Number).filter((id) => Number.isFinite(id));
+    if (!accountIds.length) {
+      msg.warning('请先勾选账号');
+      return;
+    }
+
+    for (const id of accountIds) {
+      const meta = metaMap[id] || { tags: [], note: '' };
+      const oldTags = Array.isArray(meta.tags) ? meta.tags : [];
+      const hiddenTags = oldTags.filter(isHiddenOrdTag);
+      const visibleTags = stripOrdTags(oldTags);
+      const nextTags = Array.from(new Set([...visibleTags, quickGroupTarget, ...hiddenTags]));
+      const error = await IPC.send('setAccountMeta', { id, tags: nextTags, note: meta.note || '' });
+      if (error) {
+        msg.error(error);
+        return;
+      }
+      setMetaMap((prev) => ({
+        ...prev,
+        [id]: {
+          ...(prev[id] || { note: '' }),
+          tags: nextTags,
+        },
+      }));
+    }
+    msg.success(`已将 ${accountIds.length} 个账号放入「${quickGroupTarget}」`);
+  }, [quickGroupTarget, isSystemView, selectedRowKeys, sysMetaView, IPC, msg, metaMap, setMetaMap]);
+
+  const handleRemoveFromCurrentGroupByUserType = useCallback(async (idsOverride?: React.Key[], keepOnlyCurrent = false) => {
+    const currentGroup = getCurrentSidebarCustomGroup();
+    if (!currentGroup) {
+      msg.warning('请先在左侧分组区选中一个自定义分组');
+      return;
+    }
+
+    if (isSystemView) {
+      const directories = (idsOverride || selectedRowKeys).map(String).filter(Boolean);
+      if (!directories.length) {
+        msg.warning('请先勾选账号');
+        return;
+      }
+
+      for (const directory of directories) {
+        const meta = sysMetaView[directory] || { tags: [], note: '' };
+        const oldTags = Array.isArray(meta.tags) ? meta.tags : [];
+        const hiddenTags = oldTags.filter(isHiddenOrdTag);
+        const visibleTags = stripOrdTags(oldTags).filter((tag) => keepOnlyCurrent ? tag === currentGroup : tag !== currentGroup);
+        const nextTags = Array.from(new Set([...visibleTags, ...hiddenTags]));
+        await IPC.send('setSystemProfileMeta', { directory, tags: nextTags, note: meta.note || '' });
+      }
+
+      setSysMetaView((prev) => {
+        const next = { ...prev };
+        directories.forEach((directory) => {
+          const meta = next[directory] || { tags: [], note: '' };
+          const oldTags = Array.isArray(meta.tags) ? meta.tags : [];
+          const hiddenTags = oldTags.filter(isHiddenOrdTag);
+          const visibleTags = stripOrdTags(oldTags).filter((tag) => keepOnlyCurrent ? tag === currentGroup : tag !== currentGroup);
+          next[directory] = {
+            ...meta,
+            tags: Array.from(new Set([...visibleTags, ...hiddenTags])),
+          };
+        });
+        return next;
+      });
+      msg.success(`已将 ${directories.length} 个系统账号${keepOnlyCurrent ? `保留「${currentGroup}」，移除其他分组` : `从「${currentGroup}」移除`}`);
+      return;
+    }
+
+    const accountIds = (idsOverride || selectedRowKeys).map(Number).filter((id) => Number.isFinite(id));
+    if (!accountIds.length) {
+      msg.warning('请先勾选账号');
+      return;
+    }
+
+    for (const id of accountIds) {
+      const meta = metaMap[id] || { tags: [], note: '' };
+      const oldTags = Array.isArray(meta.tags) ? meta.tags : [];
+      const hiddenTags = oldTags.filter(isHiddenOrdTag);
+      const visibleTags = stripOrdTags(oldTags).filter((tag) => keepOnlyCurrent ? tag === currentGroup : tag !== currentGroup);
+      const nextTags = Array.from(new Set([...visibleTags, ...hiddenTags]));
+      const error = await IPC.send('setAccountMeta', { id, tags: nextTags, note: meta.note || '' });
+      if (error) {
+        msg.error(error);
+        return;
+      }
+      setMetaMap((prev) => ({
+        ...prev,
+        [id]: {
+          ...(prev[id] || { note: '' }),
+          tags: nextTags,
+        },
+      }));
+    }
+    msg.success(`已将 ${accountIds.length} 个账号${keepOnlyCurrent ? `保留「${currentGroup}」，移除其他分组` : `从「${currentGroup}」移除`}`);
+  }, [getCurrentSidebarCustomGroup, isSystemView, selectedRowKeys, sysMetaView, IPC, msg, metaMap, setMetaMap]);
+
+  const handleDeleteByUserType = () => {
+    if (isSystemView) {
+      msg.info('系统账号不支持此删除操作');
+      return;
+    }
+    handleDeleteSelected();
+  };
+
+  const handleRunByUserType = (type: string) => {
+    if (isSystemView) {
+      msg.info('系统账号不支持运行任务');
+      return;
+    }
+    handleRunClick(type as any);
+  };
+
+  const handleCheckLoginStatusByUserType = async (idsOverride?: number[]) => {
+    if (isSystemView) {
+      if (!idsOverride) msg.info('系统账号不支持离线状态检测');
+      return;
+    }
+    const ids = idsOverride || selectedRowKeys.map(Number).filter(id => Number.isFinite(id));
+    if (!ids.length) {
+      if (!idsOverride) msg.warning('请先勾选账号');
+      return;
+    }
+    if (!idsOverride) msg.loading({ content: '正在检测会话状态...', key: 'checkLogin' });
+    try {
+      const results = await IPC.send('checkLoginSessions', ids);
+      const loggedInCount = results.filter((r: any) => r.status === 'logged_in').length;
+      const expiredCount = results.filter((r: any) => r.status === 'expired').length;
+      if (!idsOverride) {
+        msg.success({
+          content: `检测完成: 已登录 ${loggedInCount}, 已过期 ${expiredCount}, 无会话 ${results.length - loggedInCount - expiredCount}`,
+          key: 'checkLogin',
+          duration: 8
+        });
+      }
+      
+      // 更新内存中的状态
+      setLoginStatusMap(prev => {
+        const next = { ...prev };
+        for (const res of results) {
+          next[res.id] = { status: res.status, label: res.label };
+        }
+        return next;
+      });
+    } catch (e: any) {
+      if (!idsOverride) msg.error({ content: '检测失败: ' + e.message, key: 'checkLogin' });
+    }
+  };
+
+
+
+  const handleSaveNoteByUserType = async (id: any, note: string) => {
+    if (isSystemView) {
+      const directory = String(id);
+      const tags = sysMetaView[directory]?.tags || [];
+      await IPC.send('setSystemProfileMeta', { directory, tags, note });
+      setSysMetaView((prev) => ({ ...prev, [directory]: { ...(prev[directory] || { tags: [] }), note } }));
+      return;
+    }
+    const meta = metaMap[id] || { tags: [], note: '' };
+    await IPC.send('setAccountMeta', { id, tags: meta.tags || [], note });
+    setMetaMap((prev: any) => ({ ...prev, [id]: { ...prev[id], note } }));
+  };
+
+  const handleSaveBadgesByUserType = async (id: any, badges: string[]) => {
+    if (isSystemView) {
+      const directory = String(id);
+      const prev = sysMetaView[directory] || { tags: [], note: '' };
+      await IPC.send('setSystemProfileMeta', { directory, tags: prev.tags, note: prev.note, badges });
+      setSysMetaView((p) => ({ ...p, [directory]: { ...p[directory], badges } }));
+      return;
+    }
+    const meta = metaMap[id] || { tags: [], note: '' };
+    await IPC.send('setAccountMeta', { id, tags: meta.tags || [], note: meta.note || '', badges });
+    setMetaMap((prev: any) => ({ ...prev, [id]: { ...prev[id], badges } }));
+  };
+
+  const handleUpdateSidebarGroup = async (oldName: string, newName?: string) => {
+    if (newName === oldName) return;
+    const replaceTags = (tags: string[] = []) => Array.from(new Set(
+      tags.flatMap(tag => tag === oldName ? (newName ? [newName] : []) : [tag])
+    ));
+    const accountUpdates = Object.entries(metaMap).filter(([, meta]) => meta.tags?.includes(oldName));
+    const systemUpdates = Object.entries(sysMetaView).filter(([, meta]) => meta.tags?.includes(oldName));
+    for (const [id, meta] of accountUpdates) {
+      const tags = replaceTags(meta.tags);
+      await IPC.send('setAccountMeta', { id: Number(id), tags });
+      setMetaMap(prev => ({ ...prev, [id]: { ...prev[id], tags } }));
+    }
+    for (const [directory, meta] of systemUpdates) {
+      const tags = replaceTags(meta.tags);
+      await IPC.send('setSystemProfileMeta', { directory, tags, note: meta.note || '' });
+      setSysMetaView(prev => ({ ...prev, [directory]: { ...prev[directory], tags } }));
+    }
+    writeGroups(groupList.flatMap(group => group === oldName ? (newName ? [newName] : []) : [group]));
+    if (quickGroupTarget === oldName) handleQuickGroupTargetChange(newName || '');
+  };
+
+  const handleSaveThumbnailsByUserType = async (id: any, thumbnails: Array<{ id: string; data: string; label?: string }>) => {
+    if (isSystemView) {
+      const directory = String(id);
+      const prev = sysMetaView[directory] || { tags: [], note: '' };
+      await IPC.send('setSystemProfileMeta', { directory, tags: prev.tags, note: prev.note, thumbnails });
+      setSysMetaView((p) => ({ ...p, [directory]: { ...p[directory], thumbnails } }));
+      return;
+    }
+    const meta = metaMap[id] || { tags: [], note: '' };
+    await IPC.send('setAccountMeta', { id, tags: meta.tags || [], note: meta.note || '', thumbnails });
+    setMetaMap((prev: any) => ({ ...prev, [id]: { ...prev[id], thumbnails } }));
+  };
+
+  const handleEditTagsByUserType = (id: React.Key) => {
+    if (isSystemView) {
+      const directory = String(id);
+      const tags = sysMetaView[directory]?.tags || [];
+      openEditTagsForSystem(directory, tags);
+      return;
+    }
+    const accountId = Number(id);
+    if (!Number.isFinite(accountId)) return;
+    openEditTagsForAccount(accountId);
+  };
+
+  const handleSelectAllByUserType = () => {
+    if (isSystemView) {
+      setSelectedRowKeys(newViewSortedData.map((d: any) => String(d.id)));
+      return;
+    }
+    onSelectAll();
+  };
+
+  const handleInvertByUserType = () => {
+    if (isSystemView) {
+      const all = newViewSortedData.map((d: any) => String(d.id));
+      setSelectedRowKeys((prev: React.Key[]) => {
+        const cur = new Set(prev.map(String));
+        all.forEach((id) => {
+          if (cur.has(id)) cur.delete(id);
+          else cur.add(id);
+        });
+        return Array.from(cur);
+      });
+      return;
+    }
+    onInvert();
+  };
+
+  const handleClearByUserType = () => {
+    if (isSystemView) {
+      setSelectedRowKeys([]);
+      return;
+    }
+    onClear();
+  };
+
+  const thumbSize = Math.max(16, Math.floor(rowHeight * 0.7) - 3);
+  const avatarSize = Math.max(20, Math.floor(rowHeight * 0.8) - 4);
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100%',
+        padding: '6px',
+        ['--row-height-compact' as any]: `${rowHeight}px`,
+        ['--row-height-regular' as any]: `${rowHeight}px`,
+        ['--thumb-size' as any]: `${thumbSize}px`,
+        ['--avatar-size' as any]: `${avatarSize}px`
+      }}
+    >
+      {isLoading && (
+        <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 400 }}><Spin size="large" /></div>
+      )}
+      <div style={{ display: isLoading ? 'none' : 'contents' }}>
       {msgHolder}
       {modalHolder}
+      <CopyExtensionsModal
+        open={copyExtensionsOpen}
+        onCancel={() => setCopyExtensionsOpen(false)}
+        targetIds={selectedRowKeys.map(Number)}
+        data={data || []}
+      />
 
-      <EditTagsModal ref={editTagsModalRef} />
+      {/* 全局浏览历史弹窗 */}
+      <BrowserHistoryModal
+        email={historyModalEmail}
+        onClose={() => setHistoryModalEmail(null)}
+      />
+      {/* 标签颜色设置弹窗 */}
+      <TagColorModal
+        tagName={colorModalTag}
+        currentColor={colorModalTag ? getTagColor(colorModalTag) : ''}
+        onClose={() => setColorModalTag(null)}
+        onColorChange={saveTagColor}
+      />
+      <UsageHistoryPanel
+        visible={usageHistoryOpen}
+        onClose={() => setUsageHistoryOpen(false)}
+        accounts={(data || []).map((a: any) => ({ id: a.id, email: a.email }))}
+      />
+      <PresetLinksModal
+        open={presetModalOpen}
+        onClose={() => setPresetModalOpen(false)}
+        presetLinks={presetLinks}
+        onPresetLinksChange={setPresetLinks}
+        appMessage={appMessage}
+      />
+
+      <Modal
+        open={editTagsOpen}
+        title='编辑标签'
+        okText={delMode ? '删除' : '保存'}
+        cancelText='取消'
+        width={760}
+        styles={{ body: { maxHeight: 480, overflow: 'auto' } }}
+        onOk={handleSaveTags}
+        onCancel={closeEditTags}
+      >
+        <Space align="center" style={{ marginBottom: 8 }}>
+          <span style={{ color: 'var(--color-danger)' }}>删除模式：</span>
+          <Switch checked={delMode} onChange={v => { setDelMode(!!v); setRmPick([]); }} />
+        </Space>
+        {delMode ? (
+          <div style={{ maxHeight: 360, overflow: 'auto' }}>
+            <Checkbox.Group value={rmPick} onChange={(vals) => setRmPick(vals as string[])} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {(isSystemTagMode
+                ? (editingTags || [])
+                : stripOrdTags(metaMap[editTagsForId || -1]?.tags || [])
+              ).map((t: string) => <Checkbox key={'rm_' + t} value={t}>{t}</Checkbox>)}
+            </Checkbox.Group>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: 12 }}>
+            <div style={{ flex: 1, minWidth: 220 }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>书签标签</div>
+              <div style={{ maxHeight: 320, overflow: 'auto' }}>
+                <Checkbox.Group
+                  value={editingTags.filter(t => tagListBk.includes(t))}
+                  onChange={(vals: any) => {
+                    const fromBk = (vals || []) as string[];
+                    const keepGrp = editingTags.filter(t => tagListGrp.includes(t));
+                    setEditingTags(Array.from(new Set([...fromBk, ...keepGrp])));
+                  }}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                >
+                  {tagListBk.length ? tagListBk.map(tag => <Checkbox key={'bk_' + tag} value={tag}>{tag}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
+                </Checkbox.Group>
+              </div>
+            </div>
+            <div style={{ flex: 1, minWidth: 220 }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>分组标签</div>
+              <div style={{ maxHeight: 320, overflow: 'auto' }}>
+                <Checkbox.Group
+                  value={editingTags.filter(t => tagListGrp.includes(t))}
+                  onChange={(vals: any) => {
+                    const fromGrp = (vals || []) as string[];
+                    const keepBk = editingTags.filter(t => tagListBk.includes(t));
+                    setEditingTags(Array.from(new Set([...fromGrp, ...keepBk])));
+                  }}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                >
+                  {tagListGrp.length ? tagListGrp.map(tag => <Checkbox key={'grp_' + tag} value={tag}>{tag}</Checkbox>) : <span className={"text-primary"}>（空）</span>}
+                </Checkbox.Group>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
       {/* 批量编辑标签弹窗 */}
       <Modal
         open={batchOpen}
@@ -3474,7 +5429,7 @@ export default function Accounts() {
             <div style={{ maxHeight: 360, overflow: 'auto' }}>
               <div style={{ fontWeight: 600, marginBottom: 6 }}>可删除的标签</div>
               <Checkbox.Group value={batchRmPick} onChange={(vals) => setBatchRmPick(vals as string[])} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {selectedRemovableTags.length ? selectedRemovableTags.map(t => <Checkbox key={'rm_'+t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（当前选择无可删除标签）</span>}
+                {selectedRemovableTags.length ? selectedRemovableTags.map(t => <Checkbox key={'rm_' + t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（当前选择无可删除标签）</span>}
               </Checkbox.Group>
             </div>
           ) : (
@@ -3491,7 +5446,7 @@ export default function Accounts() {
                     }}
                     style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
                   >
-                    {candidateBk.length ? candidateBk.map(t => <Checkbox key={'bk_'+t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
+                    {candidateBk.length ? candidateBk.map(t => <Checkbox key={'bk_' + t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
                   </Checkbox.Group>
                 </div>
               </div>
@@ -3507,7 +5462,7 @@ export default function Accounts() {
                     }}
                     style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
                   >
-                    {candidateGrp.length ? candidateGrp.map(t => <Checkbox key={'grp_'+t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
+                    {candidateGrp.length ? candidateGrp.map(t => <Checkbox key={'grp_' + t} value={t}>{t}</Checkbox>) : <span className={"text-subtle"}>（空）</span>}
                   </Checkbox.Group>
                 </div>
               </div>
@@ -3518,289 +5473,825 @@ export default function Accounts() {
 
       {/* 系统用户：批量编辑标签（已移至 GroupSplitLayoutInner 内部以使用其作用域变量） */}
 
-      {/* 顶部工具栏 */}
-      <Flex justify="space-between" align="center" style={{ marginBottom: 8 }}>
-        <div style={{ width: '100%' }}>
-          <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            {/* 第1行 */}
-            <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
-              <Space wrap>
-                {/* 按钮类 */}
-                <AddAccountsModal />
-                
-                <Popover
-                trigger="click"
-                content={
-                  <div style={{ maxHeight: 320, overflow: 'auto', padding: 6 }}>
-                    <Checkbox.Group
-                      value={tagFilter}
-                      onChange={(vals) => setTagFilter(vals as string[])}
-                      style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                    >
-                      {allTags.map(t => <Checkbox key={t} value={t}>{t}</Checkbox>)}
-                    </Checkbox.Group>
-                    <Divider />
-                    <Space wrap>
-                      <span className={"text-muted"}>匹配方式：</span>
-                      <Switch checked={tagMode === 'all'} onChange={(v) => setTagMode(v ? 'all' : 'any')} />
-                      <span>{tagMode === 'all' ? '全部匹配' : '任意匹配'}</span>
-                      <Button size="small" onClick={() => setTagFilter([])}>清空</Button>
-                      <Button size="small" onClick={() => setTagFilter(allTags.slice(0, 400))}>全选</Button>
-                    </Space>
-                  </div>
-                }
-              >
-                <Button>筛选{tagFilter.length ? `（${tagFilter.length}）` : ''}</Button>
-                </Popover>
-                <Button type="link" onClick={() => setTagFilter([])}>清空筛选</Button>
-                <Divider type="vertical" />
-                <Button 
-                  icon={<Icon icon="mdi:export" />} 
-                  onClick={exportAllConfig}
-                  type="default"
-                  size="small"
-                >
-                  导出配置
-                </Button>
-                <Button 
-                  icon={<Icon icon="mdi:import" />} 
-                  onClick={handleImportFile}
-                  type="default"
-                  size="small"
-                >
-                  导入配置
-                </Button>
-                <Button
-                  size="small"
-                  disabled={!hasSelection}
-                  onClick={async () => {
-                    const ids = selectedRowKeys.map(Number);
-                    if (!ids.length) return msg.warning('请先勾选账号');
-                    const r: any = await IPC.send('applyBookmarksToIds', ids);
-                    if (r?.ok) msg.success(`书签下发：成功 ${r.updated || 0}/${r.total || ids.length}` + (r.locked?.length ? `，锁定 ${r.locked.length}` : ''));
-                    else msg.error(r?.error || '下发失败');
-                  }}
-                >
-                  批量下发书签
-                </Button>
-                <Button
-                  size="small"
-                  disabled={!hasSelection}
-                  onClick={async () => {
-                    const ids = selectedRowKeys.map(Number);
-                    if (!ids.length) return msg.warning('请先勾选账号');
-                    await loadCandidateTags();
-                    setBatchOpen(true);
-                  }}
-                >
-                  批量编辑标签
-                </Button>
-              </Space>
-              <Space wrap align="center">
-                <Space>
-                  <span>运行开关：</span>
-                  <Switch checked={settings?.runFlag} onChange={(checked) => { window.db.Settings.updateRunFlag(checked).then(() => mutateSettings()); }} />
-                </Space>
-                <Search placeholder="搜索邮箱/状态/信息/标签/备注" allowClear enterButton prefix={<SearchOutlined />}
-                  onSearch={(v) => setSearchText(v)} onChange={(e) => setSearchText(e.target.value)}
-                  style={{ width: 360 }} />
-              </Space>
-            </Space>
+      {/* ===== 顶级分组管理 Modal（table / detail 模式使用） ===== */}
+      {layoutMode !== 'classic' && (
+        <TopLevelGroupModal
+          open={quickGroupModalOpen}
+          onClose={() => setQuickGroupModalOpen(false)}
+          groupList={groupList}
+          writeGroups={writeGroups}
+          readGroups={readGroups}
+          appMessage={appMessage}
+        />
+      )}
 
-            {/* 第2行 */}
-            <Space wrap size="small" align="center">
-              <Space size="small">
-                <Button onClick={onSelectAll}>全选</Button>
-                <Button onClick={onInvert}>反选</Button>
-                <Button onClick={onClear}>清空选择</Button>
-                <Button danger type="text" onClick={handleDeleteSelected}>删除所选</Button>
-                <Button type="primary" onClick={copySelectedTSV}>复制选中数据</Button>
-              </Space>
-              <Divider type="vertical" style={{ height: 24 }} />
-              <Space size="small">
-                <Button
-                  icon={<Icon icon="mdi:window-open" />}
-                  disabled={!hasSelection}
-                  onClick={async () => {
-                    const ids = selectedRowKeys.map(Number);
-                    if (!ids.length) return msg.warning('请先勾选账号');
-                    const map = getGroupUrlMap();
-                    const currentGroup = viewMode === 'group' ? getSelectedGroup() : '';
-                    const urlMap = buildUrlMapByGroup(ids, currentGroup, map);
-                    
-                    const notRegistered = await IPC.send('openBrowsersByIds', ids, urlMap);
-                    if (notRegistered.length) msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
-                    await silentRefreshOpenStates();
-                    setTimeout(() => { silentRefreshOpenStates(); }, 800);
-                  }}
-                >
-                  打开选中
-                </Button>
-                {userType === 'auto' && (
-                  <Button
-                    icon={<Icon icon="mdi:window-close" />}
-                    danger
-                    disabled={!hasSelection}
-                    onClick={async () => {
-                      const ids = selectedRowKeys.map(Number);
-                      if (!ids.length) return msg.warning('请先勾选账号');
-                      await IPC.send('closeBrowsersByIds', ids);
-                      await silentRefreshOpenStates();
-                      setTimeout(() => { silentRefreshOpenStates(); }, 700);
-                    }}
-                  >
-                    关闭选中
-                  </Button>
-                )}
-              </Space>
-              <Divider type="vertical" style={{ height: 32 }} />
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 12,
-                  padding: '6px 12px',
-                  borderRadius: 10,
-                  border: '1px solid rgba(64, 120, 255, 0.25)',
-                  background: 'rgba(64, 120, 255, 0.08)',
-                }}
-              >
-                <Icon icon="mdi:play-circle-outline" width={26} height={26} style={{ color: 'var(--color-primary)' }} />
-                <Tooltip title="选择账号后点击对应任务">
-                  <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>批量注册</span>
-                </Tooltip>
-                <Space size={8} wrap>
-                  {ROW_RUN_ORDER.map((type) => {
-                    const config = RUN_CONFIG[type];
-                    return (
-                      <Tooltip key={type} title={config.tooltip}>
+      {/* ===== 新UI视图（完整替换） ===== */}
+      {layoutMode === 'table' && (
+        <AccountTableView
+          allData={newViewAllData}
+          sortedData={newViewSortedData}
+          metaMap={newViewMetaMap}
+          setMetaMap={setMetaMap}
+          openMap={newViewOpenMap}
+          selectedRowKeys={selectedRowKeys}
+          setSelectedRowKeys={setSelectedRowKeys}
+          groupList={groupList}
+          rowHeight={rowHeight}
+          onRowHeightChange={handleRowHeightChange}
+          bookmarkTags={candidateBk}
+          tagFilter={tagFilter}
+          setTagFilter={setTagFilter}
+          onCopy={(text, label) => { IPC.send('writeToClipboard', text); msg.success(`${label}已复制`); }}
+          onOpenBrowser={handleOpenByUserType as any}
+          onCloseBrowser={handleCloseByUserType as any}
+          onRun={handleRunByUserType}
+          onDelete={handleDeleteByUserType}
+          onBatchTag={handleBatchTagByUserType}
+          onSaveNote={handleSaveNoteByUserType as any}
+          onEditTags={handleEditTagsByUserType}
+          onSelectAll={handleSelectAllByUserType}
+          onInvert={handleInvertByUserType}
+          onClear={handleClearByUserType}
+          handleNoteEditingChange={handleNoteEditingChange}
+          runConfig={RUN_CONFIG}
+          runOrder={ROW_RUN_ORDER}
+          runFlag={isSystemView ? false : !!settings?.runFlag}
+          onRunFlagChange={(checked) => {
+            if (isSystemView) {
+              msg.info('系统账号不支持运行开关');
+              return;
+            }
+            window.db.Settings.updateRunFlag(checked).then(() => mutateSettings());
+          }}
+          searchText={searchText}
+          onSearchTextChange={setSearchText}
+          onSearch={handleSearch}
+          layoutMode={layoutMode}
+          onLayoutModeChange={(m) => setLayoutMode(m as any)}
+          accountType={userType}
+          onAccountTypeChange={setUserType}
+          addAccountModal={<AddAccountsModal />}
+          onManageGroups={() => setQuickGroupModalOpen(true)}
+          onReorderGroups={writeGroups}
+          onUpdateGroup={handleUpdateSidebarGroup}
+          quickGroupTarget={quickGroupTarget}
+          onQuickGroupTargetChange={handleQuickGroupTargetChange}
+          onQuickAssignGroup={handleQuickAssignGroupByUserType}
+          onRemoveFromCurrentGroup={handleRemoveFromCurrentGroupByUserType}
+          columnVisibility={columnVisibility}
+          toggleColumnVisibility={toggleColumnVisibility}
+          tagColors={tagColors}
+          onSetColorTag={setColorModalTag}
+          extensionMap={newViewExtensionMap as any}
+          extensionsCollapsed={extensionsCollapsed}
+          extensionLoading={newViewExtensionLoading as any}
+          historyMap={newViewHistoryMap as any}
+          historyLoading={newViewHistoryLoading as any}
+          onShowHistory={(email) => { if (!isSystemView) setHistoryModalEmail(email); }}
+          IPC={IPC}
+          msg={msg}
+          onSaveBadges={handleSaveBadgesByUserType}
+          onSaveThumbnails={handleSaveThumbnailsByUserType}
+
+          onCopyExtensions={() => { if (!selectedRowKeys.length) return msg.warning('请先勾选账号'); setCopyExtensionsOpen(true); }}
+          onUsageHistory={() => setUsageHistoryOpen(true)}
+          onCopySelectedTSV={copySelectedTSV}
+          onClearAllNotes={() => {
+            modal.confirm({
+              title: '确认清空所有备注？',
+              content: '此操作将清空所有账号的备注信息，不可恢复！',
+              okText: '确认清空',
+              okType: 'danger',
+              cancelText: '取消',
+              onOk: async () => {
+                try {
+                  const allIds = Object.keys(metaMap).map(Number);
+                  for (const id of allIds) {
+                    const meta = metaMap[id];
+                    if (meta?.note) {
+                      await IPC.send('setAccountMeta', { id, tags: meta.tags, note: '' });
+                    }
+                  }
+                  setMetaMap(prev => {
+                    const newMap = { ...prev };
+                    for (const id of allIds) {
+                      if (newMap[id]) newMap[id] = { ...newMap[id], note: '' };
+                    }
+                    return newMap;
+                  });
+                  msg.success('已清空所有备注');
+                } catch (e) {
+                  msg.error('清空失败: ' + String(e));
+                }
+              }
+            });
+          }}
+          onExportConfig={exportAllConfig}
+          onImportConfig={handleImportFile}
+          onCheckLoginStatus={handleCheckLoginStatusByUserType}
+          loginStatusMap={loginStatusMap}
+          onStopTasks={async () => {
+            const ids = selectedRowKeys.map(Number).filter(id => Number.isFinite(id));
+            if (!ids.length) { msg.warning('请先勾选账号'); return; }
+            try {
+              msg.loading({ content: '正在停止任务...', key: 'stopTasks' });
+              await IPC.send('stopRunningTasks', ids);
+              msg.success({ content: `已停止 ${ids.length} 个账号的运行任务`, key: 'stopTasks' });
+              await mutate();
+              setTimeout(() => { silentRefreshOpenStates(); }, 600);
+            } catch (e: any) {
+              msg.error({ content: '停止失败: ' + e.message, key: 'stopTasks' });
+            }
+          }}
+          onResetStatus={async () => {
+            const ids = selectedRowKeys.map(Number).filter(id => Number.isFinite(id));
+            if (!ids.length) { msg.warning('请先勾选账号'); return; }
+            try {
+              msg.loading({ content: '正在重置状态...', key: 'resetStatus' });
+              await IPC.send('resetAccountStatus', ids);
+              msg.success({ content: `已重置 ${ids.length} 个账号的状态`, key: 'resetStatus' });
+              await mutate();
+            } catch (e: any) {
+              msg.error({ content: '重置失败: ' + e.message, key: 'resetStatus' });
+            }
+          }}
+          activePresetId={activePresetId}
+          onActivePresetIdChange={(val) => {
+            setActivePresetId(val);
+            setActivePresetLinkId(val);
+          }}
+          presetLinks={presetLinks}
+          setPresetModalOpen={setPresetModalOpen}
+          sortField={colSortField}
+          sortOrder={colSortOrder}
+          onSortChange={handleSortChange}
+          onVisibleAccountsChange={isSystemView ? loadVisibleSystemAccountData : loadVisibleAccountData}
+          onLoadExtensionsFor={isSystemView ? loadExtensionsForSystem : loadExtensionsForAuto}
+        />
+      )}
+      {layoutMode === 'detail' && (
+        <AccountDetailView
+          allData={newViewAllData}
+          sortedData={newViewSortedData}
+          metaMap={newViewMetaMap}
+          setMetaMap={setMetaMap}
+          openMap={newViewOpenMap}
+          selectedRowKeys={selectedRowKeys}
+          setSelectedRowKeys={setSelectedRowKeys}
+          groupList={groupList}
+          bookmarkTags={candidateBk}
+          tagFilter={tagFilter}
+          setTagFilter={setTagFilter}
+          onCopy={(text, label) => { IPC.send('writeToClipboard', text); msg.success(`${label}已复制`); }}
+          onOpenBrowser={handleOpenByUserType as any}
+          onCloseBrowser={handleCloseByUserType as any}
+          onRun={handleRunByUserType}
+          onDelete={handleDeleteByUserType}
+          onBatchTag={handleBatchTagByUserType}
+          onSaveNote={handleSaveNoteByUserType as any}
+          onEditTags={handleEditTagsByUserType}
+          onSaveBadges={handleSaveBadgesByUserType}
+          onSaveThumbnails={handleSaveThumbnailsByUserType}
+          runConfig={RUN_CONFIG}
+          runOrder={ROW_RUN_ORDER}
+          runFlag={isSystemView ? false : !!settings?.runFlag}
+          onRunFlagChange={(checked) => {
+            if (isSystemView) {
+              msg.info('系统账号不支持运行开关');
+              return;
+            }
+            window.db.Settings.updateRunFlag(checked).then(() => mutateSettings());
+          }}
+          searchText={searchText}
+          onSearchTextChange={setSearchText}
+          onSearch={handleSearch}
+          layoutMode={layoutMode}
+          onLayoutModeChange={(m) => setLayoutMode(m as any)}
+          accountType={userType}
+          onAccountTypeChange={setUserType}
+          addAccountModal={<AddAccountsModal />}
+          onManageGroups={() => setQuickGroupModalOpen(true)}
+          onReorderGroups={writeGroups}
+          onUpdateGroup={handleUpdateSidebarGroup}
+          quickGroupTarget={quickGroupTarget}
+          onQuickGroupTargetChange={handleQuickGroupTargetChange}
+          onQuickAssignGroup={handleQuickAssignGroupByUserType}
+          onRemoveFromCurrentGroup={handleRemoveFromCurrentGroupByUserType}
+          historyMap={newViewHistoryMap as any}
+          tagColors={tagColors}
+          onSetColorTag={setColorModalTag}
+           IPC={IPC}
+          msg={msg}
+          extensionMap={newViewExtensionMap as any}
+          extensionsCollapsed={extensionsCollapsed}
+          extensionLoading={newViewExtensionLoading as any}
+          historyLoading={newViewHistoryLoading as any}
+          onShowHistory={(email) => { if (!isSystemView) setHistoryModalEmail(email); }}
+          onVisibleAccountsChange={isSystemView ? loadVisibleSystemAccountData : loadVisibleAccountData}
+
+          onCopyExtensions={() => { if (!selectedRowKeys.length) return msg.warning('请先勾选账号'); setCopyExtensionsOpen(true); }}
+          onUsageHistory={() => setUsageHistoryOpen(true)}
+          onCopySelectedTSV={copySelectedTSV}
+          onClearAllNotes={() => {
+            modal.confirm({
+              title: '确认清空所有备注？',
+              content: '此操作将清空所有账号的备注信息，不可恢复！',
+              okText: '确认清空',
+              okType: 'danger',
+              cancelText: '取消',
+              onOk: async () => {
+                try {
+                  const allIds = Object.keys(metaMap).map(Number);
+                  for (const id of allIds) {
+                    const meta = metaMap[id];
+                    if (meta?.note) {
+                      await IPC.send('setAccountMeta', { id, tags: meta.tags, note: '' });
+                    }
+                  }
+                  setMetaMap(prev => {
+                    const newMap = { ...prev };
+                    for (const id of allIds) {
+                      if (newMap[id]) newMap[id] = { ...newMap[id], note: '' };
+                    }
+                    return newMap;
+                  });
+                  msg.success('已清空所有备注');
+                } catch (e) {
+                  msg.error('清空失败: ' + String(e));
+                }
+              }
+            });
+          }}
+          onExportConfig={exportAllConfig}
+          onImportConfig={handleImportFile}
+          onCheckLoginStatus={handleCheckLoginStatusByUserType}
+          loginStatusMap={loginStatusMap}
+          activePresetId={activePresetId}
+          onActivePresetIdChange={(val) => {
+            setActivePresetId(val);
+            setActivePresetLinkId(val);
+          }}
+          presetLinks={presetLinks}
+          setPresetModalOpen={setPresetModalOpen}
+        />
+      )}
+
+      {/* ===== 经典 UI（原有工具栏+内容） ===== */}
+      {layoutMode === 'classic' && (<>
+        {/* 顶部工具栏 */}
+        <div style={{ marginBottom: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'flex-start', marginBottom: 0, height: 20, marginLeft: -18, marginTop: -18 }}>
+            <Button
+              type="text"
+              size="small"
+              className="text-subtle btn-transparent-force"
+              icon={<Icon icon={isToolbarCollapsed ? "mdi:chevron-up" : "mdi:chevron-down"} width={22} />}
+              onClick={() => setIsToolbarCollapsed(!isToolbarCollapsed)}
+              title={isToolbarCollapsed ? '展开功能区' : '收起功能区'}
+              style={{ minWidth: 10, height: 10, padding: 0 }}
+            />
+          </div>
+          <div style={{ display: isToolbarCollapsed ? 'none' : 'block' }}>
+            <Flex justify="space-between" align="center">
+              <div style={{ width: '100%' }}>
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  {/* 第1行 */}
+                  <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
+                    <Space wrap>
+                      {/* 按钮类 */}
+                      <AddAccountsModal />
+
+                      <Popover
+                        trigger="click"
+                        content={
+                          <div style={{ maxHeight: 320, overflow: 'auto', padding: 6 }}>
+                            <Checkbox.Group
+                              value={tagFilter}
+                              onChange={(vals) => setTagFilter(vals as string[])}
+                              style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                            >
+                              {allTags.map(t => <Checkbox key={t} value={t}>{t}</Checkbox>)}
+                            </Checkbox.Group>
+                            <Divider />
+                            <Space wrap>
+                              <span className={"text-muted"}>匹配方式：</span>
+                              <Switch checked={tagMode === 'all'} onChange={(v) => setTagMode(v ? 'all' : 'any')} />
+                              <span>{tagMode === 'all' ? '全部匹配' : '任意匹配'}</span>
+                              <Button size="small" onClick={() => setTagFilter([])}>清空</Button>
+                              <Button size="small" onClick={() => setTagFilter(allTags.slice(0, 400))}>全选</Button>
+                            </Space>
+                          </div>
+                        }
+                      >
+                        <Button icon={<Icon icon="mdi:filter" />}>筛选{tagFilter.length ? `（${tagFilter.length}）` : ''}</Button>
+                      </Popover>
+                      <Button type="link" icon={<Icon icon="mdi:filter-off" />} onClick={() => setTagFilter([])}>清空筛选</Button>
+                      <Divider type="vertical" />
+                      <Dropdown
+                        menu={{
+                          items: [
+                            { key: 'export', label: '导出配置', icon: <Icon icon="mdi:export" />, onClick: exportAllConfig },
+                            { key: 'import', label: '导入配置', icon: <Icon icon="mdi:import" />, onClick: handleImportFile },
+                          ]
+                        }}
+                      >
+                        <Button size="small" icon={<Icon icon="mdi:cog-outline" />}>
+                          配置 <Icon icon="mdi:chevron-down" />
+                        </Button>
+                      </Dropdown>
+                      <Tooltip title="查看使用历史与统计">
                         <Button
-                          size="middle"
-                          type="primary"
-                          ghost
-                          shape="round"
-                          icon={renderRunIcon(config.icon, 22)}
-                          disabled={!settings?.runFlag || !hasSelection}
-                          loading={isWaitToRun}
-                          onClick={() => handleRunClick(type)}
+                          size="small"
+                          icon={<Icon icon="mdi:chart-line" />}
+                          onClick={() => setUsageHistoryOpen(true)}
                         >
-                          {config.shortLabel}
+                          统计
                         </Button>
                       </Tooltip>
-                    );
-                  })}
-                </Space>
-              </div>
-            </Space>
-          </Space>
-        </div>
-      </Flex>
-      <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
-        {viewMode === 'group' ? (
-          <GroupSplitLayout candidateBk={candidateBk} candidateGrp={candidateGrp} defaultPageSize={settings?.defaultPageSize} />
-        ) : (
-          // 列表模式：支持拖拽排序
-          <DragDropContext onDragEnd={handleDragEnd}>
-            <Droppable droppableId="accounts-list">
-              {(provided, snapshot) => (
-                <div
-                  ref={provided.innerRef}
-                  {...provided.droppableProps}
-                  style={{
-                    backgroundColor: snapshot.isDraggingOver ? '#f0f8ff' : 'transparent',
-                    transition: 'background-color 0.2s ease',
-                    minHeight: '200px',
-                    padding: '0px'
-                  }}
-                >
-                  {(() => {
-                    const renderData = sortedData;
-                    if (!renderData.length) {
-                      return (
-                        <div style={{ textAlign: 'center', padding: '40px' }} className={"text-subtle"}>
-                          {searchText ? '没有找到匹配的数据' : '暂无数据'}
-                        </div>
-                      );
-                    }
-                    
-                    return renderData.map((rec: any, index: number) => (
-                      <Draggable
-                        key={rec.id}
-                        draggableId={String(rec.id)}
-                        index={index}
-                        isDragDisabled={isDragDisabled}
-                      >
-                        {(provided, snapshot) => (
-                          <div
-                            ref={provided.innerRef}
-                            {...provided.draggableProps}
-                            style={{
-                              ...provided.draggableProps.style,
-                              backgroundColor: selectedRowKeys.includes(rec.id) ? '#c3f1ffff' : 'white',
-                              border: selectedRowKeys.includes(rec.id) ? '1px solid #dcffdcff' : '1px solid #f0f0f0',
-                              borderBottom: '1px solid #f0f0f0',
-                              marginBottom: '1px',
-                              padding: '2px 4px',
-                              transform: snapshot.isDragging 
-                                ? provided.draggableProps.style?.transform
-                                : 'none',
-                              position: 'relative'
-                            }}
-                            // 调试信息
-                            data-debug-selected={selectedRowKeys.includes(rec.id)}
-                            data-debug-keys={JSON.stringify(selectedRowKeys)}
-                            
-                          >
-                            {/* 拖拽手柄 */}
-                            <div
-                              {...provided.dragHandleProps}
-                              style={{
-                                position: 'absolute',
-                                left: '2px',
-                                top: '50%',
-                                transform: 'translateY(-50%)',
-                                cursor: 'grab',
-                                color: 'var(--text-subtle)',
-                                fontSize: '12px',
-                                zIndex: 10,
-                                padding: '0px'
-                              }}
-                              title="拖拽排序"
-                            >
-                              ⋮⋮
+                      <Tooltip title={extensionsCollapsed ? "展开插件图标" : "折叠插件图标"}>
+                        <Button
+                          size="small"
+                          type={extensionsCollapsed ? "default" : "primary"}
+                          icon={<Icon icon={extensionsCollapsed ? "mdi:puzzle-outline" : "mdi:puzzle"} />}
+                          onClick={() => {
+                            const newVal = !extensionsCollapsed;
+                            setExtensionsCollapsed(newVal);
+                            localStorage.setItem('__EXTENSIONS_COLLAPSED__', String(newVal));
+                          }}
+                        >
+                          {extensionsCollapsed ? '展开' : '插件'}
+                        </Button>
+                      </Tooltip>
+                      <Popover
+                        trigger="click"
+                        placement="bottomLeft"
+                        content={
+                          <div style={{ width: 240, padding: '8px 4px' }}>
+                            <div style={{ fontWeight: 600, marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span>行高调整</span>
+                              <span style={{ fontSize: 12, color: 'var(--text-subtle)', fontWeight: 'normal' }}>{rowHeight}px</span>
                             </div>
                             
-                            {/* 复选框 */}
-                            <div style={{ position: 'absolute', left: '20px', top: '50%', transform: 'translateY(-50%)', zIndex: 10 }}>
-                              <Checkbox
-                                checked={selectedRowKeys.includes(rec.id)}
-                                onChange={(e) => {
-                                  const checked = e.target.checked;
-                                  setSelectedRowKeys(prev => 
-                                    checked 
-                                      ? [...prev, rec.id]
-                                      : prev.filter(key => key !== rec.id)
-                                  );
-                                }}
+                            <div style={{ marginBottom: 12 }}>
+                              <div style={{ fontSize: 12, color: 'var(--text-subtle)', marginBottom: 6 }}>预设档位</div>
+                              <div style={{ display: 'flex', gap: 4 }}>
+                                {[
+                                  { label: '紧凑', value: 34 },
+                                  { label: '标准', value: 44 },
+                                  { label: '宽松', value: 60 },
+                                  { label: '超宽', value: 80 }
+                                ].map(preset => (
+                                  <Button
+                                    key={preset.value}
+                                    size="small"
+                                    type={rowHeight === preset.value ? 'primary' : 'default'}
+                                    onClick={() => handleRowHeightChange(preset.value)}
+                                    style={{ flex: 1, padding: 0 }}
+                                  >
+                                    {preset.label}
+                                  </Button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div>
+                              <div style={{ fontSize: 12, color: 'var(--text-subtle)', marginBottom: 4 }}>自定义滑杆</div>
+                              <Slider
+                                min={30}
+                                max={230}
+                                value={rowHeight}
+                                onChange={handleRowHeightChange}
+                                tooltip={{ formatter: (val) => `${val}px` }}
                               />
                             </div>
-                            
-                            {/* 账号内容 */}
-                            <div style={{ paddingLeft: '44px' }}>
-                              {isCompact ? RenderRowCompact(rec) : RenderRowCard(rec)}
-                            </div>
                           </div>
-                        )}
-                      </Draggable>
-                    ));
-                  })()}
-                  {provided.placeholder}
-                </div>
-              )}
-            </Droppable>
-          </DragDropContext>
-        )}
+                        }
+                      >
+                        <Button
+                          size="small"
+                          icon={<Icon icon="mdi:format-line-spacing" />}
+                        >
+                          行高 ({rowHeight}px)
+                        </Button>
+                      </Popover>
+                    </Space >
+                    <Space wrap align="center">
+                      {/* 布局模式切换 */}
+                      <div className="layout-mode-switch">
+                        <Tooltip title="经典视图">
+                          <button
+                            className="layout-mode-btn layout-mode-btn--active"
+                            onClick={() => setLayoutMode('classic')}
+                          >
+                            <Icon icon="mdi:view-list" width={16} />
+                          </button>
+                        </Tooltip>
+                        <Tooltip title="全宽表格">
+                          <button
+                            className="layout-mode-btn"
+                            onClick={() => setLayoutMode('table')}
+                          >
+                            <Icon icon="mdi:table" width={16} />
+                          </button>
+                        </Tooltip>
+                        <Tooltip title="三栏详情">
+                          <button
+                            className="layout-mode-btn"
+                            onClick={() => setLayoutMode('detail')}
+                          >
+                            <Icon icon="mdi:view-column" width={16} />
+                          </button>
+                        </Tooltip>
+                      </div>
+                      <Space>
+                        <span>运行开关：</span>
+                        <Switch checked={settings?.runFlag} onChange={(checked) => { window.db.Settings.updateRunFlag(checked).then(() => mutateSettings()); }} />
+                      </Space>
+                      <Space.Compact style={{ width: 200 }}>
+                        <Input
+                          placeholder="搜索邮箱/状态/信息/标签/备注"
+                          allowClear
+                          prefix={<SearchOutlined />}
+                          value={searchText}
+                          onChange={(e) => setSearchText(e.target.value)}
+                          onPressEnter={(e) => handleSearch(e.currentTarget.value)}
+                        />
+                        <Button type="primary" onClick={() => handleSearch(searchText)}>
+                          搜索
+                        </Button>
+                      </Space.Compact>
+                    </Space>
+                  </Space >
+
+                  {/* 第2行 */}
+                  <Space wrap size="small" align="center" >
+                    <Space size="small">
+                      <Dropdown
+                        menu={{
+                          items: [
+                            { key: 'all', label: '全选', onClick: onSelectAll },
+                            { key: 'invert', label: '反选', onClick: onInvert },
+                            { key: 'clear', label: '清空选择', onClick: onClear },
+                          ]
+                        }}
+                      >
+                        <Button icon={<Icon icon="mdi:checkbox-multiple-marked-outline" />}>
+                          全局选择 <Icon icon="mdi:chevron-down" />
+                        </Button>
+                      </Dropdown>
+
+                      <div className="nv-preset-links-wrap">
+                        <Select
+                          placeholder="快速选择打开链接"
+                          style={{ width: 150 }}
+                          value={activePresetId}
+                          onChange={(val) => {
+                            setActivePresetId(val);
+                            setActivePresetLinkId(val);
+                          }}
+                          variant="borderless"
+                          popupMatchSelectWidth={false}
+                          options={[
+                            { label: '🔗 跟随分组（默认）', value: '__FOLLOW_GROUP__' },
+                            ...presetLinks.map(p => ({ label: `🔗 ${p.name}`, value: p.id }))
+                          ]}
+                        />
+                        <Tooltip title="配置预设链接">
+                          <button
+                            onClick={() => setPresetModalOpen(true)}
+                          >
+                            <Icon icon="mdi:link-plus" width={14} />
+                          </button>
+                        </Tooltip>
+                      </div>
+                      <Button
+                        icon={<Icon icon="mdi:window-open" />}
+                        disabled={!hasSelection}
+                        onClick={async () => {
+                          const ids = selectedRowKeys.map(Number);
+                          if (!ids.length) return msg.warning('请先勾选账号');
+                          const map = getGroupUrlMap();
+                          const currentGroup = viewMode === 'group' ? getSelectedGroup() : '';
+                          const urlMap = resolveOpeningUrls(ids, currentGroup, map);
+
+                          const notRegistered = await IPC.send('openBrowsersByIds', ids, urlMap);
+                          if (notRegistered.length) msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
+                          await silentRefreshOpenStates();
+                          setTimeout(() => { silentRefreshOpenStates(); }, 800);
+                        }}
+                      >
+                        打开选中
+                      </Button>
+                      {userType === 'auto' && (
+                        <Button
+                          icon={<Icon icon="mdi:close-circle-outline" />}
+                          danger
+                          disabled={!hasSelection}
+                          onClick={async () => {
+                            const ids = selectedRowKeys.map(Number);
+                            if (!ids.length) return msg.warning('请先勾选账号');
+                            await IPC.send('closeBrowsersByIds', ids);
+                            await silentRefreshOpenStates();
+                            setTimeout(() => { silentRefreshOpenStates(); }, 700);
+                          }}
+                        >
+                          关闭选中
+                        </Button>
+                      )}
+                      <Button icon={<Icon icon="mdi:dock-window" />} onClick={() => invoke('browsers:open').catch(error => msg.error(String(error)))}>
+                        浏览器悬浮工具
+                      </Button>
+                      <Button danger type="text" icon={<Icon icon="mdi:delete" />} onClick={handleDeleteSelected}>删除所选</Button>
+                      <Button
+                        icon={<Icon icon="mdi:tag-multiple-outline" />}
+                        disabled={!hasSelection}
+                        onClick={async () => {
+                          const ids = selectedRowKeys.map(Number);
+                          if (!ids.length) return msg.warning('请先勾选账号');
+                          await loadCandidateTags();
+                          setBatchOpen(true);
+                        }}
+                      >
+                        批量编辑标签
+                      </Button>
+                      <Dropdown
+                        menu={{
+                          items: [
+                            {
+                              key: 'checkLogin',
+                              label: '检测会话有效性(离线)',
+                              onClick: () => handleCheckLoginStatusByUserType()
+                            },
+                            { type: 'divider' },
+                            {
+                              key: 'batchExt',
+                              label: '批量添加插件',
+                              onClick: () => {
+                                if (!selectedRowKeys.length) return msg.warning('请先勾选账号');
+                                msg.info('批量添加插件暂未接入当前视图');
+                              }
+                            },
+                            {
+                              key: 'copyExt',
+                              label: '批量复制插件',
+                              onClick: () => {
+                                if (!selectedRowKeys.length) return msg.warning('请先勾选账号');
+                                setCopyExtensionsOpen(true);
+                              }
+                            },
+                            {
+                              key: 'usageHistory',
+                              label: '📊 使用历史与统计',
+                              onClick: () => {
+                                setUsageHistoryOpen(true);
+                              }
+                            },
+                            {
+                              key: 'selected',
+                              label: '复制选中邮箱数据',
+                              onClick: copySelectedTSV
+                            },
+                            { type: 'divider' },
+                            {
+                              key: 'clearAllNotes',
+                              label: '🗑️ 清空所有备注',
+                              danger: true,
+                              onClick: async () => {
+                                Modal.confirm({
+                                  title: '确认清空所有备注？',
+                                  content: '此操作将清空所有账号的备注信息，不可恢复！',
+                                  okText: '确认清空',
+                                  okType: 'danger',
+                                  cancelText: '取消',
+                                  onOk: async () => {
+                                    try {
+                                      const allIds = Object.keys(metaMap).map(Number);
+                                      for (const id of allIds) {
+                                        const meta = metaMap[id];
+                                        if (meta?.note) {
+                                          await IPC.send('setAccountMeta', { id, tags: meta.tags, note: '' });
+                                        }
+                                      }
+                                      setMetaMap(prev => {
+                                        const newMap = { ...prev };
+                                        for (const id of allIds) {
+                                          if (newMap[id]) {
+                                            newMap[id] = { ...newMap[id], note: '' };
+                                          }
+                                        }
+                                        return newMap;
+                                      });
+                                      msg.success('已清空所有备注');
+                                    } catch (e) {
+                                      msg.error('清空失败: ' + String(e));
+                                    }
+                                  }
+                                });
+                              }
+                            }
+                          ]
+                        }}
+                        disabled={!hasSelection}
+                      >
+                        <Button type="primary" icon={<Icon icon="mdi:content-copy" />}>
+                          复制数据 <Icon icon="mdi:chevron-down" />
+                        </Button>
+                      </Dropdown>
+                    </Space>
+                    <Divider type="vertical" style={{ height: 32 }} />
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 12,
+                        padding: '6px 12px',
+                        borderRadius: 10,
+                        border: '1px solid rgba(64, 120, 255, 0.25)',
+                        background: 'rgba(64, 120, 255, 0.08)',
+                      }}
+                    >
+                      <Icon icon="mdi:play-circle-outline" width={26} height={26} style={{ color: 'var(--color-primary)' }} />
+                      <Tooltip title="选择账号后点击对应任务">
+                        <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>批量注册</span>
+                      </Tooltip>
+                      <Space size={8} wrap>
+                        {ROW_RUN_ORDER.map((type) => {
+                          const config = RUN_CONFIG[type];
+                          return (
+                            <Tooltip key={type} title={config.tooltip}>
+                              <Button
+                                size="middle"
+                                type="primary"
+                                ghost
+                                shape="round"
+                                icon={renderRunIcon(config.icon, 22)}
+                                disabled={!settings?.runFlag || !hasSelection}
+                                loading={isWaitToRun}
+                                onClick={() => handleRunClick(type)}
+                              >
+                                {config.shortLabel}
+                              </Button>
+                            </Tooltip>
+                          );
+                        })}
+                      </Space>
+                    </div>
+                  </Space >
+                </Space >
+              </div >
+            </Flex>
+          </div>
+        </div>
+        <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+          {viewMode === 'group' ? (
+            <GroupSplitLayout
+              candidateBk={candidateBk}
+              candidateGrp={candidateGrp}
+              defaultPageSize={settings?.defaultPageSize}
+              columnVisibility={columnVisibility}
+              toggleColumnVisibility={toggleColumnVisibility}
+              onlyNotRunToday={onlyNotRunToday}
+              setOnlyNotRunToday={setOnlyNotRunToday}
+              setForceUpdateCounter={setForceUpdateCounter}
+              sortedData={sortedData}
+              groupedRows={groupedRows}
+              metaMap={metaMap}
+              setMetaMap={setMetaMap}
+              selectedRowKeys={selectedRowKeys}
+              setSelectedRowKeys={setSelectedRowKeys}
+              userType={userType}
+              setUserType={setUserType}
+              groupList={groupList}
+              writeGroups={writeGroups}
+              groupSet={groupSet}
+              getAccountTags={getAccountTags}
+              isAccountInNamedGroup={isAccountInNamedGroup}
+              getGroupMemberCount={getGroupMemberCount}
+              updateSelectionByGroup={updateSelectionByGroup}
+              saveCollapse={saveCollapse}
+              collapsed={collapsed}
+              RenderRowCard={RenderRowCard}
+              RenderRowCompact={RenderRowCompact}
+              isCompact={isCompact}
+              onVisibleAccountsChange={loadVisibleAccountData}
+            />
+          ) : (
+            // 列表模式：支持拖拽排序
+            <div>
+            <DragDropContext onDragEnd={handleDragEnd}>
+              <Droppable droppableId="accounts-list">
+                {(provided, snapshot) => (
+                  <div
+                    ref={provided.innerRef}
+                    {...provided.droppableProps}
+                    style={{
+                      backgroundColor: snapshot.isDraggingOver ? '#f0f8ff' : 'transparent',
+                      transition: 'background-color 0.2s ease',
+                      minHeight: '200px',
+                      padding: '0px'
+                    }}
+                  >
+                    {(() => {
+                      const renderData = classicListPageData;
+                      if (!renderData.length) {
+                        return (
+                          <div style={{ textAlign: 'center', padding: '40px' }} className={"text-subtle"}>
+                            {searchText ? '没有找到匹配的数据' : '暂无数据'}
+                          </div>
+                        );
+                      }
+
+                      return renderData.map((rec: any, index: number) => (
+                        <Draggable
+                          key={rec.id}
+                          draggableId={String(rec.id)}
+                          index={index}
+                          isDragDisabled={isDragDisabled}
+                        >
+                          {(provided, snapshot) => (
+                            <div
+                              ref={provided.innerRef}
+                              {...provided.draggableProps}
+                              style={{
+                                ...provided.draggableProps.style,
+                                backgroundColor: selectedRowKeys.includes(rec.id) ? '#c3f1ffff' : 'white',
+                                border: selectedRowKeys.includes(rec.id) ? '1px solid #dcffdcff' : '1px solid #f0f0f0',
+                                borderBottom: '1px solid #f0f0f0',
+                                marginBottom: '1px',
+                                padding: '2px 4px',
+                                transform: snapshot.isDragging
+                                  ? provided.draggableProps.style?.transform
+                                  : 'none',
+                                position: 'relative'
+                              }}
+                              data-debug-selected={selectedRowKeys.includes(rec.id)}
+                              data-debug-keys={JSON.stringify(selectedRowKeys)}
+                            >
+                              {/* 拖拽手柄 */}
+                              <div
+                                {...provided.dragHandleProps}
+                                style={{
+                                  position: 'absolute',
+                                  left: '2px',
+                                  top: '50%',
+                                  transform: 'translateY(-50%)',
+                                  cursor: 'grab',
+                                  color: 'var(--text-subtle)',
+                                  fontSize: '12px',
+                                  zIndex: 10,
+                                  padding: '0px'
+                                }}
+                                title="拖拽排序"
+                              >
+                                ⋮⋮
+                              </div>
+
+                              {/* 复选框 */}
+                              <div style={{ position: 'absolute', left: '20px', top: '50%', transform: 'translateY(-50%)', zIndex: 10 }}>
+                                <Checkbox
+                                  checked={selectedRowKeys.includes(rec.id)}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setSelectedRowKeys(prev =>
+                                      checked
+                                        ? [...prev, rec.id]
+                                        : prev.filter(key => key !== rec.id)
+                                    );
+                                  }}
+                                />
+                              </div>
+
+                              {/* 账号内容 */}
+                              <div style={{ paddingLeft: '44px' }}>
+                                {isCompact ? RenderRowCompact(rec, columnVisibility, getSelectedGroup()) : RenderRowCard(rec, columnVisibility, getSelectedGroup())}
+                              </div>
+                            </div>
+                          )}
+                        </Draggable>
+                      ));
+                    })()}
+                    {provided.placeholder}
+                  </div>
+                )}
+              </Droppable>
+            </DragDropContext>
+            {sortedData.length > CLASSIC_LIST_PAGE_SIZE && (
+              <div style={{ display: 'flex', justifyContent: 'center', padding: '10px 0' }}>
+                <Pagination
+                  size="small"
+                  current={classicListPage}
+                  pageSize={CLASSIC_LIST_PAGE_SIZE}
+                  total={sortedData.length}
+                  showSizeChanger={false}
+                  onChange={setClassicListPage}
+                />
+              </div>
+            )}
+            </div>
+          )}
+        </div>
+      </>)}
       </div>
-    </div>
+    </div >
   );
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { build, createServer } from 'vite';
 import electronPath from 'electron';
+import { build, createServer } from 'vite';
 import { spawn } from 'child_process';
 
 async function main() {

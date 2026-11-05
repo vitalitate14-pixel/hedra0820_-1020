@@ -3,6 +3,7 @@ import { createMemoryRouter, redirect } from 'react-router-dom';
 import { RouterNameEnum } from '../enums';
 import Settings from '@renderer/views/Settings';
 import Accounts from '@renderer/views/Accounts';
+import BookmarkManager from '@renderer/views/BookmarkManager';
 
 const router = createMemoryRouter([
   {
@@ -18,6 +19,19 @@ const router = createMemoryRouter([
     path: `/${RouterNameEnum.SETTINGS}`,
     element: <Settings />,
   },
-]);
+  {
+    path: `/${RouterNameEnum.BOOKMARKS}`,
+    element: <BookmarkManager />,
+  },
+] as any, {
+  future: {
+    v7_startTransition: true,
+    v7_relativeSplatPath: true,
+    v7_fetcherPersist: true,
+    v7_normalizeFormMethod: true,
+    v7_partialHydration: true,
+    v7_skipActionErrorRevalidation: true,
+  }
+} as any);
 
 export default router;

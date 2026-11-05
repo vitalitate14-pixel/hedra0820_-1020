@@ -20,6 +20,10 @@ lowDb
     settings: {
       chromeExecutablePath: '',
       runFlag: true,
+      autoCloseBrowserOnSuccess: false,
+      autoCloseBrowserOnSuccessDelaySec: 5,
+      allowManualGoogleRecaptcha: false,
+      backgroundLogin: true,
       baseDataPath: '',
       autoArrange: false,
       gridCols: 2,

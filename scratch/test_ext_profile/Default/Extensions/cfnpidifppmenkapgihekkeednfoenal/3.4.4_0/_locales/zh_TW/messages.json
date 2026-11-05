@@ -1,0 +1,236 @@
+{
+   "alert_ignore": {
+      "message": "我理解風險，無論如何請將我連接"
+   },
+   "alert_take_to_safety": {
+      "message": "帶我回到安全處"
+   },
+   "blocked_text_fraud": {
+      "message": "欺詐網頁通常試圖欺騙您匯款，以獲得非法收益的目的。"
+   },
+   "blocked_text_malvertising": {
+      "message": "該頁面已被封鎖，以防止進一步與騙局互動。\n\n攻擊者利用深度偽造、投資機會和其他熱門話題來引誘潛在受害者，誘騙他們洩露敏感資料、金錢或下載惡意軟體。"
+   },
+   "blocked_text_malware": {
+      "message": "危險頁面試圖安裝可能會損害設備，收集個人資料或在未經您同意的情況下操作的軟體。"
+   },
+   "blocked_text_miner": {
+      "message": "礦工頁面使用該設備的資源來挖掘加密貨幣，從而影響其可用性和硬體壽命"
+   },
+   "blocked_text_phish": {
+      "message": "網路釣魚網頁試圖通過偽裝成可信實體來獲取敏感訊息，例如登錄憑據或信用卡詳細信息。 然後，被盜的數據可以用於經濟利益。"
+   },
+   "blocked_text_pua": {
+      "message": "該頁面嘗試將 PUA（可能不需要的應用程式）下載到您的設備。 這種類型的應用程序表現出會影響您設備和數據的隱私和安全性的行為。"
+   },
+   "blocked_text_untrusted": {
+      "message": "我們認為此不受信任的網頁具有高風險的可疑行為或特殊性，因此您應避免訪問它們以保持資料不受侵害。"
+   },
+   "blocked_title_fraud": {
+      "message": "為了保護您，此欺詐網頁被阻止"
+   },
+   "blocked_title_malvertising": {
+      "message": "攔截詐騙廣告以保護您"
+   },
+   "blocked_title_malware": {
+      "message": "危險頁面被封鎖以保護您"
+   },
+   "blocked_title_miner": {
+      "message": "為了保護您，此礦工頁面已被阻擋"
+   },
+   "blocked_title_phish": {
+      "message": "為了保護您，此網路釣魚網頁已被阻擋"
+   },
+   "blocked_title_pua": {
+      "message": "為了保護您的安全，已封鎖下載"
+   },
+   "blocked_title_untrusted": {
+      "message": "為了保護您而封鎖不受信任的頁面"
+   },
+   "checkbox_link_feedback": {
+      "message": "包括當前網站連結"
+   },
+   "extName": {
+      "message": "Bitdefender TrafficLight為您的瀏覽體驗增加了強大且非侵入性的安全層。"
+   },
+   "extension_name": {
+      "message": "BitdefenderTrafficLight"
+   },
+   "feedback_description_title": {
+      "message": "描述"
+   },
+   "feedback_mail": {
+      "message": "電子郵件地址"
+   },
+   "feedback_message": {
+      "message": "輸入建議或描述您遇到的問題。"
+   },
+   "feedback_title": {
+      "message": "意見回饋"
+   },
+   "footer_feedback_note": {
+      "message": "遇到問題？"
+   },
+   "invalid_email_text": {
+      "message": "請輸入電子郵件地址"
+   },
+   "invalid_feedback_message_text": {
+      "message": "請為您遇到的問題新增說明"
+   },
+   "invalid_url_message_text": {
+      "message": "請輸入有效的網址"
+   },
+   "link_feedback": {
+      "message": "傳送意見"
+   },
+   "popup_settings": {
+      "message": "設定"
+   },
+   "popup_text_safe": {
+      "message": "我們在此頁面上沒有發現任何可疑元素。"
+   },
+   "product_name": {
+      "message": "TrafficLight"
+   },
+   "settings_add_field_title": {
+      "message": "在下方手動新增或移除網站"
+   },
+   "settings_current_website_add_title": {
+      "message": "將當前網站新增到列表中。"
+   },
+   "settings_exceptions_title": {
+      "message": "例外"
+   },
+   "settings_search_text": {
+      "message": "檢查搜尋結果，在您存取危險網頁之前對其發出警告。"
+   },
+   "settings_search_title": {
+      "message": "搜尋顧問"
+   },
+   "settings_threat_text": {
+      "message": "檢查您訪問的每個網頁是否存在威脅，網路釣魚和欺詐嘗試。"
+   },
+   "settings_threat_title": {
+      "message": "網頁防護"
+   },
+   "settings_tooltip_text": {
+      "message": "從列表中刪除網站"
+   },
+   "started_feedback_text": {
+      "message": "我們熱切地需求從我們的用戶的知道任何和所有意見與建議。使用反饋表與我們聯繫。"
+   },
+   "started_feedback_title": {
+      "message": "傳送意見"
+   },
+   "started_search_text": {
+      "message": "TrafficLight 在搜尋結果中標示危險和詐欺網頁。"
+   },
+   "started_search_title": {
+      "message": "在搜尋結果中提供危險網頁的預先警告"
+   },
+   "started_threat_text": {
+      "message": "TrafficLight 每次存取網頁時，都會檢查並封鎖您造訪的網頁是否存在線上威脅、網路釣魚和詐騙嘗試。"
+   },
+   "started_threat_title": {
+      "message": "防範線上威脅、網路釣魚和詐騙攻擊"
+   },
+   "started_tracker_text": {
+      "message": "跟踪器是包含在網站頁面中的代碼片段，用於跟踪和分析您的瀏覽行為。TrafficLight 快速識別並列出它們。"
+   },
+   "started_tracker_title": {
+      "message": "識別追蹤器彙整您的瀏覽行為"
+   },
+   "started_welcome_text": {
+      "message": "TrafficLight 為您的瀏覽體驗增加了強大且非侵入性的安全層。"
+   },
+   "submit_result_failed_text": {
+      "message": "提交失敗"
+   },
+   "text_disabled_recommend": {
+      "message": "到設定以啟用它。"
+   },
+   "text_disabled_search_analyzer": {
+      "message": "搜尋建議程式已停用。 到設定以啟用它。"
+   },
+   "text_disabled_threat_filter": {
+      "message": "網頁防護已關閉。 連到設定以啟用它。"
+   },
+   "text_fraud": {
+      "message": "此頁面是欺詐企圖的一部分。"
+   },
+   "text_malvertising": {
+      "message": "此頁面是詐騙廣告的一部分。"
+   },
+   "text_malware": {
+      "message": "我們偵測到可能損害您裝置的元素。"
+   },
+   "text_miner": {
+      "message": "該頁面試圖使用您設備的資源來挖掘加密貨幣但已被阻止。"
+   },
+   "text_phish": {
+      "message": "此頁面是網路釣魚嘗試的一部分。"
+   },
+   "text_pua": {
+      "message": "該頁面嘗試將 PUA（可能不需要的應用程序）下載到您的設備但已被阻止。"
+   },
+   "text_session_whitelist_popup": {
+      "message": "在目前的瀏覽工作階段中，會略過此頁面的掃描。"
+   },
+   "text_untrusted": {
+      "message": "此頁面可能很安全，但過去曾報告過一些安全威脅。"
+   },
+   "text_whitelist": {
+      "message": "如果您知道此頁面並不危險，可以 {link}將其新增到「例外」列表中{link}。"
+   },
+   "text_whitelist_cont": {
+      "message": "請注意，您不會收到有關此頁面上存在的任何威脅的警告。"
+   },
+   "text_whitelist_popup": {
+      "message": "由於此頁面已新增至「例外」清單中，因此會從掃描中略過此頁面。"
+   },
+   "text_whitelist_submit": {
+      "message": "例外清單中新增的 URL 將從掃描中略過。 您不會收到有關這些頁面上存在的任何威脅的警告。"
+   },
+   "text_whitelist_toast": {
+      "message": "網頁已新增至例外清單"
+   },
+   "title_disabled_search_analyzer": {
+      "message": "無法掃描搜尋結果"
+   },
+   "title_disabled_threat_filter": {
+      "message": "無法掃描此頁"
+   },
+   "title_fraud": {
+      "message": "偵測到詐騙企圖"
+   },
+   "title_malvertising": {
+      "message": "偵測到詐騙廣告"
+   },
+   "title_malware": {
+      "message": "偵測到威脅！"
+   },
+   "title_miner": {
+      "message": "檢測到採礦嘗試"
+   },
+   "title_phish": {
+      "message": "偵測到網路釣魚"
+   },
+   "title_pua": {
+      "message": "偵測到潛在垃圾應用程式"
+   },
+   "title_safe": {
+      "message": "此頁面是安全的"
+   },
+   "title_untrusted": {
+      "message": "偵測到不信任的網域"
+   },
+   "title_whitelist": {
+      "message": "偵測到例外頁面"
+   },
+   "web_protection_text": {
+      "message": "網頁防護"
+   },
+   "web_protection_title": {
+      "message": "網頁防護 Bitdefender"
+   }
+}

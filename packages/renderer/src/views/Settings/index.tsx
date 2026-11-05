@@ -1,9 +1,11 @@
 import { memo, ReactNode } from 'react';
-import { Card, Col, Row } from 'antd';  
+import { Card, Col, Row } from 'antd';
 import ChromeExecutablePath from './ChromeExecutablePath';
 import BaseDataPath from './BaseDataPath';
 import PresetBookmarks from './PresetBookmarks';
 import GroupTags from './GroupTags';
+import ExtensionSettings from './ExtensionSettings';
+import BatchLoginSettings from './BatchLoginSettings';
 import { Space, Button as AntdButton } from 'antd';
 
 export default function Settings() {
@@ -15,7 +17,7 @@ export default function Settings() {
       <Col span={14}>
         <SettingItem title={'样式中心（推荐）'}>
           <Space>
-            <AntdButton type="primary" className="btn-compact" onClick={() => { try { (window as any).openStyleCenter?.(); } catch {} }}>打开样式中心</AntdButton>
+            <AntdButton type="primary" className="btn-compact" onClick={() => { try { (window as any).openStyleCenter?.(); } catch { } }}>打开样式中心</AntdButton>
             <span className={'text-subtle'}>统一管理所有样式</span>
           </Space>
         </SettingItem>
@@ -48,7 +50,19 @@ export default function Settings() {
         </SettingItem>
       </Col>
 
-  
+      <Col span={14}>
+        <SettingItem title={'批量登录'}>
+          <BatchLoginSettings />
+        </SettingItem>
+      </Col>
+
+      <Col span={14}>
+        <SettingItem title={'浏览器扩展插件（全局）'}>
+          <ExtensionSettings />
+        </SettingItem>
+      </Col>
+
+
 
     </Row>
   );
@@ -59,7 +73,7 @@ const SettingItem = memo((props: { title: string; children: ReactNode }) => {
     <Card
       size="small"
       title={props.title}
-      style={{ marginBottom: 12 }}
+      style={{ marginBottom: 12, overflow: 'hidden', width: '100%' }}
     >
       {props.children}
     </Card>

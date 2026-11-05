@@ -1,3 +1,5 @@
+import { dismissGoogleOptionalPrompt } from './GoogleOptionalPrompts';
+import { rejectGoogleDeviceVerification } from './GoogleDeviceVerification';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import type { BrowserContext, Page } from 'playwright-core';
 import totp from 'totp-generator';
@@ -9,6 +11,8 @@ import {
   launchBrowserSession,
   removeHighlightBorder,
   sleep,
+  BrowserDisconnectedError,
+  ensurePageReachedTarget,
 } from './LoginCommon';
 import { selectors, useSelector } from './CommonSelector';
 
@@ -41,6 +45,7 @@ async function clickFirstVisible(
 }
 
 async function waitForManualOnPage(targetPage: Page, email: string, urlFragment: string) {
+  await rejectGoogleDeviceVerification(targetPage);
   if (targetPage.isClosed()) {
     return;
   }
@@ -60,6 +65,8 @@ async function waitForManualOnPage(targetPage: Page, email: string, urlFragment:
   let resolved = false;
   while (!resolved) {
     if (targetPage.isClosed()) break;
+    await rejectGoogleDeviceVerification(targetPage);
+    if (await dismissGoogleOptionalPrompt(targetPage)) continue;
     await sleep(1);
     try {
       const current = await targetPage.url();
@@ -71,11 +78,11 @@ async function waitForManualOnPage(targetPage: Page, email: string, urlFragment:
     }
   }
   if (!targetPage.isClosed()) {
-    await removeHighlightBorder(targetPage).catch(() => {});
+    await removeHighlightBorder(targetPage).catch(() => { });
   }
 }
 
-async function waitForGooglePopup(
+export async function waitForGooglePopup(
   context: BrowserContext,
   anchorPage: Page,
   timeoutMs = 10_000,
@@ -87,10 +94,10 @@ async function waitForGooglePopup(
       try {
         const url = page.url();
         if (url.startsWith('https://accounts.google.com/')) {
-          await page.waitForLoadState('domcontentloaded').catch(() => {});
+          await page.waitForLoadState('domcontentloaded').catch(() => { });
           return page;
         }
-      } catch {}
+      } catch { }
     }
     await sleep(0.2);
   }
@@ -99,7 +106,7 @@ async function waitForGooglePopup(
     if (anchorUrl.startsWith('https://accounts.google.com/')) {
       return anchorPage;
     }
-  } catch {}
+  } catch { }
   return null;
 }
 
@@ -110,8 +117,8 @@ async function waitForNetworkIdle(
   const timeout = options?.timeout ?? 5_000;
   const fallback = Math.min(options?.fallback ?? 1_000, timeout);
   await Promise.race([
-    page.waitForLoadState('networkidle', { timeout }).catch(() => {}),
-    page.waitForTimeout(fallback).catch(() => {}),
+    page.waitForLoadState('networkidle', { timeout }).catch(() => { }),
+    page.waitForTimeout(fallback).catch(() => { }),
   ]);
 }
 
@@ -121,14 +128,14 @@ function findGoogleAuthPage(context: BrowserContext, anchorPage: Page): Page | n
       if (page.url().startsWith('https://accounts.google.com/')) {
         return page;
       }
-    } catch {}
+    } catch { }
   }
   try {
     const anchorUrl = anchorPage.url();
     if (anchorUrl.startsWith('https://accounts.google.com/')) {
       return anchorPage;
     }
-  } catch {}
+  } catch { }
   return null;
 }
 
@@ -143,15 +150,15 @@ async function promptManualGoogleLogin(
     await bringToFront(anchorPage, email);
     await addHighlightBorder(anchorPage);
     highlighted = true;
-  } catch {}
+  } catch { }
 
   const endAt = Date.now() + timeoutMs;
   while (Date.now() < endAt) {
     const googlePage = findGoogleAuthPage(context, anchorPage);
     if (googlePage) {
-      await googlePage.waitForLoadState('domcontentloaded').catch(() => {});
+      await googlePage.waitForLoadState('domcontentloaded').catch(() => { });
       if (highlighted) {
-        await removeHighlightBorder(anchorPage).catch(() => {});
+        await removeHighlightBorder(anchorPage).catch(() => { });
       }
       return googlePage;
     }
@@ -159,7 +166,7 @@ async function promptManualGoogleLogin(
   }
 
   if (highlighted) {
-    await removeHighlightBorder(anchorPage).catch(() => {});
+    await removeHighlightBorder(anchorPage).catch(() => { });
   }
 
   return null;
@@ -171,7 +178,7 @@ function findHeygenAppPage(context: BrowserContext): Page | null {
       if (page.url().startsWith('https://app.heygen.com')) {
         return page;
       }
-    } catch {}
+    } catch { }
   }
   return null;
 }
@@ -192,7 +199,7 @@ async function ensureHeygenAppPage(
         if (fallbackPage.url().startsWith('https://app.heygen.com')) {
           return fallbackPage;
         }
-      } catch {}
+      } catch { }
     }
     await sleep(0.3);
   }
@@ -202,7 +209,7 @@ async function ensureHeygenAppPage(
   throw new Error('HeyGen 页面未能在预期时间内打开');
 }
 
-async function completeGoogleSignIn(
+export async function completeGoogleSignIn(
   googlePage: Page,
   accountInfo: AccountInfo,
   loginEmail: string,
@@ -233,6 +240,9 @@ async function completeGoogleSignIn(
     } catch {
       break;
     }
+
+    await rejectGoogleDeviceVerification(googlePage);
+    if (await dismissGoogleOptionalPrompt(googlePage)) continue;
 
     if (url === lastUrl && retryCount !== -1) {
       if (retryCount > 15) {
@@ -278,7 +288,23 @@ async function completeGoogleSignIn(
     }
 
     if (url.includes('signin/identifier')) {
-      const emailInput = googlePage.locator('input[type="email"]').first();
+      // 检查是否有"找不到账号"错误提示
+      const accountNotFound = await googlePage.$("//*[contains(text(),'找不到您的 Google 账号') or contains(text(),'Couldn') or contains(text(),'無法找到您的 Google 帳戶')]");
+      if (accountNotFound) {
+        await sleep(3);
+        const error = new Error('Google 账号不存在！');
+        callbacks?.onError?.(error);
+        throw error;
+      }
+      // 检查是否有"邮箱格式无效"错误提示
+      const invalidEmail = await googlePage.$("//*[contains(text(),'请输入有效的电子邮件地址') or contains(text(),'Enter a valid email') or contains(text(),'請輸入有效的電子郵件地址')]");
+      if (invalidEmail) {
+        await sleep(3);
+        const error = new Error('邮箱格式无效！');
+        callbacks?.onError?.(error);
+        throw error;
+      }
+      const emailInput = googlePage.locator('#identifierId, input[name="identifier"]').first();
       await emailInput.waitFor({ state: 'visible', timeout: 10_000 });
       await emailInput.fill(loginEmail);
       await googlePage.locator('#identifierNext').first().click();
@@ -309,7 +335,7 @@ async function completeGoogleSignIn(
           throw error;
         }
 
-        const telInput = googlePage.locator('input[type="tel"]').first();
+        const telInput = googlePage.locator('input#totpPin, input[name="totpPin"]').first();
         await telInput.waitFor({ state: 'visible', timeout: 10_000 });
 
         let ok = false;
@@ -342,7 +368,7 @@ async function completeGoogleSignIn(
           try {
             const scrollElem = document.scrollingElement || document.body;
             scrollElem.scrollTo({ top: scrollElem.scrollHeight, behavior: 'instant' as any });
-          } catch {}
+          } catch { }
         });
 
         const baseWords = [
@@ -388,7 +414,7 @@ async function completeGoogleSignIn(
           const locator = googlePage.locator(sel).first();
           try {
             await locator.waitFor({ state: 'visible', timeout: 3_000 });
-            await locator.scrollIntoViewIfNeeded().catch(() => {});
+            await locator.scrollIntoViewIfNeeded().catch(() => { });
             let ok = false;
             try {
               await locator.click({ force: true });
@@ -453,13 +479,17 @@ async function completeGoogleSignIn(
     }
 
     if (url.includes('challenge/iap')) {
-      await waitForManualOnPage(googlePage, loginEmail, 'challenge/iap');
-      continue;
+      await sleep(3);
+      const error = new Error('需要绑定手机号进行验证，无法自动登录！');
+      callbacks?.onError?.(error);
+      throw error;
     }
 
     if (url.includes('challenge/recaptcha')) {
-      await waitForManualOnPage(googlePage, loginEmail, 'challenge/recaptcha');
-      continue;
+      await sleep(3);
+      const error = new Error('触发了 reCAPTCHA 人机验证，无法自动登录！');
+      callbacks?.onError?.(error);
+      throw error;
     }
 
     if (url.includes('challenge/ipp/consent')) {
@@ -552,7 +582,7 @@ async function performHeygenSignup(
 
   try {
     await useSelector(activePage).deleteCookieConfirm();
-  } catch {}
+  } catch { }
 
   const googleLoginSelectors = [
     'text=/使用 Google 账号登录/i',
@@ -639,50 +669,78 @@ async function performHeygenSignup(
 
   await completeGoogleSignIn(googleAuthPage, accountInfo, loginEmail, callbacks);
   if (googleAuthPage !== activePage) {
-    await googleAuthPage.waitForEvent('close', { timeout: 20_000 }).catch(() => {});
+    await googleAuthPage.waitForEvent('close', { timeout: 20_000 }).catch(() => { });
   }
 
   activePage = await ensureHeygenAppPage(context, activePage, 30_000);
-  await activePage.waitForLoadState('domcontentloaded').catch(() => {});
+  await activePage.waitForLoadState('domcontentloaded').catch(() => { });
 
   if (!activePage.url().startsWith('https://app.heygen.com')) {
     await activePage.waitForURL(/https:\/\/app\.heygen\.com\/?/i, { timeout: 60_000 });
   }
 
-  await activePage.waitForSelector('text=/Choose Free/i', { timeout: 15_000 });
-  await activePage.locator('text=/Choose Free/i').first().click();
-  await waitForNetworkIdle(activePage, { timeout: 3_000, fallback: 1_000 });
-
-  const continueButtonSelector = 'button:has-text("Continue")';
-  const submitButtonSelector = 'button:has-text("Submit")';
-
-  const selectOption = async (text: string) => {
-    const optionLocator = activePage.locator(`xpath=//div[normalize-space()="${text}"]`).first();
-    await optionLocator.waitFor({ state: 'visible', timeout: 15_000 });
-    await optionLocator.click();
+  const selectInfo = async () => {
+    await activePage.waitForSelector('text=/Choose Free/i', { timeout: 15_000 });
+    await activePage.locator('text=/Choose Free/i').first().click();
     await waitForNetworkIdle(activePage, { timeout: 3_000, fallback: 1_000 });
+
+    const continueButtonSelector = 'button:has-text("Continue")';
+    const submitButtonSelector = 'button:has-text("Submit")';
+
+    const selectOption = async (text: string) => {
+      const optionLocator = activePage.locator(`xpath=//div[normalize-space()="${text}"]`).first();
+      await optionLocator.waitFor({ state: 'visible', timeout: 15_000 });
+      await optionLocator.click();
+      await waitForNetworkIdle(activePage, { timeout: 3_000, fallback: 1_000 });
+    };
+
+    const clickContinue = async () => {
+      await activePage.locator(continueButtonSelector).first().waitFor({ state: 'visible', timeout: 10_000 });
+      await activePage.locator(continueButtonSelector).first().click();
+      await waitForNetworkIdle(activePage, { timeout: 4_000, fallback: 1_200 });
+    };
+
+    await selectOption('School');
+    await clickContinue();
+
+    await selectOption('Student');
+    await clickContinue();
+
+    const randomSelect = async (selector: string) => {
+      const children = activePage.locator(selector);
+      const count = await children.count();
+      if (count) {
+        const randomChild = children.nth(Math.floor(Math.random() * count));
+        await randomChild.waitFor({ state: 'visible', timeout: 15_000 });
+        await randomChild.click();
+        await waitForNetworkIdle(activePage, { timeout: 3_000, fallback: 1_000 });
+      }
+    };
+    await randomSelect('.tw-grid.tw-grid-cols-2 > div');
+    await clickContinue();
+
+    await selectOption('A fun and creative project');
+    await activePage.locator(submitButtonSelector).first().waitFor({ state: 'visible', timeout: 10_000 });
+    await activePage.locator(submitButtonSelector).first().click();
+
+    await activePage.waitForURL(/https:\/\/app\.heygen\.com\/(home|projects|dashboard)/i, {
+      timeout: 60_000,
+    });
+    await waitForNetworkIdle(activePage, { timeout: 5_000, fallback: 1_500 });
   };
 
-  const clickContinue = async () => {
-    await activePage.locator(continueButtonSelector).first().waitFor({ state: 'visible', timeout: 10_000 });
-    await activePage.locator(continueButtonSelector).first().click();
-    await waitForNetworkIdle(activePage, { timeout: 4_000, fallback: 1_200 });
-  };
-
-  await selectOption('School');
-  await clickContinue();
-
-  await selectOption('Student');
-  await clickContinue();
-
-  await selectOption('A fun and creative project');
-  await activePage.locator(submitButtonSelector).first().waitFor({ state: 'visible', timeout: 10_000 });
-  await activePage.locator(submitButtonSelector).first().click();
-
-  await activePage.waitForURL(/https:\/\/app\.heygen\.com\/(home|projects|dashboard)/i, {
-    timeout: 60_000,
-  });
-  await waitForNetworkIdle(activePage, { timeout: 5_000, fallback: 1_500 });
+  try {
+    await selectInfo();
+  } catch (e) {
+    const currentUrl = activePage.url();
+    if (
+      !currentUrl.includes('app.heygen.com/home') &&
+      !currentUrl.includes('app.heygen.com/projects') &&
+      !currentUrl.includes('app.heygen.com/dashboard')
+    ) {
+      throw e;
+    }
+  }
 
   return activePage;
 }
@@ -696,27 +754,25 @@ export async function loginWithHeygen(
     const browserSession = await launchBrowserSession(accountInfo.email, callbacks);
 
     performHeygenSignup(browserSession.page, accountInfo, callbacks)
-      .then((finalPage) => {
+      .then(async (finalPage) => {
         if (closeMenuall) {
           return;
         }
         browserSession.page = finalPage;
-        bringToFront(finalPage, accountInfo.email);
-        callbacks?.onWaitingForActions?.();
-
-        finalPage.on('close', () => {
-          callbacks?.onSuccess?.();
-        });
-        browserSession.browser.on('disconnected', () => {
-          callbacks?.onSuccess?.();
-        });
+        void bringToFront(finalPage, accountInfo.email, { reason: 'success' }).catch(() => { });
+        await ensurePageReachedTarget(finalPage, callbacks?.targetUrl);
+        callbacks?.onSuccess?.();
       })
-      .catch((error) => {
+      .catch(async (error) => {
         if (closeMenuall) {
           return;
         }
-        callbacks?.onError?.(error as Error);
-        browserSession.closeBrowser();
+        if (error instanceof BrowserDisconnectedError) {
+          await callbacks?.onError?.(new Error('浏览器连接已断开，登录未完成'));
+          return;
+        }
+        await callbacks?.onError?.(error as Error);
+        await browserSession.closeBrowser();
       });
 
     return {

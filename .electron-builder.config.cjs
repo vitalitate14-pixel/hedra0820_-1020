@@ -16,13 +16,14 @@ module.exports = async function () {
     artifactName: 'Hedra自动登入.${version}-${arch}.${ext}',
     files: ['packages/**/dist/**', 'buildResources/**', 'autoUpdateInstaller'],
     asar: false,
+    npmRebuild: false,
     mac: {
       category: 'public.app-category.utilities',
       icon: 'buildResources/icon.icns',
       target: {
         target: 'default',
-        arch: ['x64', 'arm64'],
-        // arch: ['arm64'],
+        // arch: ['x64', 'arm64'],
+        arch: ['arm64'],
       },
       type: 'distribution',
       hardenedRuntime: true,

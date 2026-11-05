@@ -186,8 +186,31 @@ export function getStableProfilePath(email: string) {
   return join(getProfilesRoot(), sanitizeForFolder(email));
 }
 
+const candidateChildrenCache = new Map<string, { expiresAt: number; children: string[] }>();
+const candidateProfileCache = new Map<string, { expiresAt: number; profiles: string[] }>();
+
+function getCandidateChildren(root: string): string[] {
+  const now = Date.now();
+  const cached = candidateChildrenCache.get(root);
+  if (cached && cached.expiresAt > now) return cached.children;
+
+  let children: string[] = [];
+  try {
+    children = readdirSync(root, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name);
+  } catch { }
+  candidateChildrenCache.set(root, { expiresAt: now + 5000, children });
+  return children;
+}
+
 /** 仅返回**已经存在**的账号目录（扫描各容器的一层子目录） */
-function candidateProfileDirs(email: string): string[] {
+export function candidateProfileDirs(email: string): string[] {
+  const cacheKey = email.trim().toLowerCase();
+  const now = Date.now();
+  const cached = candidateProfileCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) return cached.profiles.slice();
+
   const roots = candidateRoots();
   const set = new Set<string>();
   const parts = Array.from(new Set(email.split(/[@.]/).filter(Boolean)));
@@ -209,17 +232,14 @@ function candidateProfileDirs(email: string): string[] {
     for (const name of variants) maybeAdd(join(root, name));
 
     // 模糊扫描现有目录
-    try {
-      const children = readdirSync(root, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name);
-      for (const d of children) {
-        const ok = parts.slice(0, 2).every((p) => d.toLowerCase().includes(p.toLowerCase()));
-        if (ok) maybeAdd(join(root, d));
-      }
-    } catch {}
+    for (const d of getCandidateChildren(root)) {
+      const ok = parts.slice(0, 2).every((p) => d.toLowerCase().includes(p.toLowerCase()));
+      if (ok) maybeAdd(join(root, d));
+    }
   }
-  return Array.from(set);
+  const profiles = Array.from(set);
+  candidateProfileCache.set(cacheKey, { expiresAt: now + 2000, profiles });
+  return profiles.slice();
 }
 
 export function hasSeededProfileByEmail(email: string) {
@@ -289,7 +309,7 @@ export function removeProfileByEmail(email: string) {
   for (const root of candidateProfileDirs(email)) {
     try {
       rmSync(root, { recursive: true, force: true });
-    } catch {}
+    } catch { }
   }
 }
 

@@ -1,0 +1,36 @@
+[2026-02-06T15:27:23.276Z] [ExtensionInstaller] Found extension: 生图插件 at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Imagine_1.0.1
+[2026-02-06T15:27:23.277Z] [ExtensionInstaller] Found extension: Sora at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Sora_2.0.xy
+[2026-02-06T15:27:23.278Z] [ExtensionInstaller] Found extension: 生图插件 at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Imagine_1.0.1
+[2026-02-06T15:27:23.278Z] [ExtensionInstaller] Found extension: Sora at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Sora_2.0.xy
+[2026-02-06T15:27:23.278Z] [ExtensionInstaller] Found 2 extensions to install
+[2026-02-06T15:27:23.288Z] [ExtensionInstaller] Installing via CDP: 生图插件 from /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Imagine_1.0.1
+[2026-02-06T15:27:23.291Z] [ExtensionInstaller] CDP installation failed for 生图插件: cdpSession.send: Protocol error (Extensions.loadUnpacked): Method not available.
+[2026-02-06T15:27:23.291Z] [ExtensionInstaller] CDP method not available: CDP Extensions API not available. Browser needs --enable-unsafe-extension-debugging flag.
+[2026-02-06T15:27:23.291Z] [ExtensionInstaller] Trying UI method...
+[2026-02-06T15:27:24.200Z] [ExtensionInstaller] Found extension: 生图插件 at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Imagine_1.0.1
+[2026-02-06T15:27:24.201Z] [ExtensionInstaller] Found extension: Sora at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Sora_2.0.xy
+[2026-02-06T15:27:24.201Z] [ExtensionInstaller] Found extension: 生图插件 at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Imagine_1.0.1
+[2026-02-06T15:27:24.201Z] [ExtensionInstaller] Found extension: Sora at /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Sora_2.0.xy
+[2026-02-06T15:27:24.201Z] [ExtensionInstaller] Found 2 extensions to install
+[2026-02-06T15:27:24.204Z] [ExtensionInstaller] Installing via CDP: 生图插件 from /Users/ww/Library/Application Support/electron-playwright-auto-login-to-hedrax111/extensions/Imagine_1.0.1
+[2026-02-06T15:27:24.206Z] [ExtensionInstaller] CDP installation failed for 生图插件: cdpSession.send: Protocol error (Extensions.loadUnpacked): Method not available.
+[2026-02-06T15:27:24.207Z] [ExtensionInstaller] CDP method not available: CDP Extensions API not available. Browser needs --enable-unsafe-extension-debugging flag.
+[2026-02-06T15:27:24.207Z] [ExtensionInstaller] Trying UI method...
+[2026-02-06T15:27:24.561Z] [ExtensionInstaller] Attempting UI installation for: 生图插件
+[2026-02-06T15:27:25.099Z] [ExtensionInstaller] Waiting for file chooser...
+[2026-02-06T15:27:25.396Z] [ExtensionInstaller] Attempting UI installation for: 生图插件
+[2026-02-06T15:27:25.920Z] [ExtensionInstaller] Waiting for file chooser...
+[2026-02-06T15:27:28.101Z] [ExtensionInstaller] File chooser approach failed: TimeoutError: page.waitForEvent: Timeout 3000ms exceeded while waiting for event "filechooser"
+=========================== logs ===========================
+waiting for event "filechooser"
+============================================================
+[2026-02-06T15:27:28.101Z] [ExtensionInstaller] Chrome uses showDirectoryPicker which bypasses Playwright file chooser
+[2026-02-06T15:27:28.604Z] [ExtensionInstaller] Attempting UI installation for: Sora
+[2026-02-06T15:27:28.926Z] [ExtensionInstaller] File chooser approach failed: TimeoutError: page.waitForEvent: Timeout 3000ms exceeded while waiting for event "filechooser"
+=========================== logs ===========================
+waiting for event "filechooser"
+============================================================
+[2026-02-06T15:27:28.926Z] [ExtensionInstaller] Chrome uses showDirectoryPicker which bypasses Playwright file chooser
+[2026-02-06T15:27:29.111Z] [ExtensionInstaller] Waiting for file chooser...
+[2026-02-06T15:27:29.429Z] [ExtensionInstaller] Attempting UI installation for: Sora
+[2026-02-06T15:27:29.934Z] [ExtensionInstaller] Waiting for file chooser...

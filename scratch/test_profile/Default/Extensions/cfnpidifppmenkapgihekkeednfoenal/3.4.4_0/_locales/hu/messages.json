@@ -1,0 +1,236 @@
+{
+   "alert_ignore": {
+      "message": "Megértettem a kockázatokat, ennek ellenére megnézném."
+   },
+   "alert_take_to_safety": {
+      "message": "Vissza a biztonsághoz"
+   },
+   "blocked_text_fraud": {
+      "message": "A csalárd oldalak rendszerint megpróbálnak átverni, hogy pénzt küldj nekik, így jutva törvénytelen bevételhez."
+   },
+   "blocked_text_malvertising": {
+      "message": "Ezt az oldalt letiltottuk, hogy megakadályozzuk az átveréssel kapcsolatos további interakciókat.\n\nA támadók deepfake használatával, befektetési lehetőségekkel és más népszerű témák bevetésével próbálják rávenni potenciális áldozataikat, hogy érzékeny adatokat vagy pénzt adjanak, illetve rosszindulatú programok letöltésére."
+   },
+   "blocked_text_malware": {
+      "message": "Veszélyes oldalak próbálnak meg olyan szoftvert telepíteni, amely károsíthatja az eszközt, személyes adatokat gyűjthet vagy a beleegyezésed nélkül működne."
+   },
+   "blocked_text_miner": {
+      "message": "A Miner oldalak az eszköz erőforrásait használják kriptovaluta bányászásra, ezzel negatív hatást gyakorolnak az eszköz használatára és a hardver élettartamára."
+   },
+   "blocked_text_phish": {
+      "message": "Adathalász oldalak próbálnak meg bizalmas információkhoz hozzájutni, mint például a bejelentkezési azonosítók vagy a hitelkártya adatok azáltal, hogy megbízhatónak tüntetik fel magukat. Az eltulajdonított adatokat azután pénzügyi haszonra használhatják."
+   },
+   "blocked_text_pua": {
+      "message": "Az oldal egy PUA-t (Potenciálisan Kéretlen Alkalmazás) próbált meg letölteni eszközödre. Ez a fajta app olyan viselkedést mutat, amely adatvédelmi és biztonsági szempontokból érinti eszközödet és adataidat."
+   },
+   "blocked_text_untrusted": {
+      "message": "Gyanús viselkedés vagy kockázatosnak vélt sajátosságok tapasztalhatók nem megbízható oldalak részéről. Jobban teszed, ha nem látogatod meg ezeket, ha vigyázni szeretnél az adataidra."
+   },
+   "blocked_title_fraud": {
+      "message": "Csalárd oldalt tiltottam le a te védelmedben"
+   },
+   "blocked_title_malvertising": {
+      "message": "Egy átverési hirdetést letiltottunk a védelmedért."
+   },
+   "blocked_title_malware": {
+      "message": "Veszélyes oldalt tiltottam le a te védelmedben"
+   },
+   "blocked_title_miner": {
+      "message": "Miner oldal letiltva a Te védelmedben"
+   },
+   "blocked_title_phish": {
+      "message": "Tolakodó oldalt tiltottam le a te védelmedben"
+   },
+   "blocked_title_pua": {
+      "message": "Egy letöltés blokkolva a védelmed érdekében"
+   },
+   "blocked_title_untrusted": {
+      "message": "Nem megbízható oldalt tiltottam le a te védelmedben"
+   },
+   "checkbox_link_feedback": {
+      "message": "Az aktuális weboldal linkjének hozzáadása"
+   },
+   "extName": {
+      "message": "Használd aBitdefender TrafficLight-t, ha erős és áthatolhatatlan védelmi réteggel szeretnéd megóvni a böngészési élményedet."
+   },
+   "extension_name": {
+      "message": "Bitdefender TrafficLight"
+   },
+   "feedback_description_title": {
+      "message": "Leírás"
+   },
+   "feedback_mail": {
+      "message": "E-mail cím"
+   },
+   "feedback_message": {
+      "message": "Írd le a javaslatodat, vagy az általad tapasztalt problémát."
+   },
+   "feedback_title": {
+      "message": "Visszajelzés"
+   },
+   "footer_feedback_note": {
+      "message": "Problémába ütköztél?"
+   },
+   "invalid_email_text": {
+      "message": "Kérlek, írd be az e-mail címed!"
+   },
+   "invalid_feedback_message_text": {
+      "message": "Kérlek, írd le, hogy milyen problémát tapasztaltál"
+   },
+   "invalid_url_message_text": {
+      "message": "Kérlek, valós url-t adj meg!"
+   },
+   "link_feedback": {
+      "message": "Visszajelzés küldése"
+   },
+   "popup_settings": {
+      "message": "Beállítások"
+   },
+   "popup_text_safe": {
+      "message": "Nem találtunk gyanús elemeket ezen az oldalon."
+   },
+   "product_name": {
+      "message": "TrafficLight"
+   },
+   "settings_add_field_title": {
+      "message": "Weboldal manuális hozzáadása vagy eltávolítása:"
+   },
+   "settings_current_website_add_title": {
+      "message": "Aktuális weboldal hozzáadása a listához"
+   },
+   "settings_exceptions_title": {
+      "message": "Kivételek"
+   },
+   "settings_search_text": {
+      "message": "Ellenőrzi a keresési eredményeket, hogy figyelmeztessen mielőtt veszélyes oldalakat próbálnál megnyitni."
+   },
+   "settings_search_title": {
+      "message": "Kereső segéd"
+   },
+   "settings_threat_text": {
+      "message": "Átvizsgál minden megnyitott oldalt fenyegetések, adathalászat és átverési kísérletek után kutatva."
+   },
+   "settings_threat_title": {
+      "message": "Webes védelem"
+   },
+   "settings_tooltip_text": {
+      "message": "Weboldal eltávolítása a listáról"
+   },
+   "started_feedback_text": {
+      "message": "Kíváncsiak vagyunk a felhasználóink javaslataira. Ha szeretnél kapcsolatba lépni velünk, használd a kapcsolatfelvételi űrlapot."
+   },
+   "started_feedback_title": {
+      "message": "Visszajelzés küldése"
+   },
+   "started_search_text": {
+      "message": "A TrafficLight megjelöli a keresési találataidban megjelenő veszélyes, vagy csaló weboldalakat."
+   },
+   "started_search_title": {
+      "message": "Kiemelt figyelmeztetéssel jelöli a keresési találataidban megjelenő kockázatos weboldalakat."
+   },
+   "started_threat_text": {
+      "message": "A TrafficLight minden egyes alkalommal megvizsgálja és blokkolja azokat a felkeresett oldalakat, amelyek online fenyegetéseket, adathalászatot vagy csalási kísérletet tartalmaznak."
+   },
+   "started_threat_title": {
+      "message": "Védelem az online fenyegetésekkel, adathalászattal és átverési kísérletekkel szemben"
+   },
+   "started_tracker_text": {
+      "message": "A nyomkövetők olyan weboldalakba beépített kódrészletek, amelyek nyomon követik és elemzik a böngészési tevékenységeidet. A TrafficLight könnyedén azonosítja és listázza őket."
+   },
+   "started_tracker_title": {
+      "message": "Azonosítja azokat a nyomkövetőket, amelyek jelentéseket küldenek a böngészési tevékenységeidről"
+   },
+   "started_welcome_text": {
+      "message": "Használd a TrafficLight-t, ha erős és áthatolhatatlan védelmi réteggel szeretnéd megóvni a böngészési élményedet."
+   },
+   "submit_result_failed_text": {
+      "message": "Sikertelen küldés"
+   },
+   "text_disabled_recommend": {
+      "message": "Az engedélyezéshez menj a Beállítások menübe."
+   },
+   "text_disabled_search_analyzer": {
+      "message": "A Keresési tanácsadó ki van kapcsolva. Az engedélyezéshez menj a beállítások menübe."
+   },
+   "text_disabled_threat_filter": {
+      "message": "A Webvédelem ki van kapcsolva. Az engedélyezéshez nyisd meg a beállítások menüt."
+   },
+   "text_fraud": {
+      "message": "Ez az oldal egy átverési kísérlet része."
+   },
+   "text_malvertising": {
+      "message": "Ez az oldal egy átverési hirdetés része."
+   },
+   "text_malware": {
+      "message": "Olyan elemeket találtunk, amelyek veszélyesek lehetnek az eszközödre nézve."
+   },
+   "text_miner": {
+      "message": "Az oldal megpróbálta felhasználni az eszközöd erőforrásait kriptovaluta bányászatra, ezért blokkoltuk."
+   },
+   "text_phish": {
+      "message": "Ez az oldal egy adathalászati kísérlet része."
+   },
+   "text_pua": {
+      "message": "Az oldal megpróbált letölteni egy PUA-t (potenciálisan nemkívánatos app) az eszközödre, ezért blokkoltuk."
+   },
+   "text_session_whitelist_popup": {
+      "message": "Ezt az oldalt kihagyjuk az ellenőrzésből az aktuális böngészési folyamat során."
+   },
+   "text_untrusted": {
+      "message": "Ez az oldal valószínűleg biztonságos, de a múltban voltak ehhez kapcsolódó biztonsági kockázatok."
+   },
+   "text_whitelist": {
+      "message": "Ha biztos vagy benne, hogy ez a weboldal nem veszélyes, hozzáadhatod {link}a Kivételek listájához{link}."
+   },
+   "text_whitelist_cont": {
+      "message": "Tisztában kell lenned azzal, hogy nem kapsz figyelmeztetést, ha bármilyen fenyegetés jelenne meg ezen az oldalon."
+   },
+   "text_whitelist_popup": {
+      "message": "Ezt az oldalt kihagyjuk az ellenőrzésből, mivel szerepel a Kivételek listáján."
+   },
+   "text_whitelist_submit": {
+      "message": "A kivételek listájához hozzáadott URL-eket kihagyjuk az ellenőrzésből. Nem kapsz figyelmeztetést az ezeken az oldalakon található fenyegetésekről."
+   },
+   "text_whitelist_toast": {
+      "message": "A weboldal hozzá lett adva a kivételek listájához"
+   },
+   "title_disabled_search_analyzer": {
+      "message": "Nem lehet átvizsgálni a keresési találatokat"
+   },
+   "title_disabled_threat_filter": {
+      "message": "Ez az oldal nem vizsgálható át"
+   },
+   "title_fraud": {
+      "message": "Csalási kísérletet észleltünk"
+   },
+   "title_malvertising": {
+      "message": "Átverési hirdetést észleltünk"
+   },
+   "title_malware": {
+      "message": "Fenyegetést találtunk.!"
+   },
+   "title_miner": {
+      "message": "Adathalász kísérletet észleltünk"
+   },
+   "title_phish": {
+      "message": "Adathalász kísérletet észleltünk"
+   },
+   "title_pua": {
+      "message": "Potenciálisan nemkívánatos app letöltést észleltünk"
+   },
+   "title_safe": {
+      "message": "Ez az oldal biztonságos"
+   },
+   "title_untrusted": {
+      "message": "Azonosítottunk egy nem megbízható domaint"
+   },
+   "title_whitelist": {
+      "message": "Kivételek közé tartozó oldal azonosítva"
+   },
+   "web_protection_text": {
+      "message": "A webvédelmet biztosítja:"
+   },
+   "web_protection_title": {
+      "message": "Bitdefender webvédelem"
+   }
+}

@@ -1,6 +1,6 @@
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import type { AccountInfo, LoginCallbacks } from './LoginCommon';
-import { addHighlightBorder, launchBrowserSession } from './LoginCommon';
+import { addHighlightBorder, launchBrowserSession, BrowserDisconnectedError, ensurePageReachedTarget } from './LoginCommon';
 import type { Page } from 'playwright-core';
 import { useSelector } from './CommonSelector';
 import { sleep } from './LoginCommon';
@@ -14,22 +14,20 @@ export async function loginWithEmail(accountInfo: AccountInfo, callbacks?: Login
     const browserSession = await launchBrowserSession(accountInfo.email, callbacks);
 
     performLoginWithEmail(browserSession.page, accountInfo, callbacks)
-      .then(() => {
+      .then(async () => {
         if (closeMenuall) {
           return;
         }
-        bringToFront(browserSession.page, accountInfo.email);
-        callbacks?.onWaitingForActions?.();
-
-        browserSession.page.on('close', () => {
-          callbacks?.onSuccess?.();
-        });
-        browserSession.browser.on('disconnected', () => {
-          callbacks?.onSuccess?.();
-        });
+        void bringToFront(browserSession.page, accountInfo.email, { reason: 'success' }).catch(() => { });
+        await ensurePageReachedTarget(browserSession.page, callbacks?.targetUrl);
+        callbacks?.onSuccess?.();
       })
       .catch((error) => {
         if (closeMenuall) {
+          return;
+        }
+        if (error instanceof BrowserDisconnectedError) {
+          callbacks?.onError?.(new Error('浏览器连接已断开，登录未完成'));
           return;
         }
         callbacks?.onError?.(error as Error);
@@ -90,7 +88,6 @@ async function performLoginWithEmail(
   const emailInput = await page.$(
     'input[placeholder="Your email address"],input[placeholder="您的邮箱地址"]',
   );
-
   await emailInput?.fill(loginEmail);
 
 
@@ -111,9 +108,9 @@ async function performLoginWithEmail(
     page.waitForLoadState('domcontentloaded'),
     clickBySelector('_create-account-button'),
   ]);
-  
+
   // 包装一个只在成功时 resolve、超时时不 reject 的 Promise，便于 Promise.race
-  const okOrNever = <T>(p: Promise<T>): Promise<T> => p.catch(() => new Promise<T>(() => {}));
+  const okOrNever = <T>(p: Promise<T>): Promise<T> => p.catch(() => new Promise<T>(() => { }));
 
   // 在主文档或任意 iframe 中等待验证码输入框出现（避免 iframe / 可见性状态导致的找不到）
   const waitForVerificationCode = async (timeoutMs = 40_000) => {
@@ -125,7 +122,7 @@ async function performLoginWithEmail(
         .first()
         .waitFor({ state: 'attached', timeout: half });
       return;
-    } catch {}
+    } catch { }
     // 再尝试所有 iframe（任意域名的 iframe 通过 frameLocator 进入）
     const iframeLocator = page.frameLocator('iframe').locator('input[name="code"]');
     await iframeLocator.first().waitFor({ state: 'attached', timeout: timeoutMs - half });
@@ -146,12 +143,12 @@ async function performLoginWithEmail(
     //   })
     //   .then(() => ({ type: 'account-exists', element: null })),
 
- okOrNever(waitForVerificationCode().then(() => ({ type: 'verification-code', element: null }))),
+    okOrNever(waitForVerificationCode().then(() => ({ type: 'verification-code', element: null }))),
     okOrNever(
       page
-      //  .locator("//*[contains(text(),'This account already exists')]")
+        //  .locator("//*[contains(text(),'This account already exists')]")
 
-     .locator(
+        .locator(
           "//*[contains(text(),'This account already exists') or contains(text(),'该账户已存在')]",
         )
 
@@ -161,8 +158,8 @@ async function performLoginWithEmail(
     ),
     okOrNever(
       page
-     //   .locator("//*[contains(text(),'This email is not available')]")
-       .locator(
+        //   .locator("//*[contains(text(),'This email is not available')]")
+        .locator(
           "//*[contains(text(),'This email is not available') or contains(text(),'该邮箱不可用') or contains(text(),'该邮箱已存在')]",
         )
 
@@ -174,11 +171,11 @@ async function performLoginWithEmail(
     // hedra 要求重置密码
     okOrNever(
       page
-      //  .locator("//*[contains(text(),'Invalid email or password')]")
+        //  .locator("//*[contains(text(),'Invalid email or password')]")
 
-      .locator(
+        .locator(
           "//*[contains(text(),'Invalid email or password') or contains(text(),'邮箱或密码不正确')]",
-       )
+        )
 
         .first()
         .waitFor({ state: 'visible', timeout: 30_000 })
@@ -192,7 +189,7 @@ async function performLoginWithEmail(
   if (res.type === 'account-exists') {
     console.log('该账户已存在');
     throw new Error('该账户已存在');
- } else if (res.type === 'password-reset') {
+  } else if (res.type === 'password-reset') {
     console.log('该账户需要重置密码(hedra 要求）');
     throw new Error('该账户需要重置密码(hedra 要求）');
   } else if (res.type === 'email-not-available') {
@@ -236,24 +233,33 @@ async function performLoginWithEmail(
     let isLoginPage = false;
     while (!isLoginPage) {
       try {
-        const res = await page.waitForURL('https://www.hedra.com/app/home', {
+        // 检查浏览器是否仍然连接，防止死循环
+        if (!page.context().browser()?.isConnected()) {
+          console.log('[LoginWithEmail] 浏览器已断开，退出等待循环');
+          return;
+        }
+        await page.waitForURL('https://www.hedra.com/app/home', {
           timeout: 1_000,
         });
         isLoginPage = true;
 
         await sleep(1);
         await deleteCookieConfirm();
-        await page.waitForSelector('.lucide-circle', {
-          timeout: 30_000,
-        });
-        // 同意所有条款
+        await page.waitForSelector('.lucide-circle', { timeout: 30_000 });
         const checkboxes = await page.$$('.lucide-circle');
         await deleteCookieConfirm();
-
         for (const checkbox of checkboxes) {
           await checkbox.click();
         }
       } catch (e) {
+        try {
+          if (!page.context().browser()?.isConnected()) {
+            console.log('[LoginWithEmail] 浏览器已断开，退出等待循环');
+            return;
+          }
+        } catch {
+          return;
+        }
         isLoginPage = false;
       }
     }

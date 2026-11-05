@@ -3,7 +3,7 @@
 export const ORD_PREFIX = "\u200Bord:";
 
 export function isHiddenOrdTag(t: any): boolean {
-  return typeof t === 'string' && (t.startsWith(ORD_PREFIX) || t.startsWith('ord:'));
+  return typeof t === 'string' && (t.startsWith('__ord_') || /^[\s\u200B]*ord:/i.test(t));
 }
 
 export function stripOrdTags(arr?: any[]): any[] {

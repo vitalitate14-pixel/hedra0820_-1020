@@ -48,7 +48,8 @@ const config = {
         entryFileNames: '[name].cjs',
       },
     },
-    emptyOutDir: false,
+    // Ensure we don't ship stale compiled files when rebuilding the main process
+    emptyOutDir: true,
     reportCompressedSize: false,
   },
   plugins: [injectAppVersion()],

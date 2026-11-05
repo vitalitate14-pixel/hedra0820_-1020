@@ -9,6 +9,12 @@ export enum AccountStatusEnum {
 export type SettingsType = {
   chromeExecutablePath: string;
   runFlag: boolean;
+  autoCloseBrowserOnSuccess?: boolean;
+  autoCloseBrowserOnSuccessDelaySec?: number;
+  // Google reCAPTCHA 出现时，是否保留浏览器供用户手动完成验证
+  allowManualGoogleRecaptcha?: boolean;
+  // 后台静默登录：不抢焦点，只有需要人工验证时才置顶（默认开启）
+  backgroundLogin?: boolean;
   // 自动排列相关设置
   autoArrange?: boolean;
   gridCols?: number;
@@ -47,4 +53,7 @@ export type SettingsType = {
   menuSelectedColor?: string;
   avatarSize?: number;
   badgeSize?: number;
+  // 自定义扩展插件目录
+  extensionsPath?: string;
+  enableNoteWidget?: boolean;
 };

@@ -1,19 +1,19 @@
 {
-  "name": "electron-playwright-auto-login-to-hedrax11",
+  "name": "electron-playwright-auto-login-to-hedrax111",
   "description": "Electron + Playwright + Auto Login to Hedra",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "private": true,
   "author": "CarlJin",
   "main": "packages/main/dist/index.cjs",
   "scripts": {
     "serve": "esno scripts/watch.ts",
-    "build": "npm run build:main && npm run build:preload && npm run build:renderer",
+    "build": "npm run build:browser-switcher && npm run build:main && npm run build:preload && npm run build:renderer",
     "build:main": "cd ./packages/main && vite build",
     "build:preload": "cd ./packages/preload && vite build",
     "build:renderer": "cd ./packages/renderer && vite build",
     "compile:clear": "rimraf ./dist",
     "compile": "pnpm run build && run-s compile:*",
-    "compile:mac": "cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --mac",
+    "compile:mac": "npm run ensure:sqlite && cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --mac",
     "compile:win": "cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --win",
     "compile:linux": "cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --linux",
     "compile:current": "node ./scripts/compile-current.cjs",
@@ -22,10 +22,12 @@
     "typecheck:preload": "tsc --noEmit -p packages/preload/tsconfig.json",
     "typecheck:renderer": "tsc --noEmit -p packages/renderer/tsconfig.json",
     "typecheck": "npm run typecheck:main && npm run typecheck:preload && npm run typecheck:renderer",
+    "ensure:sqlite": "./node_modules/.bin/node-pre-gyp install --directory=./node_modules/sqlite3 --target_arch=x64 && ./node_modules/.bin/node-pre-gyp install --directory=./node_modules/sqlite3 --target_arch=arm64",
     "postinstall": "cross-env ELECTRON_RUN_AS_NODE=1 node scripts/update-electron-vendors.mjs",
     "format": "npx prettier --write \"**/*.{js,mjs,cjs,ts,mts,cts,tsx,ts,json}\"",
     "test": "node ./scripts/test.cjs",
-    "checkUpdate": "cross-env NPM_CHECK_INSTALLER=pnpm npm-check -u -i"
+    "checkUpdate": "cross-env NPM_CHECK_INSTALLER=pnpm npm-check -u -i",
+    "build:browser-switcher": "node scripts/build-browser-switcher.cjs"
   },
   "devDependencies": {
     "@ant-design/icons": "^5.5.1",
@@ -34,6 +36,7 @@
     "@handsontable/react": "^13.0.0",
     "@iconify/react": "^6.0.0",
     "@inquirer/prompts": "^1.2.3",
+    "@types/better-sqlite3": "^7.6.13",
     "@types/lodash": "^4.17.13",
     "@types/node": "22.8.7",
     "@types/react": "^18.3.12",
@@ -88,6 +91,7 @@
     "@iconify-icons/mdi": "^1.2.48",
     "@mapbox/node-pre-gyp": "^2.0.0",
     "adm-zip": "^0.5.16",
+    "better-sqlite3": "11.3.0",
     "electron-log": "=4.4.8",
     "electron-version-deployer-cli": "^0.4.3",
     "get-port": "^5.1.1",
@@ -100,6 +104,7 @@
     "sqlite3": "=5.1.6",
     "totp-generator": "=0.0.14",
     "typeorm": "^0.3.17",
-    "user-agents": "^1.1.346"
+    "user-agents": "^1.1.346",
+    "ws": "^8.18.3"
   }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react';
-import { stripOrdTags } from '@renderer/utils/tags';
+import { stripOrdTags, isHiddenOrdTag } from '@renderer/utils/tags';
 import type { AccountMeta } from '@main/helpers/metaStore';
 
 export interface GroupManagerOptions {
@@ -15,7 +15,7 @@ export function useGroupManager(
   const readGroups = useCallback((): string[] => {
     try {
       return (JSON.parse(localStorage.getItem(storageKey) || '[]') || [])
-        .filter(Boolean)
+        .filter(tag => tag && !isHiddenOrdTag(tag))
         .map(String);
     } catch {
       return [];

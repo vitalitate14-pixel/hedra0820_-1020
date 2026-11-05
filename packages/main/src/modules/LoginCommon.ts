@@ -1,3 +1,4 @@
+import { watchChromeContinuePrompt, watchGoogleOptionalPrompts } from './GoogleOptionalPrompts';
 /**
  * 登录模块公共逻辑
  * 包含共享的类型定义、工具函数和浏览器会话管理
@@ -5,12 +6,25 @@
 
 import { Page, chromium, Browser } from 'playwright-core';
 import path from 'path';
-import { exec, ChildProcess } from 'child_process';
+import { spawn, ChildProcess } from 'child_process';
 import getPort from 'get-port';
 import { db } from '@main/db/DBServer';
 import { app } from 'electron';
 import { existsSync } from 'fs';
 import { ensureSeedProfileForEmail, getStableProfilePath } from '@main/helpers/bookmarksTemplate';
+import { autoInstallExtensions, getExtensionsToInstall } from './ExtensionInstaller';
+import { injectNoteHelperToContext } from '@main/helpers/noteInjector';
+import { closeBrowserGracefully } from '@main/helpers/gracefulBrowserClose';
+import { isBackgroundLoginEnabled } from '@main/helpers/bringToFrontHelper';
+import { BackgroundBrowserProcess, createBackgroundPage, launchMacBackgroundBrowser } from '@main/helpers/backgroundBrowser';
+
+// 浏览器断开连接错误类
+export class BrowserDisconnectedError extends Error {
+  constructor(message = '浏览器已断开连接') {
+    super(message);
+    this.name = 'BrowserDisconnectedError';
+  }
+}
 
 // 账户信息接口
 export interface AccountInfo {
@@ -25,7 +39,7 @@ export interface BrowserSession {
   page: Page;
   port: number;
   profilePath: string;
-  process: ChildProcess;
+  process: ChildProcess | BackgroundBrowserProcess;
   closeBrowser: () => Promise<void>;
 }
 
@@ -33,8 +47,45 @@ export interface BrowserSession {
 export interface LoginCallbacks {
   onSuccess?: () => void;
   onWaitingForActions?: () => void;
-  onError?: (error: Error) => void;
+  onError?: (error: Error) => void | Promise<void>;
   onFileDownloaded?: (filePath: string) => void;
+  targetUrl?: string;
+}
+
+export function normalizeTargetUrl(targetUrl?: string): string {
+  const raw = String(targetUrl || '').trim();
+  if (!raw) return '';
+  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+}
+
+function isTargetReached(currentUrl: string, targetUrl: string): boolean {
+  try {
+    const current = new URL(currentUrl);
+    const target = new URL(targetUrl);
+    if (current.origin !== target.origin) return false;
+    const currentPath = current.pathname.replace(/\/+$/, '');
+    const targetPath = target.pathname.replace(/\/+$/, '');
+    if (!targetPath || targetPath === '') return true;
+    return currentPath === targetPath || currentPath.startsWith(`${targetPath}/`);
+  } catch {
+    return currentUrl.startsWith(targetUrl);
+  }
+}
+
+export async function ensurePageReachedTarget(page: Page, targetUrl?: string): Promise<void> {
+  const normalizedTarget = normalizeTargetUrl(targetUrl);
+  if (!normalizedTarget) return;
+
+  const currentUrl = page.url();
+  if (!isTargetReached(currentUrl, normalizedTarget)) {
+    await page.goto(normalizedTarget, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    await sleep(2);
+  }
+
+  const finalUrl = page.url();
+  if (!isTargetReached(finalUrl, normalizedTarget)) {
+    throw new Error(`未进入目标页面：${normalizedTarget}`);
+  }
 }
 
 // 工具函数
@@ -42,36 +93,87 @@ export function sleep(second: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, second * 1000));
 }
 
+// 检查浏览器是否仍然连接
+export function isBrowserConnected(browser: Browser): boolean {
+  try {
+    return browser.isConnected();
+  } catch {
+    return false;
+  }
+}
+
+// 创建一个可中断的 sleep，当浏览器断开时立即返回
+export async function sleepWithCheck(
+  second: number,
+  browser: Browser,
+  checkInterval = 0.5,
+): Promise<boolean> {
+  const totalMs = second * 1000;
+  const intervalMs = checkInterval * 1000;
+  let elapsed = 0;
+
+  while (elapsed < totalMs) {
+    if (!isBrowserConnected(browser)) {
+      return false; // 浏览器已断开
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, totalMs - elapsed)));
+    elapsed += intervalMs;
+  }
+  return true; // 正常完成
+}
+
 export async function checkPortAvailable(port: number, timeout = 120000): Promise<boolean> {
+  const http = require('http');
   const maxAttempts = Math.ceil(timeout / 1000);
   let attempts = 0;
 
-  const checkPort = async (): Promise<boolean> => {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1000);
+  const checkPort = (): Promise<boolean> => {
+    return new Promise((resolve) => {
+      const req = http.get(
+        {
+          hostname: '127.0.0.1',
+          port: port,
+          path: '/json/version',
+          timeout: 2000,
+        },
+        (res: any) => {
+          if (res.statusCode === 200) {
+            let data = '';
+            res.on('data', (chunk: string) => {
+              data += chunk;
+            });
+            res.on('end', () => {
+              try {
+                const json = JSON.parse(data);
+                if (json && json.webSocketDebuggerUrl) {
+                  resolve(true);
+                } else {
+                  resolve(false);
+                }
+              } catch {
+                resolve(false);
+              }
+            });
+          } else {
+            resolve(false);
+          }
+        }
+      );
 
-      const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
-        method: 'GET',
-        signal: controller.signal,
+      req.on('error', () => {
+        resolve(false);
       });
 
-      clearTimeout(timeoutId);
-
-      if (response.status === 200) {
-        const data = await response.json();
-        if (data && data.webSocketDebuggerUrl) {
-          return true;
-        }
-      }
-      return false;
-    } catch (error) {
-      return false;
-    }
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(false);
+      });
+    });
   };
 
   do {
     if (await checkPort()) {
+      console.log(`[checkPortAvailable] 端口 ${port} 已就绪`);
       return true;
     }
     attempts++;
@@ -80,6 +182,7 @@ export async function checkPortAvailable(port: number, timeout = 120000): Promis
     }
   } while (attempts < maxAttempts);
 
+  console.log(`[checkPortAvailable] 端口 ${port} 超时未就绪 (尝试 ${attempts} 次)`);
   return false;
 }
 
@@ -137,29 +240,25 @@ export function calculateWindowPosition(port: number, email?: string): { x: numb
 }
 
 // 启动浏览器进程
-export function launchBrowserProcess(
+export async function launchBrowserProcess(
   port: number,
   profilePath: string,
   configs: any,
   email: string,
-): ChildProcess {
+  options?: { background?: boolean },
+): Promise<ChildProcess | BackgroundBrowserProcess> {
   const windowPosition = calculateWindowPosition(port, email);
-  let extPaths: string[] = [];
 
-  // 先禁用 vpn
-  if (false && ifVpnExtExist()) {
-    extPaths.push(path.join(app.getPath('userData'), 'ext', 'vpnExtension'));
-  }
-
+  // Chrome 139+ 已移除 --load-extension 命令行参数
+  // 扩展通过 CDP Extensions.loadUnpacked 在浏览器启动后安装（见 launchBrowserSession）
   const launchArgs = [
-    `--user-data-dir="${path.dirname(profilePath)}"`,
-    `--profile-directory="${path.basename(profilePath)}"`,
+    `--user-data-dir=${path.dirname(profilePath)}`,
+    `--profile-directory=${path.basename(profilePath)}`,
     `--remote-debugging-port=${port}`,
     `--no-first-run`,
     `--width=1080`,
     `--height=720`,
     `--window-position=${windowPosition.x},${windowPosition.y}`,
-    `--window-name=${path.basename(profilePath)}`,
     `--no-default-browser-check`,
     `--disable-extensions-file-access-check`,
     `--disable-save-password-bubble`,
@@ -167,17 +266,16 @@ export function launchBrowserProcess(
     `--window-size=1080,720`,
     `--lang=en-US`,
     `--window-name=${btoa(email).replace(/=/g, '')}`,
-
-    ...(extPaths.length > 0
-      ? [
-          '--disable-extensions-except=' +
-            extPaths.map((str) => `"${str.replaceAll('\\', '/')}"`).join(','),
-        ]
-      : []),
-    ...(extPaths.length > 0
-      ? ['--load-extension=' + extPaths.map((str) => `"${str.replaceAll('\\', '/')}"`).join(',')]
-      : []),
+    // 启用 CDP Extensions API，用于通过 CDP 安装扩展
+    `--enable-unsafe-extension-debugging`,
+    `--disable-blink-features=AutomationControlled`,
+    // 后台运行时不降速：窗口被遮挡/不在前台时，Chrome 默认会限速定时器和渲染，导致自动化卡住
+    `--disable-background-timer-throttling`,
+    `--disable-backgrounding-occluded-windows`,
+    `--disable-renderer-backgrounding`,
   ];
+
+  if (options?.background) launchArgs.push('--no-startup-window');
 
   const executablePath = configs.executablePath;
 
@@ -185,13 +283,41 @@ export function launchBrowserProcess(
     throw new Error('executablePath 未配置！');
   }
 
-  const command = [`"${executablePath}"`, ...launchArgs].join(' ');
+  // 详细日志
+  console.log('='.repeat(60));
+  console.log('[Browser Launch] Email:', email);
+  console.log('[Browser Launch] Profile Path:', profilePath);
+  console.log('[Browser Launch] Extensions: via CDP after launch');
+  console.log('[Browser Launch] Executable:', executablePath);
+  console.log('[Browser Launch] Args:', launchArgs.join(' '));
+  console.log('='.repeat(60));
 
-  const browserProcess = exec(command, (error, stdout, stderr) => {
-    if (error) {
-      console.error(`执行命令时出错: ${error.message}`);
-      return;
+  // 使用 spawn 代替 exec，避免 stdout 缓冲溢出（exec 默认 1MB 限制）
+  const browserProcess = options?.background && process.platform === 'darwin'
+    ? await launchMacBackgroundBrowser(executablePath, launchArgs)
+    : spawn(executablePath, launchArgs, { detached: true, stdio: 'ignore' });
+  if (browserProcess instanceof ChildProcess) browserProcess.unref();
+
+  if (browserProcess.pid) {
+    try {
+      const { emailToPidMap } = require('@main/helpers/chromeOperator');
+      emailToPidMap.set(email, browserProcess.pid);
+
+      db.Settings.getSettings().then((settings) => {
+        if (!options?.background && settings?.enableNoteWidget !== false) {
+          const { createNoteWidget } = require('@main/helpers/noteWidgetManager');
+          createNoteWidget(browserProcess.pid!, { email });
+        }
+      }).catch((e) => {
+        console.error('[Browser Launch] Failed to load settings for NoteWidget:', e);
+      });
+    } catch (e) {
+      console.error('[Browser Launch] Failed to initialize NoteWidget:', e);
     }
+  }
+
+  browserProcess.on('error', (error) => {
+    console.error(`[Browser Launch] 启动浏览器时出错: ${error.message}`);
   });
 
   return browserProcess;
@@ -216,68 +342,136 @@ export async function launchBrowserSession(
     profilePath = ensureSeedProfileForEmail(email, { forceBookmarks: true });
   }
   // 读取Default下的配置文件
-  profilePath = path.join(profilePath + '/Default');
+  profilePath = path.join(profilePath, 'Default');
 
-  const browserProcess = launchBrowserProcess(port, profilePath, configs, email);
+  const background = await isBackgroundLoginEnabled();
+  const browserProcess = await launchBrowserProcess(port, profilePath, configs, email, { background });
+  let connectedBrowser: Browser | undefined;
+  try {
+    const isPortAvailable = await checkPortAvailable(port, 30_000);
+    if (!isPortAvailable) {
+      throw new Error(`浏览器启动超时 端口 ${port} 未能成功打开`);
+    }
 
-  const isPortAvailable = await checkPortAvailable(port, 30_000);
-  if (!isPortAvailable) {
-    throw new Error(`浏览器启动超时 端口 ${port} 未能成功打开`);
-  }
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, {
+      timeout: 10_000,
+    });
 
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, {
-    timeout: 10_000,
-  });
+    connectedBrowser = browser;
+    const context = browser.contexts()[0];
 
-  const context = browser.contexts()[0];
+    // 让页面认为自己处于前台（document.hasFocus() 为 true），避免后台时站点逻辑不触发
+    if (background) {
+      const enableFocusEmulation = async (p: Page) => {
+        try {
+          const s = await context.newCDPSession(p);
+          await s.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+        } catch { /* 页面已关闭等情况忽略 */ }
+      };
+      context.pages().forEach((p) => { void enableFocusEmulation(p); });
+      context.on('page', (p) => { void enableFocusEmulation(p); });
+    }
 
-  const page = await context.newPage();
+    const stopGooglePromptWatcher = watchGoogleOptionalPrompts(context);
+    browserProcess.once('exit', stopGooglePromptWatcher);
+    browser.once('disconnected', stopGooglePromptWatcher);
+    const stopChromePromptWatcher = watchChromeContinuePrompt(browserProcess.pid);
+    browserProcess.once('exit', stopChromePromptWatcher);
+    browser.once('disconnected', stopChromePromptWatcher);
 
-  // 链接 VPN
-  /*   {
-    if (ifVpnExtExist()) {
-      await page.goto('chrome-extension://omghfjlpggmjjaagoclmmobgdodcjboh/popup/popup.html');
-      // 等待页面加载完成
-      await page.waitForLoadState('networkidle');
+    // 注入网页端富文本备注服务
+    await injectNoteHelperToContext(context, { email });
 
-      if (await page.$(`input[value="Accept"]`)) {
-        await page.click(`input[value="Accept"]`);
+    const page = background ? await createBackgroundPage(browser, context) : await context.newPage();
+
+    // 链接 VPN
+    /*   {
+      if (ifVpnExtExist()) {
+        await page.goto('chrome-extension://omghfjlpggmjjaagoclmmobgdodcjboh/popup/popup.html');
+        // 等待页面加载完成
+        await page.waitForLoadState('networkidle');
+
+        if (await page.$(`input[value="Accept"]`)) {
+          await page.click(`input[value="Accept"]`);
+        }
+
+        await page.waitForSelector("//*[contains(text(),'Start VPN')]");
+        await page.click("//*[contains(text(),'Start VPN')]");
+
+        await page.waitForSelector('text=Your Privacy is protected');
       }
+    } */
 
-      await page.waitForSelector("//*[contains(text(),'Start VPN')]");
-      await page.click("//*[contains(text(),'Start VPN')]");
+    const session = await context.newCDPSession(page);
+    session.on('Browser.downloadProgress', (event) => {
+      if (event.state === 'completed' && event.filePath) {
+        callbacks?.onFileDownloaded?.(event.filePath);
+      }
+    });
+    await session.send('Browser.setDownloadBehavior', {
+      behavior: 'default',
+      eventsEnabled: true,
+    });
 
-      await page.waitForSelector('text=Your Privacy is protected');
+    // 方案 B: 在浏览器启动后通过 UI 自动安装扩展
+    // 这完全绕过 Chrome 的 HMAC 签名验证，100% 可靠
+    const extensionsToInstall = getExtensionsToInstall();
+    if (extensionsToInstall.length > 0) {
+      console.log(`[launchBrowserSession] 发现 ${extensionsToInstall.length} 个扩展待安装，开始通过 UI 安装...`);
+      try {
+        await autoInstallExtensions(page, browser);
+        console.log('[launchBrowserSession] 扩展安装完成');
+      } catch (e) {
+        console.error('[launchBrowserSession] 扩展安装失败:', e);
+        // 不阻止后续登录流程
+      }
     }
-  } */
 
-  const session = await context.newCDPSession(page);
-  session.on('Browser.downloadProgress', (event) => {
-    if (event.state === 'completed' && event.filePath) {
-      callbacks?.onFileDownloaded?.(event.filePath);
-    }
-  });
-  await session.send('Browser.setDownloadBehavior', {
-    behavior: 'default',
-    eventsEnabled: true,
-  });
-  const closeBrowser = async () => {
-    try {
-      browserProcess.kill();
-      await browser.close();
-    } catch (error) {
-      // 忽略关闭错误
-    }
-  };
+    let closing: Promise<void> | undefined;
+    const closeBrowser = () => {
+      if (closing) return closing;
+      stopChromePromptWatcher();
+      stopGooglePromptWatcher();
+      closing = (async () => {
+        try {
+          await closeBrowserGracefully({
+            // connectOverCDP 下 browser.close() 只断开连接，需显式请求 Chrome 正常退出。
+            requestClose: async () => {
+              const session = await browser.newBrowserCDPSession();
+              await session.send('Browser.close');
+            },
+            isAlive: () => !!browserProcess.pid && browserProcess.exitCode === null && browserProcess.signalCode === null,
+            terminate: signal => { browserProcess.kill(signal); },
+          });
+        } finally {
+          void browser.close().catch(() => {});
+        }
+      })();
+      return closing;
+    };
 
-  return {
-    browser,
-    page,
-    port,
-    profilePath,
-    process: browserProcess,
-    closeBrowser,
-  };
+    return {
+      browser,
+      page,
+      port,
+      profilePath,
+      process: browserProcess,
+      closeBrowser,
+    };
+  } catch (error) {
+    // 后台启动成功但初始化失败，也要关闭浏览器，避免遗留不可见进程。
+    await closeBrowserGracefully({
+      requestClose: async () => {
+        if (!connectedBrowser?.isConnected()) return;
+        const session = await connectedBrowser.newBrowserCDPSession();
+        await session.send('Browser.close');
+      },
+      isAlive: () => !!browserProcess.pid && browserProcess.exitCode === null && browserProcess.signalCode === null,
+      terminate: signal => { browserProcess.kill(signal); },
+    }).catch(closeError => console.error('[Browser Launch] 初始化失败后的清理失败:', closeError));
+    if (connectedBrowser) void connectedBrowser.close().catch(() => {});
+    throw error;
+  }
 }
 
 export async function addHighlightBorder(page: Page) {

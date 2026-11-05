@@ -4,10 +4,14 @@ import { get } from 'lodash';
 import { SWRConfig } from 'swr';
 
 export function SWRProvider(props: { children: ReactNode }) {
-  async function fetcher(resource: unknown[]) {
+  async function fetcher(resource: unknown) {
     try {
+      if (!Array.isArray(resource) || resource.length === 0) {
+        return Promise.reject(new Error('未知的请求参数'));
+      }
+
       const path = resource[0] as string;
-      const args = resource.slice(1);
+      const args = (resource as unknown[]).slice(1);
 
       const method = get(window.db, path, false) as any;
       if (method) {
@@ -27,7 +31,7 @@ export function SWRProvider(props: { children: ReactNode }) {
         shouldRetryOnError: false,
         onError: (error) => {
           console.error(error);
-          ErrorMessage(error.toString());
+          ErrorMessage(error?.message ?? String(error));
         },
       }}
     >

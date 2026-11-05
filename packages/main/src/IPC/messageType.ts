@@ -13,9 +13,8 @@ export type RenderMessage = {
 
   //  检查浏览器路径是否存在且可执行
   browserPathExistAndExecutable(path: string): Promise<boolean>;
-  (path: string): Promise<boolean>;
 
-  runAccountsByIDs(ids: number[], type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen'): Promise<void>;
+  runAccountsByIDs(ids: number[], type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen' | 'dreamina' | 'dreamina_G' | 'hailuo_G', targetUrl?: string): Promise<void>;
 
   //  根据账号 ID 置顶浏览器（已移除）
 
@@ -36,23 +35,54 @@ export type RenderMessage = {
   importPresetBookmarks(): Promise<any>;
   applyBookmarksToIds(ids: number[]): Promise<any>;
 
+  // 扩展插件
+  openExtensionFolder(): Promise<void>;
+  pickExtensionsPath(): Promise<{ path: string } | null>;
+  getLocalExtensions(): Promise<Array<{ id: string; name: string; version: string; folder: string; path: string; icon?: string; manifestKeySource: 'manifest' | 'stored' | 'generated' }>>;
+  installLocalExtensions(payload: { extensionFolders: string[] }): Promise<{ email: string; success: boolean; error?: string }[]>;
+  installExtensionFromPath(payload: { extensionPaths: string[]; targetEmail: string }): Promise<{ success: boolean; installedCount: number }>;
+
   // 标签/备注
   getAccountMeta(ids: number[]): Promise<Record<number, AccountMeta>>;
   setAccountMeta({
     id,
     tags,
     note,
+    badges,
+    thumbnails,
+    lastOpenTimeByGroup,
+    runningGroups,
   }: {
     id: number;
     tags?: string[];
     note?: string;
+    badges?: string[];
+    thumbnails?: Array<{ id: string; data: string; label?: string }>;
+    lastOpenTimeByGroup?: Record<string, number>;
+    runningGroups?: string[];
   }): Promise<string>;
 
   // 打开/关闭/获取状态
   openBrowsersByIds(ids: number[], urlMap?: Record<number, string>): Promise<number[]>;
   closeBrowsersByIds(ids: number[]): Promise<void>;
+  stopRunningTasks(ids: number[]): Promise<void>;
+  resetAccountStatus(ids: number[]): Promise<void>;
   getBrowserOpenStates(ids: number[]): Promise<Record<number, boolean>>;
   getProfileReadyStates(ids: number[]): Promise<Record<number, boolean>>;
+
+  // 登录状态检测（离线读取 Cookies 数据库）
+  checkLoginSessions(ids: number[]): Promise<Array<{
+    id: number;
+    email: string;
+    status: 'logged_in' | 'expired' | 'no_cookie' | 'no_profile' | 'error';
+    label: string;
+    cookieCount: number;
+    earliestExpiry: number;
+    latestExpiry: number;
+    googleStatus: 'logged_in' | 'expired' | 'no_cookie' | 'no_profile' | 'error';
+    googleLabel: string;
+    detail?: string;
+  }>>;
 
   // 删除账号
   deleteAccountsAndProfiles(
@@ -61,7 +91,7 @@ export type RenderMessage = {
 
   // 小工具
   // 写入内容到剪贴板
-  writeToClipboard(str: string) : Promise<void>;
+  writeToClipboard(str: string): Promise<void>;
 
   // 设置：窗口自动排列
   getAppSettings(): Promise<{
@@ -71,6 +101,7 @@ export type RenderMessage = {
     gridCols?: number;
     gridRows?: number;
     baseDataPath?: string;
+    enableNoteWidget?: boolean;
   }>;
   updateAppSettings(payload: Partial<{
     chromeExecutablePath: string;
@@ -79,7 +110,11 @@ export type RenderMessage = {
     gridCols?: number;
     gridRows?: number;
     baseDataPath?: string;
+    extensionsPath?: string;
+    enableNoteWidget?: boolean;
   }>): Promise<void>;
+
+  toggleNoteWidget(payload: { email?: string; systemDir?: string }): Promise<void>;
 
   // macOS: 触发一次最小 AppleScript 以引出自动化授权弹窗
   triggerMacAutomationCheck(): Promise<{ ok: boolean; note?: string; error?: string }>;
@@ -100,14 +135,183 @@ export type RenderMessage = {
   getSystemProfileOpenStates(directories: string[]): Promise<Record<string, boolean>>;
 
   // 系统 Chrome 用户：标签/备注
-  getSystemProfileMeta(directories: string[]): Promise<Record<string, { tags: string[]; note: string }>>;
-  setSystemProfileMeta(payload: { directory: string; tags?: string[]; note?: string }): Promise<void>;
+  getSystemProfileMeta(directories: string[]): Promise<Record<string, { tags: string[]; note: string; badges?: string[]; thumbnails?: Array<{ id: string; data: string; label?: string }> }>>;
+  setSystemProfileMeta(payload: { directory: string; tags?: string[]; note?: string; badges?: string[]; thumbnails?: Array<{ id: string; data: string; label?: string }> }): Promise<void>;
+  getSystemProfileExtensions(directories: string[]): Promise<Record<string, { id: string; name: string; version: string; path: string; icon?: string; installTime?: string }[]>>;
 
   // 样式中心窗口（独立）
   openStyleCenterWindow(): Promise<boolean>;
+
+  // 批量复制浏览器数据
+  getProfileBookmarks(email: string): Promise<{ path: string; count: number; bookmarks: { id: string; title: string; url: string; folder: string }[] }>;
+  getProfileExtensions(email: string): Promise<{ id: string; name: string; version: string; path: string; icon?: string; installTime?: string }[]>;
+  replicateBrowserData(payload: {
+    sourceEmail: string;
+    targetEmails: string[];
+    options: {
+      bookmarks: boolean;
+      preferences: boolean;
+      extensions: string[]; // extension IDs
+      extensionData: boolean;
+      selectedBookmarkIds?: string[];
+    };
+  }): Promise<{ email: string; success: boolean; error?: string }[]>;
+
+  // 批量安装本地插件
+  selectLocalExtensionFolder(): Promise<{ id: string; name: string; version: string; path: string; icon?: string } | null>;
+  batchInstallLocalExtension(payload: {
+    sourcePath: string;
+    targetEmails: string[];
+  }): Promise<{ email: string; success: boolean; error?: string }[]>;
+
+  // 按 profile 名称读取/复制插件（批量复制插件）
+  getExtensionsByProfile(profile: string): Promise<any[]>;
+  copyExtensionsToProfile(
+    ext_list: any,
+    template_profile: string,
+    targetProfiles: string[],
+    needCopyExtData?: boolean,
+  ): Promise<void>;
+
+  // 浏览器历史记录
+  getBrowserHistory(payload: {
+    email: string;
+    limit?: number;
+    offset?: number;
+    search?: string;
+    startDate?: string;
+    endDate?: string;
+    domain?: string;
+  }): Promise<Array<{
+    id: number;
+    url: string;
+    title: string;
+    visitCount: number;
+    lastVisitTime: string;
+    lastVisitTimestamp: number;
+  }>>;
+  getBrowserHistoryStats(email: string): Promise<{
+    totalUrls: number;
+    totalVisits: number;
+    topDomains: { domain: string; count: number }[];
+    recentHours24: number;
+    latestVisitTime: string | null;
+    latestVisitTimestamp: number | null;
+  } | null>;
+  getBrowserHistorySummary(email: string): Promise<{
+    totalUrls: number;
+    latestVisitTimestamp: number | null;
+  } | null>;
+  searchAllAccountsHistory(payload: {
+    emails: string[];
+    searchTerm: string;
+    limit?: number;
+  }): Promise<Array<{ email: string; entry: { url: string; title: string; lastVisitTime: string } }>>;
+
+  // 使用记录
+  getUsageRecords(payload?: {
+    accountId?: number;
+    email?: string;
+    action?: string;
+    group?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<Array<{
+    id: string;
+    accountId: number;
+    email: string;
+    action: string;
+    timestamp: number;
+    group: string;
+    duration?: number;
+    loginType?: string;
+    error?: string;
+  }>>;
+  getUsageStats(payload?: { accountId?: number; email?: string }): Promise<{
+    totalOpens: number;
+    totalDuration: number;
+    lastOpenTime: number | null;
+    lastCloseTime: number | null;
+    opensByGroup: Record<string, number>;
+    opensByDay: { date: string; count: number }[];
+  }>;
+  getTodayUsageStats(): Promise<{
+    totalOpens: number;
+    uniqueAccounts: number;
+    totalDuration: number;
+  }>;
+  getRecentlyActiveAccounts(limit?: number): Promise<Array<{
+    email: string;
+    lastOpen: number;
+    openCount: number;
+  }>>;
+
+  // 系统浏览器书签（全量读取所有已安装浏览器的书签）
+  scanSystemBrowserBookmarks(): Promise<Array<{
+    browser: string;
+    profile?: string;
+    profileName?: string;
+    accountEmail?: string;
+    accountAvatar?: string;
+    bookmarkCount: number;
+    bookmarks: Array<{
+      name: string;
+      url: string;
+      folder: string;
+      dateAdded?: number;
+    }>;
+  }>>;
+  detectInstalledBrowsers(): Promise<Array<{
+    name: string;
+    profiles: number;
+    hasBookmarks: boolean;
+  }>>;
+  // 应用管理的账号浏览器书签（自定义路径下的 Profiles）
+  scanAccountBrowserBookmarks(): Promise<Array<{
+    browser: string;
+    profile?: string;
+    profileName?: string;
+    accountEmail?: string;
+    accountAvatar?: string;
+    bookmarkCount: number;
+    bookmarks: Array<{
+      name: string;
+      url: string;
+      folder: string;
+      dateAdded?: number;
+    }>;
+  }>>;
+  /** 在指定浏览器 profile 中打开 URL */
+  openUrlInBrowserProfile(url: string, browser?: string, profileDir?: string): Promise<boolean>;
+  /** 在指定浏览器 profile 书签文件中删除一个书签 */
+  deleteBookmarkInBrowserProfile(payload: {
+    url: string;
+    name?: string;
+    browser?: string;
+    profileDir?: string;
+    folderPath?: string;
+  }): Promise<{ ok: boolean; removed: number; reason?: string; filePath?: string }>;
+  /** 从 userData 文件加载书签存储 */
+  loadBookmarkStore(): Promise<{ bookmarks: any[]; categories: any[]; counter: number } | null>;
+  /** 将书签存储写入 userData 文件 */
+  saveBookmarkStore(data: { bookmarks: any[]; categories: any[]; counter: number }): Promise<boolean>;
+  /** 开始监听浏览器书签文件变化 */
+  startWatchBrowserBookmarks(): Promise<boolean>;
+  /** 停止监听浏览器书签文件变化 */
+  stopWatchBrowserBookmarks(): Promise<boolean>;
+
+  // 分组与分组网址同步
+  syncGroups(groups: string[]): Promise<boolean>;
+  getGroups(): Promise<string[]>;
+  syncGroupUrls(map: Record<string, string>): Promise<boolean>;
+  getGroupUrls(): Promise<Record<string, string>>;
+  syncPresetOpenLinks(links: Array<{ id: string; name: string; url: string }>): Promise<boolean>;
 };
 
 export type MainMessage = {
+  widgetLinksChange(): void;
   //  前端显示消息
   showMessage(type: keyof typeof message, msg: string): void;
   //  告诉前端有新的错误信息（logger）
@@ -117,4 +321,13 @@ export type MainMessage = {
 
   // 通知前端账号数据有变化
   accountDataChange(): void;
+
+  // 通知前端某个账号的标签、备注或用途标识有变化
+  accountMetaChange(id?: number): void;
+
+  // 通知前端全局分组发生变化
+  groupsChange(groups?: string[]): void;
+
+  /** 浏览器书签文件发生变化 */
+  bookmarkFileChanged(): void;
 };

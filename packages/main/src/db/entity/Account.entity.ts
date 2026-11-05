@@ -23,4 +23,10 @@ export class Account {
 
   @Column({ type: 'int', default: 0 })
   lastLoginTimestamp: number;
+
+  @Column({ type: 'int', default: 0 })
+  lastVerifiedTimestamp: number;
+
+  @Column({ type: 'int', default: 0 })
+  lastOpenedTimestamp: number;
 }

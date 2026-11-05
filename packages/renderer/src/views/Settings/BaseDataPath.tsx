@@ -9,7 +9,7 @@ const BaseDataPath = memo(() => {
   useEffect(() => {
     IPC.send('getBaseDataPath')
       .then(res => setPath(res || ''))
-      .catch(() => {});
+      .catch(() => { });
   }, []);
 
   return (

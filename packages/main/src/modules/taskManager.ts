@@ -7,12 +7,30 @@ import { loginWithGoogle } from './LoginWIthGoogle';
 import { loginWithGmail } from './LoginWithGmail';
 import { loginWithFlow } from './LoginWithFlow';
 import { loginWithHeygen } from './LoginWithHeygen';
+import { loginWithDreamina } from './LoginWithDreamina';
+import { loginWithHailuo } from './LoginWithHailuo';
 import { killChromeBrowserByWindowname } from '@main/helpers/browserKillHelper';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import { IPC } from '@main/IPC';
 import { BrowserSession } from '@main/modules/LoginCommon';
 import { loginWithEmail } from './LoginWithEmail';
-import { spawnFallbackOpen, isPidAlive } from '@main/helpers/chromeOperator';
+import { spawnFallbackOpen, isPidAlive, closeChromeProcess } from '@main/helpers/chromeOperator';
+import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
+
+const DELETED_ACCOUNT_NOTE = '账号已注销';
+
+/** 登录检测到账号已被 Google 删除时，在备注里追加标记（保留原备注，不重复追加） */
+function markAccountDeletedInNote(accountId: number, message: string) {
+  if (!message.startsWith(DELETED_ACCOUNT_NOTE)) return;
+  try {
+    const note = getAccountMeta([accountId])[accountId]?.note || '';
+    if (note.includes(DELETED_ACCOUNT_NOTE)) return;
+    setAccountMeta(accountId, { note: note.trim() ? `${note}<p>${DELETED_ACCOUNT_NOTE}</p>` : DELETED_ACCOUNT_NOTE });
+    IPC.send('accountMetaChange', accountId);
+  } catch (e) {
+    renderLog(`写入“账号已注销”备注失败: ${e}`, 'error');
+  }
+}
 
 export class TaskManager {
   private accountMap: Map<
@@ -23,7 +41,8 @@ export class TaskManager {
       browserSession?: BrowserSession;
       // 执行顺序
       order: number;
-      type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen';
+      type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen' | 'dreamina' | 'dreamina_G' | 'hailuo_G';
+      targetUrl?: string;
     }
   > = new Map();
 
@@ -47,7 +66,11 @@ export class TaskManager {
    * 启动任务执行，把账号添加到数组
    * @param ids 账号ID数组
    */
-  public async run(ids: number[], type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen') {
+  public async run(
+    ids: number[],
+    type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen' | 'dreamina' | 'dreamina_G' | 'hailuo_G',
+    targetUrl?: string,
+  ) {
     try {
       const accounts = await db.Account.getAccountsByIds(ids);
 
@@ -81,6 +104,7 @@ export class TaskManager {
           status: AccountStatusEnum.WAITING,
           order: getMaxOrder + 1,
           type,
+          targetUrl,
         });
       }
 
@@ -271,7 +295,22 @@ export class TaskManager {
       return;
     }
 
+    if (!String(account.password || '').trim()) {
+      this.accountMap.set(account.id, {
+        ...accountInfo,
+        status: AccountStatusEnum.ERROR,
+      });
+      await db.Account.updateAccount(account.id, {
+        status: AccountStatusEnum.ERROR,
+        logs: '少密码：未提供登录密码，已跳过',
+      });
+      this.lastSyncedStatuses.set(account.id, AccountStatusEnum.ERROR);
+      return;
+    }
+
     const type = accountInfo.type;
+    const settings = await db.Settings.getSettings();
+    const targetUrl = accountInfo.targetUrl;
 
     // 更新状态为运行中
     this.accountMap.set(account.id, {
@@ -279,21 +318,39 @@ export class TaskManager {
       status: AccountStatusEnum.RUNNING,
     });
 
+    // 记录最后打开时间
+    try {
+      await db.Account.updateAccount(account.id, {
+        lastOpenedTimestamp: Date.now(),
+      });
+    } catch (e) {
+      console.error('更新最后打开时间失败', e);
+    }
+
     try {
       console.log(type);
-      
-      const loginExecutor =
-        type === 'google'
-          ? loginWithGoogle
-          : type === 'gmail'
-            ? loginWithGmail
-            : type === 'flow'
-              ? loginWithFlow
-              : type === 'heygen'
-                ? loginWithHeygen
-                : loginWithEmail;
+
+      let loginExecutor: (account: any, callbacks: any) => Promise<BrowserSession>;
+      if (type === 'google') {
+        loginExecutor = loginWithGoogle;
+      } else if (type === 'gmail') {
+        loginExecutor = loginWithGmail;
+      } else if (type === 'flow') {
+        loginExecutor = loginWithFlow;
+      } else if (type === 'heygen') {
+        loginExecutor = loginWithHeygen;
+      } else if (type === 'dreamina') {
+        loginExecutor = (acc, cb) => loginWithDreamina(acc, cb, 'email');
+      } else if (type === 'dreamina_G') {
+        loginExecutor = (acc, cb) => loginWithDreamina(acc, cb, 'google');
+      } else if (type === 'hailuo_G') {
+        loginExecutor = loginWithHailuo;
+      } else {
+        loginExecutor = loginWithEmail;
+      }
 
       const browserSession = await loginExecutor(account, {
+        targetUrl,
         onWaitingForActions: async () => {
           const accountInfo = this.accountMap.get(account.id);
           if (!accountInfo) {
@@ -319,9 +376,24 @@ export class TaskManager {
           });
           await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.SUCCESS,
-            lastLoginTimestamp: Date.now(),
+            lastVerifiedTimestamp: Date.now(),
+            ...(type === 'gmail' ? { logs: '' } : {}),
           });
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.SUCCESS);
+
+          if (settings.autoCloseBrowserOnSuccess) {
+            const delaySec = Number(settings.autoCloseBrowserOnSuccessDelaySec) === 10 ? 10 : 5;
+            await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
+            const latest = this.accountMap.get(account.id);
+            if (latest?.browserSession) {
+              await this.disposeAccount(account.id, {
+                keepInMap: true,
+                markStatus: {
+                  status: AccountStatusEnum.SUCCESS,
+                },
+              });
+            }
+          }
         },
         onError: async (error) => {
           const accountInfo = this.accountMap.get(account.id);
@@ -336,6 +408,7 @@ export class TaskManager {
             status: AccountStatusEnum.ERROR,
             logs: error instanceof Error ? error.message : String(error),
           });
+          markAccountDeletedInNote(account.id, error instanceof Error ? error.message : String(error));
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.ERROR);
         },
         onFileDownloaded: (_filePath) => {
@@ -351,6 +424,7 @@ export class TaskManager {
           browserSession,
         });
       }
+
       // 自动排列窗口功能已移除
     } catch (error) {
       renderLog(`账号 ${account.email} 执行失败: ${error}`, 'error');
@@ -371,6 +445,7 @@ export class TaskManager {
             status: AccountStatusEnum.ERROR,
             logs: errorMessage,
           });
+          markAccountDeletedInNote(account.id, errorMessage);
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.ERROR);
         } catch (dbError) {
           renderLog(`更新账号错误状态失败: ${dbError}`, 'error');
@@ -386,6 +461,42 @@ export class TaskManager {
     try {
       if (!this.isEnabled || this.accountMap.size === 0) {
         return;
+      }
+
+      for (const [id, accountInfo] of this.accountMap.entries()) {
+        if (
+          accountInfo.status !== AccountStatusEnum.RUNNING &&
+          accountInfo.status !== AccountStatusEnum.WAITING_FOR_ACTION
+        ) {
+          continue;
+        }
+
+        const session = accountInfo.browserSession;
+        if (!session) {
+          continue;
+        }
+
+        const pid = session.process?.pid;
+        const processAlive = !!pid && isPidAlive(pid);
+        let browserConnected = false;
+        try {
+          browserConnected = !!session.browser?.isConnected?.();
+        } catch {
+          browserConnected = false;
+        }
+
+        if (processAlive || browserConnected) {
+          continue;
+        }
+
+        accountInfo.browserSession = undefined;
+        accountInfo.status = AccountStatusEnum.ERROR;
+
+        await db.Account.updateAccount(id, {
+          status: AccountStatusEnum.ERROR,
+          logs: '浏览器已关闭，任务已中断',
+        });
+        this.lastSyncedStatuses.set(id, AccountStatusEnum.ERROR);
       }
 
       const needUpdateInfo: {
@@ -477,19 +588,15 @@ export class TaskManager {
       } catch (error) {
         renderLog(`关闭账号 ${account.email} 浏览器失败: ${error}`, 'warn');
       }
-      try {
-        browserSession.process?.kill('SIGKILL');
-      } catch {}
-      try {
-        browserSession.process?.kill('SIGTERM');
-      } catch {}
       accountInfo.browserSession = undefined;
+      // 会话关闭已经等待正常退出并处理超时，不能再紧接着强制结束进程。
+      return;
     }
 
     if (killWindow) {
       try {
         killChromeBrowserByWindowname(btoa(account.email).replace(/=/g, ''));
-      } catch {}
+      } catch { }
     }
   }
 
@@ -502,6 +609,19 @@ export class TaskManager {
   public async openBrowsersByIds(ids: number[], urlMap?: Record<number, string>) {
     try {
       const accounts = await db.Account.getAccountsByIds(ids);
+
+      // 记录最后打开时间
+      try {
+        await db.Account.updateAccountsInBulk(
+          ids.map((id) => ({
+            id,
+            lastOpenedTimestamp: Date.now(),
+          })),
+        );
+      } catch (e) {
+        console.error('批量更新最后打开时间失败', e);
+      }
+
       const emailOf = Object.fromEntries(accounts.map((account) => [account.id, account.email]));
       const openMap = await spawnFallbackOpen(ids, emailOf, urlMap || {});
       if (!openMap) return;
@@ -527,21 +647,65 @@ export class TaskManager {
    * @param ids 要打开浏览器的ID数组
    */
   public async closeBrowsersByIds(ids: number[]) {
-    for (const id of ids) {
-      const pids = this.simpleAccountMap.get(id)?.pids;
-      if (pids) {
-        try {
-          for (let i = pids.length - 1; i >= 0; i--) {
-            if (isPidAlive(pids[i])) {
-              process.kill(pids[i]);
-            }
+    const pendingIds = [...new Set(ids)];
+    // 保持 8 个关闭任务并行；任意一个完成就接着处理下一个，不等整批最慢的窗口。
+    const closeNext = async () => {
+      while (pendingIds.length) {
+        const id = pendingIds.shift()!;
+        const managedAccount = this.accountMap.get(id);
+        if (managedAccount) {
+          try {
+            const shouldMarkInterrupted =
+              !!managedAccount.browserSession &&
+              (
+                managedAccount.status === AccountStatusEnum.RUNNING ||
+                managedAccount.status === AccountStatusEnum.WAITING_FOR_ACTION
+              );
+
+            await this.disposeAccount(id, shouldMarkInterrupted ? {
+              markStatus: {
+                status: AccountStatusEnum.ERROR,
+                logs: '浏览器已关闭，任务已中断',
+              },
+            } : undefined);
+          } catch (error) {
+            console.error(error);
           }
-        } catch (error) {
-          console.error(error);
         }
-        this.simpleAccountMap.delete(id);
+
+        const pids = this.simpleAccountMap.get(id)?.pids;
+        if (pids) {
+          try {
+            for (let i = pids.length - 1; i >= 0; i--) {
+              if (isPidAlive(pids[i])) {
+                await closeChromeProcess(pids[i]);
+              }
+            }
+          } catch (error) {
+            console.error(error);
+          }
+          const remaining = pids.filter(pid => isPidAlive(pid));
+          if (remaining.length) {
+            this.simpleAccountMap.set(id, { ...this.simpleAccountMap.get(id)!, pids: remaining });
+          } else {
+            this.simpleAccountMap.delete(id);
+          }
+        }
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, pendingIds.length) }, closeNext));
+  }
+
+  public async closeBrowsersByPids(pids: number[]) {
+    const wanted = new Set(pids);
+    const ids = new Set<number>();
+    for (const [id, account] of this.accountMap) {
+      if (wanted.has(account.browserSession?.process?.pid ?? -1)) ids.add(id);
     }
+    for (const [id, account] of this.simpleAccountMap) {
+      if (account.pids.some(pid => wanted.has(pid))) ids.add(id);
+    }
+    await this.closeBrowsersByIds([...ids]);
   }
 
   /**
@@ -550,20 +714,34 @@ export class TaskManager {
    */
   public getOpenStatesByIds(ids: number[]) {
     return ids.reduce((acc: Record<number, boolean>, id: number) => {
-      let pids = this.simpleAccountMap.get(id)?.pids;
+      acc[id] = false;
+
+      const managedAccount = this.accountMap.get(id);
+      const managedPid = managedAccount?.browserSession?.process?.pid;
+      if (managedPid && isPidAlive(managedPid)) {
+        acc[id] = true;
+        return acc;
+      }
+
+      const pids = this.simpleAccountMap.get(id)?.pids;
       if (pids) {
-        acc[id] = false;
         for (let i = 0; i < pids.length; i++) {
           if (isPidAlive(pids[i])) {
             acc[id] = true;
             break;
           }
         }
-      } else {
-        acc[id] = false;
       }
       return acc;
     }, {} as Record<number, boolean>);
+  }
+
+  /**
+   * 只读查询登录任务状态（供 mini 悬浮栏画面角标使用）
+   * @param id 账号ID
+   */
+  public getTaskStatus(id: number): AccountStatusEnum | undefined {
+    return this.accountMap.get(id)?.status;
   }
 }
 

@@ -1,9 +1,10 @@
 import { colorPrimary } from '@renderer/const';
 import { RouterNameEnum } from '@renderer/enums';
 import { useOpenLinkHooks } from '@renderer/hooks/useOpenLinkHooks';
+import { invoke } from '#preload';
 import React, { useState } from 'react';
 import { RouterProvider } from 'react-router-dom';
-import { ConfigProvider, theme, Layout, Menu, App as AntdApp, Flex } from 'antd';
+import { ConfigProvider, theme, Layout, Menu, App as AntdApp, Flex, Button, Tooltip } from 'antd';
 import MenuItems from './menu';
 import Router from './router';
 import useThemeStore from '@renderer/store/theme';
@@ -40,8 +41,8 @@ export default function App() {
         darkItemSelectedBg: colorPrimary,
       },
       Layout: {
-        siderBg: isDarkMode ? '#1a1a1a' : '#ffffff',
-        headerBg: isDarkMode ? '#1a1a1a' : '#ffffff',
+        siderBg: 'transparent',
+        headerBg: 'transparent',
         // 自定义收起按钮样式 moved to CSS variables in theme.less
         triggerBg: undefined,
         triggerColor: undefined,
@@ -69,9 +70,9 @@ export default function App() {
         if (s.fieldTagBg !== undefined) document.body.style.setProperty('--field-tag-bg', s.fieldTagBg || '');
         if (s.fieldTagText !== undefined) document.body.style.setProperty('--field-tag-text', s.fieldTagText || '');
         if (s.fieldTagBorder !== undefined) document.body.style.setProperty('--field-tag-border', s.fieldTagBorder || '');
-      } catch {}
+      } catch { }
     })();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function handleRouterChange(ev) {
@@ -88,50 +89,58 @@ export default function App() {
         }}
         locale={ZhCn}
       >
-      <AntdApp>
-        <IfNeedInstallVpnExt />
-        <InjectGlobalAntdApp />
-        <Layout style={{ minHeight: '100vh' }}>
-          <Layout>
-            <Sider
-              collapsible={true}
-              collapsed={collapsed}
-              onCollapse={(value) => setCollapsed(value)}
-              style={{
-                background: customTheme.components.Layout.siderBg,
-              }}
-            >
-              <div className={'flex flex-col justify-between h-full'}>
-                <Menu
-                  selectedKeys={selectedKeys}
-                  theme={isDarkMode ? 'dark' : 'light'}
-                  mode="inline"
-                  multiple={false}
-                  items={MenuItems}
-                  onClick={handleRouterChange}
-                  inlineIndent={18}
-                  onOpenChange={(keys) => setOpenKeys(keys)}
-                  openKeys={collapsed ? [] : openKeys}
-                  inlineCollapsed={collapsed}
-                />
-              </div>
-            </Sider>
-            <Content
-              className={'p-4'}
-              style={{
-                maxHeight: '100vh',
-                overflow: 'auto',
-                background: customTheme.token.colorBgContainer,
-                margin: '0 auto',
-                maxWidth: 'var(--content-max-width)',
-              }}
-            >
-              <StyleCenter />
-              <RouterProvider router={Router} />
-            </Content>
+        <AntdApp>
+          <IfNeedInstallVpnExt />
+          <InjectGlobalAntdApp />
+          <Layout style={{ minHeight: '100vh' }}>
+            <Layout>
+              <Sider
+                collapsible={true}
+                collapsed={collapsed}
+                onCollapse={(value) => setCollapsed(value)}
+                  style={{
+                    background: 'var(--sider-bg)',
+                    borderRight: '1px solid var(--color-border)',
+                    zIndex: 10,
+                  }}
+                collapsedWidth={50}
+              >
+                <div className={'flex flex-col justify-between h-full'}>
+                  <Menu
+                    selectedKeys={selectedKeys}
+                    theme={isDarkMode ? 'dark' : 'light'}
+                    mode="inline"
+                    multiple={false}
+                    items={MenuItems}
+                    onClick={handleRouterChange}
+                    inlineIndent={18}
+                    onOpenChange={(keys) => setOpenKeys(keys)}
+                    openKeys={collapsed ? [] : openKeys}
+                    inlineCollapsed={collapsed}
+                  />
+                  <Tooltip title="浏览器悬浮工具：切换、标记完成、多选关闭" placement="right">
+                    <Button type="text" aria-label="打开浏览器悬浮工具" onClick={() => invoke('browsers:open').catch(console.error)} style={{ margin: '12px 8px', width: collapsed ? 34 : 180 }}>
+                      {collapsed ? '🌐' : '🌐 浏览器悬浮工具'}
+                    </Button>
+                  </Tooltip>
+                </div>
+              </Sider>
+              <Content
+                className={'p-2'}
+                style={{
+                  maxHeight: '100vh',
+                  overflow: 'auto',
+                  background: customTheme.token.colorBgContainer,
+                  margin: '0 auto',
+                  width: '100%',
+                }}
+              >
+                <StyleCenter />
+                <RouterProvider router={Router} />
+              </Content>
+            </Layout>
           </Layout>
-        </Layout>
-      </AntdApp>
+        </AntdApp>
       </ConfigProvider>
     </>
   );

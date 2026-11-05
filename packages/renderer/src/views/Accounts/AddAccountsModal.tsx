@@ -1,42 +1,48 @@
-import { Alert, Button, Form, Input, message, Modal, Space } from 'antd';
+import { Alert, Button, Form, Input, message, Modal, Space, Table } from 'antd';
 import { useEffect, useState } from 'react';
 import { PlusOutlined } from '@ant-design/icons';
 
 export default function AddAccountsModal(props: { onSuccess?: () => void }) {
   const [open, setOpen] = useState(false);
+  const [issues, setIssues] = useState<Array<{ line: number; email: string; reason: string }>>([]);
   const [form] = Form.useForm();
   const [msg, msgHolder] = message.useMessage();
 
   // 打开时重置
   useEffect(() => {
-    if (open) form.resetFields();
+    if (open) { form.resetFields(); setIssues([]); }
   }, [open, form]);
 
-  // 同时支持以 制表符(\t) 或 逗号(,) 分隔
-  const parseLines = (raw: string) =>
-    (raw || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const parts = line.includes('\t') ? line.split('\t') : line.split(',');
-        const [email = '', password = '', twoFactorCode = ''] = parts.map((s) => (s ?? '').trim());
-        return { email, password, twoFactorCode };
-      });
+  // 保留原始行号，空行不参与导入。
+  const parseLines = (raw: string) => {
+    const accounts: Array<{ email: string; password: string; twoFactorCode: string }> = [];
+    const errors: Array<{ line: number; email: string; reason: string }> = [];
+    (raw || '').split(/\r?\n/).forEach((line, index) => {
+      if (!line.trim()) return;
+      const hasSeparator = line.includes('\t') || line.includes(',');
+      const parts = line.includes('\t') ? line.split('\t') : line.split(',');
+      const [email = '', password = '', twoFactorCode = ''] = parts.map(s => s.trim());
+      const reasons: string[] = [];
+      if (!hasSeparator) reasons.push('缺少分隔符，请用逗号或制表符分隔');
+      else {
+        if (!email) reasons.push('缺少邮箱');
+        else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) reasons.push('邮箱格式不正确');
+        if (!password) reasons.push('缺少密码');
+      }
+      if (reasons.length) errors.push({ line: index + 1, email: hasSeparator ? email : '', reason: reasons.join('；') });
+      else accounts.push({ email, password, twoFactorCode });
+    });
+    return { accounts, errors };
+  };
 
   function handleOk() {
     form
       .validateFields()
       .then((values) => {
-        const accounts = parseLines(values.data);
-        if (accounts.length === 0) return msg.error('无法识别任何账号，请确认粘贴内容');
-
-        const valid = accounts
-          .filter((a) => a.email && a.password)
-          .filter((a) => a.email.includes('@'));
-
-        if (valid.length === 0) return msg.error('无法识别任何账号，请检查格式（邮箱 和 密码 必填）');
-        if (valid.length !== accounts.length) msg.warning('检测到部分格式不正确，已自动过滤');
+        const { accounts: valid, errors } = parseLines(values.data);
+        setIssues(errors);
+        if (errors.length) return msg.warning(`有 ${errors.length} 行存在问题，请根据下方列表修改；本次尚未添加账号`);
+        if (!valid.length) return msg.error('无法识别任何账号，请确认粘贴内容');
 
         window.db.Account.addAccounts(valid).then(() => {
           setOpen(false);
@@ -44,7 +50,7 @@ export default function AddAccountsModal(props: { onSuccess?: () => void }) {
           props.onSuccess?.();
         });
       })
-      .catch(() => {});
+      .catch(() => { });
   }
 
   return (
@@ -52,6 +58,7 @@ export default function AddAccountsModal(props: { onSuccess?: () => void }) {
       {msgHolder}
       <Modal
         open={open}
+        forceRender
         onCancel={() => setOpen(false)}
         onOk={() => form.submit()}   // 用 submit 走 Form 的 onFinish
         title="添加账号"
@@ -63,6 +70,7 @@ export default function AddAccountsModal(props: { onSuccess?: () => void }) {
           <Form
             layout="vertical"
             form={form}
+            onValuesChange={() => setIssues([])}
             initialValues={{ data: '' }}
             onFinish={handleOk}
           >
@@ -78,6 +86,28 @@ export default function AddAccountsModal(props: { onSuccess?: () => void }) {
             </Form.Item>
           </Form>
 
+          {issues.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message={`以下 ${issues.length} 行需要修改，账号尚未导入`}
+              description={
+                <Table
+                  size="small"
+                  dataSource={issues}
+                  rowKey="line"
+                  pagination={false}
+                  scroll={{ y: 220 }}
+                  columns={[
+                    { title: '行号', dataIndex: 'line', width: 60 },
+                    { title: '邮箱', dataIndex: 'email', render: value => value || '无法识别' },
+                    { title: '问题原因', dataIndex: 'reason' },
+                  ]}
+                />
+              }
+            />
+          )}
+
           <Alert
             message="可从表格中直接复制粘贴。支持以【逗号】或【制表符】分隔：邮箱,密码,二步验证码  或  邮箱<Tab>密码<Tab>二步验证码"
             type="info"
@@ -87,13 +117,12 @@ export default function AddAccountsModal(props: { onSuccess?: () => void }) {
       </Modal>
 
       <Button
-        type="primary"
+        type="text"
         onClick={() => setOpen(true)}
         className="add-account-btn"
         icon={<PlusOutlined />}
-      >
-        添加账号
-      </Button>
+        title="添加账号"
+      />
     </>
   );
 }

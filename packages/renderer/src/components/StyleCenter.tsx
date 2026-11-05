@@ -17,7 +17,7 @@ type StyleConfig = Partial<{
 
 export default function StyleCenter() {
   const { message } = App.useApp();
-  
+
   const { setFontSize: setGlobalFontSize, setPrimaryColor, setBorderWidth, setContentMaxWidth, setRadiusBase, setSpacingBase, setTagColors, setHighlightColors, setGroupTagColors, setTableDensity, setButtonStyle, setMenuColors, setAvatarBadge } = useThemeStore();
 
   const [open, setOpen] = useState<boolean>(false);
@@ -60,7 +60,7 @@ export default function StyleCenter() {
   const notifySettingsChange = (patch: Record<string, any> = {}) => {
     try {
       window.dispatchEvent(new CustomEvent(SETTINGS_EVENT, { detail: patch || null }));
-    } catch {}
+    } catch { }
   };
 
   useEffect(() => {
@@ -70,7 +70,7 @@ export default function StyleCenter() {
       try {
         if ((window as any).openStyleCenter) delete (window as any).openStyleCenter;
         if ((window as any).closeStyleCenter) delete (window as any).closeStyleCenter;
-      } catch {}
+      } catch { }
     };
   }, []);
 
@@ -122,14 +122,14 @@ export default function StyleCenter() {
           setFieldTagBg(fbg || undefined);
           setFieldTagText(ftx || undefined);
           setFieldTagBorder(fbd || undefined);
-        } catch {}
+        } catch { }
         setTagText(ext?.tagText ?? undefined);
         setTagBorder(ext?.tagBorder ?? undefined);
         setHlBg(ext?.highlightBg ?? undefined);
         setHlText(ext?.highlightText ?? undefined);
         if (ext?.tagBg || ext?.tagText || ext?.tagBorder) setTagColors({ bg: ext?.tagBg, text: ext?.tagText, border: ext?.tagBorder });
         if (ext?.highlightBg || ext?.highlightText) setHighlightColors({ bg: ext?.highlightBg, text: ext?.highlightText });
-      } catch {}
+      } catch { }
     })();
   }, []);
 
@@ -215,12 +215,12 @@ export default function StyleCenter() {
 
   function restoreDefaults() {
     const keys = [
-      '--fs-base','--color-primary','--border-width','--content-max-width','--radius-base','--spacing-base',
-      '--tag-bg','--tag-text','--tag-border','--highlight-bg','--highlight-text',
-      '--group-tag-bg','--group-tag-text','--group-tag-border',
-      '--table-row-height','--row-height-compact','--table-cell-padding-y','--btn-height','--btn-radius','--btn-shadow',
-      '--menu-selected-bg','--menu-hover-bg','--menu-selected-color','--avatar-size','--badge-size',
-      '--field-tag-bg','--field-tag-text','--field-tag-border'
+      '--fs-base', '--color-primary', '--border-width', '--content-max-width', '--radius-base', '--spacing-base',
+      '--tag-bg', '--tag-text', '--tag-border', '--highlight-bg', '--highlight-text',
+      '--group-tag-bg', '--group-tag-text', '--group-tag-border',
+      '--table-row-height', '--row-height-compact', '--table-cell-padding-y', '--btn-height', '--btn-radius', '--btn-shadow',
+      '--menu-selected-bg', '--menu-hover-bg', '--menu-selected-color', '--avatar-size', '--badge-size',
+      '--field-tag-bg', '--field-tag-text', '--field-tag-border'
     ];
     keys.forEach((k) => document.body.style.removeProperty(k));
     const defaults = { fontSize: 12, primaryColor: '#1890ff', borderWidth: 1, contentMaxWidth: 1400, radiusBase: 8, spacingBase: 8, rowHeight: 34, rowHeightCompact: 32, defaultPageSize: 45 };
@@ -233,7 +233,7 @@ export default function StyleCenter() {
         fieldTagBg: null, fieldTagText: null, fieldTagBorder: null,
       } as any);
       notifySettingsChange(defaults);
-    } catch {}
+    } catch { }
     setFontSize(defaults.fontSize); setGlobalFontSize(defaults.fontSize);
     setPrimaryColorState(defaults.primaryColor); setPrimaryColor(defaults.primaryColor);
     setBorderWidthState(defaults.borderWidth); setBorderWidth(defaults.borderWidth);
@@ -355,7 +355,7 @@ export default function StyleCenter() {
   };
 
   return (
-    <Drawer width={720} title="样式中心" open={open} onClose={() => { setOpen(false); }} destroyOnClose={false}>
+    <Drawer width={720} title="样式中心" open={open} onClose={() => { setOpen(false); }} destroyOnHidden={false}>
       <Space direction="vertical" style={{ width: '100%' }}>
         {(() => {
           const ControlItem = (props: { label: string; children: React.ReactNode }) => (
@@ -378,87 +378,121 @@ export default function StyleCenter() {
 
         <Divider>常用</Divider>
         <Space wrap>
-          {(window as any).__SC_ControlItem({ label: '主色：', children: (
-            <ColorPicker value={primaryColor} onChangeComplete={(c) => { const hex = c.toHexString(); setPrimaryColorState(hex); setPrimaryColor(hex); saveDisplaySettings({ primaryColor: hex }); }} />
-          ) })}
-          {(window as any).__SC_ControlItem({ label: '界面宽度：', children: (
-            <InputNumber min={800} max={2400} value={contentMaxWidth} onChange={(v) => { const n = Number(v); setContentMaxWidthState(n); setContentMaxWidth(n); saveDisplaySettings({ contentMaxWidth: n }); }} />
-          ) })}
-          {(window as any).__SC_ControlItem({ label: '行高：', children: (
-            <InputNumber min={20} max={80} value={rowHeightCompact} onChange={(v) => {
-              const n = Number(v);
-              setRowHeightCompact(n);
-              document.body.style.setProperty('--row-height-compact', `${n}px`);
-              try { window.db.Settings.updateSettings({ rowHeightCompact: n } as any); notifySettingsChange({ rowHeightCompact: n }); } catch {}
-            }} />
-          ) })}
-          {(window as any).__SC_ControlItem({ label: '默认每页：', children: (
-            <InputNumber
-              min={1}
-              max={MAX_PAGE_SIZE}
-              value={defaultPageSize}
-              onChange={(v) => {
-                const raw = Number(v);
-                if (Number.isNaN(raw) || raw <= 0) return;
-                const limited = Math.min(Math.floor(raw), MAX_PAGE_SIZE);
-                setDefaultPageSize(limited);
-                saveDisplaySettings({ defaultPageSize: limited });
-              }}
-            />
-          ) })}
-          
-      
-          {(window as any).__SC_ControlItem({ label: '菜单选中背景：', children: (
-            <ColorPicker value={menuSelectedBg} onChangeComplete={(c) => { const hex = c.toHexString(); setMenuSelectedBg(hex); setMenuColors({ selectedBg: hex }); }} />
-          ) })}
-          {(window as any).__SC_ControlItem({ label: '菜单悬停背景：', children: (
-            <ColorPicker value={menuHoverBg} onChangeComplete={(c) => { const hex = c.toHexString(); setMenuHoverBg(hex); setMenuColors({ hoverBg: hex }); }} />
-          ) })}
-          {(window as any).__SC_ControlItem({ label: '菜单选中文字：', children: (
-            <ColorPicker value={menuSelectedColor} onChangeComplete={(c) => { const hex = c.toHexString(); setMenuSelectedColor(hex); setMenuColors({ selectedColor: hex }); }} />
-          ) })}
-          {(window as any).__SC_ControlItem({ label: '头像尺寸：', children: (
-            <InputNumber min={16} max={64} value={avatarSize} onChange={(v) => { const n = Number(v); setAvatarSize(n); setAvatarBadge({ avatar: n }); }} />
-          ) })}
+          {(window as any).__SC_ControlItem({
+            label: '主色：', children: (
+              <ColorPicker value={primaryColor} onChangeComplete={(c) => { const hex = c.toHexString(); setPrimaryColorState(hex); setPrimaryColor(hex); saveDisplaySettings({ primaryColor: hex }); }} />
+            )
+          })}
+          {(window as any).__SC_ControlItem({
+            label: '界面宽度：', children: (
+              <InputNumber min={800} max={2400} value={contentMaxWidth} onChange={(v) => { const n = Number(v); setContentMaxWidthState(n); setContentMaxWidth(n); saveDisplaySettings({ contentMaxWidth: n }); }} />
+            )
+          })}
+          {(window as any).__SC_ControlItem({
+            label: '行高：', children: (
+              <InputNumber min={20} max={80} value={rowHeightCompact} onChange={(v) => {
+                const n = Number(v);
+                setRowHeightCompact(n);
+                document.body.style.setProperty('--row-height-compact', `${n}px`);
+                try { window.db.Settings.updateSettings({ rowHeightCompact: n } as any); notifySettingsChange({ rowHeightCompact: n }); } catch { }
+              }} />
+            )
+          })}
+          {(window as any).__SC_ControlItem({
+            label: '默认每页：', children: (
+              <InputNumber
+                min={1}
+                max={MAX_PAGE_SIZE}
+                value={defaultPageSize}
+                onChange={(v) => {
+                  const raw = Number(v);
+                  if (Number.isNaN(raw) || raw <= 0) return;
+                  const limited = Math.min(Math.floor(raw), MAX_PAGE_SIZE);
+                  setDefaultPageSize(limited);
+                  saveDisplaySettings({ defaultPageSize: limited });
+                }}
+              />
+            )
+          })}
+
+
+          {(window as any).__SC_ControlItem({
+            label: '菜单选中背景：', children: (
+              <ColorPicker value={menuSelectedBg} onChangeComplete={(c) => { const hex = c.toHexString(); setMenuSelectedBg(hex); setMenuColors({ selectedBg: hex }); }} />
+            )
+          })}
+          {(window as any).__SC_ControlItem({
+            label: '菜单悬停背景：', children: (
+              <ColorPicker value={menuHoverBg} onChangeComplete={(c) => { const hex = c.toHexString(); setMenuHoverBg(hex); setMenuColors({ hoverBg: hex }); }} />
+            )
+          })}
+          {(window as any).__SC_ControlItem({
+            label: '菜单选中文字：', children: (
+              <ColorPicker value={menuSelectedColor} onChangeComplete={(c) => { const hex = c.toHexString(); setMenuSelectedColor(hex); setMenuColors({ selectedColor: hex }); }} />
+            )
+          })}
+          {(window as any).__SC_ControlItem({
+            label: '头像尺寸：', children: (
+              <InputNumber min={16} max={64} value={avatarSize} onChange={(v) => { const n = Number(v); setAvatarSize(n); setAvatarBadge({ avatar: n }); }} />
+            )
+          })}
         </Space>
 
         <Divider>标签</Divider>
         <Space direction="vertical" style={{ width: '100%' }} size={8}>
           <Space wrap>
-            {(window as any).__SC_ControlItem({ label: '书签标签 背景色：', children: (
-              <ColorPicker value={tagBg} onChangeComplete={(c) => { const hex = c.toHexString(); setTagBg(hex); setTagColors({ bg: hex }); saveDisplaySettings({ tagBg: hex }); }} />
-            ) })}
-            {(window as any).__SC_ControlItem({ label: '书签标签 文字色：', children: (
-              <ColorPicker value={tagText} onChangeComplete={(c) => { const hex = c.toHexString(); setTagText(hex); setTagColors({ text: hex }); saveDisplaySettings({ tagText: hex }); }} />
-            ) })}
-            {(window as any).__SC_ControlItem({ label: '书签标签 边框色：', children: (
-              <ColorPicker value={tagBorder} onChangeComplete={(c) => { const hex = c.toHexString(); setTagBorder(hex); setTagColors({ border: hex }); saveDisplaySettings({ tagBorder: hex }); }} />
-            ) })}
+            {(window as any).__SC_ControlItem({
+              label: '书签标签 背景色：', children: (
+                <ColorPicker value={tagBg} onChangeComplete={(c) => { const hex = c.toHexString(); setTagBg(hex); setTagColors({ bg: hex }); saveDisplaySettings({ tagBg: hex }); }} />
+              )
+            })}
+            {(window as any).__SC_ControlItem({
+              label: '书签标签 文字色：', children: (
+                <ColorPicker value={tagText} onChangeComplete={(c) => { const hex = c.toHexString(); setTagText(hex); setTagColors({ text: hex }); saveDisplaySettings({ tagText: hex }); }} />
+              )
+            })}
+            {(window as any).__SC_ControlItem({
+              label: '书签标签 边框色：', children: (
+                <ColorPicker value={tagBorder} onChangeComplete={(c) => { const hex = c.toHexString(); setTagBorder(hex); setTagColors({ border: hex }); saveDisplaySettings({ tagBorder: hex }); }} />
+              )
+            })}
           </Space>
           <Space wrap>
-            {(window as any).__SC_ControlItem({ label: '分组标签 背景色：', children: (
-              <ColorPicker value={groupTagBg} onChangeComplete={(c) => { const hex = c.toHexString(); setGroupTagBg(hex); setGroupTagColors({ bg: hex }); saveDisplaySettings({ groupTagBg: hex }); }} />
-            ) })}
-            {(window as any).__SC_ControlItem({ label: '分组标签 文字色：', children: (
-              <ColorPicker value={groupTagText} onChangeComplete={(c) => { const hex = c.toHexString(); setGroupTagText(hex); setGroupTagColors({ text: hex }); saveDisplaySettings({ groupTagText: hex }); }} />
-            ) })}
-            {(window as any).__SC_ControlItem({ label: '分组标签 边框色：', children: (
-              <ColorPicker value={groupTagBorder} onChangeComplete={(c) => { const hex = c.toHexString(); setGroupTagBorder(hex); setGroupTagColors({ border: hex }); saveDisplaySettings({ groupTagBorder: hex }); }} />
-            ) })}
+            {(window as any).__SC_ControlItem({
+              label: '分组标签 背景色：', children: (
+                <ColorPicker value={groupTagBg} onChangeComplete={(c) => { const hex = c.toHexString(); setGroupTagBg(hex); setGroupTagColors({ bg: hex }); saveDisplaySettings({ groupTagBg: hex }); }} />
+              )
+            })}
+            {(window as any).__SC_ControlItem({
+              label: '分组标签 文字色：', children: (
+                <ColorPicker value={groupTagText} onChangeComplete={(c) => { const hex = c.toHexString(); setGroupTagText(hex); setGroupTagColors({ text: hex }); saveDisplaySettings({ groupTagText: hex }); }} />
+              )
+            })}
+            {(window as any).__SC_ControlItem({
+              label: '分组标签 边框色：', children: (
+                <ColorPicker value={groupTagBorder} onChangeComplete={(c) => { const hex = c.toHexString(); setGroupTagBorder(hex); setGroupTagColors({ border: hex }); saveDisplaySettings({ groupTagBorder: hex }); }} />
+              )
+            })}
           </Space>
           <Space>
             <span className={'text-subtle'}>字段标签（邮箱/密码/2FA）颜色：</span>
           </Space>
           <Space wrap>
-            {(window as any).__SC_ControlItem({ label: '字段标签 背景色：', children: (
-              <ColorPicker value={fieldTagBg} onChangeComplete={(c) => { const hex = c.toHexString(); setFieldTagBg(hex); document.body.style.setProperty('--field-tag-bg', hex); }} />
-            ) })}
-            {(window as any).__SC_ControlItem({ label: '字段标签 文字色：', children: (
-              <ColorPicker value={fieldTagText} onChangeComplete={(c) => { const hex = c.toHexString(); setFieldTagText(hex); document.body.style.setProperty('--field-tag-text', hex); }} />
-            ) })}
-            {(window as any).__SC_ControlItem({ label: '字段标签 边框色：', children: (
-              <ColorPicker value={fieldTagBorder} onChangeComplete={(c) => { const hex = c.toHexString(); setFieldTagBorder(hex); document.body.style.setProperty('--field-tag-border', hex); }} />
-            ) })}
+            {(window as any).__SC_ControlItem({
+              label: '字段标签 背景色：', children: (
+                <ColorPicker value={fieldTagBg} onChangeComplete={(c) => { const hex = c.toHexString(); setFieldTagBg(hex); document.body.style.setProperty('--field-tag-bg', hex); }} />
+              )
+            })}
+            {(window as any).__SC_ControlItem({
+              label: '字段标签 文字色：', children: (
+                <ColorPicker value={fieldTagText} onChangeComplete={(c) => { const hex = c.toHexString(); setFieldTagText(hex); document.body.style.setProperty('--field-tag-text', hex); }} />
+              )
+            })}
+            {(window as any).__SC_ControlItem({
+              label: '字段标签 边框色：', children: (
+                <ColorPicker value={fieldTagBorder} onChangeComplete={(c) => { const hex = c.toHexString(); setFieldTagBorder(hex); document.body.style.setProperty('--field-tag-border', hex); }} />
+              )
+            })}
           </Space>
         </Space>
 

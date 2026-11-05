@@ -1,21 +1,46 @@
 import { platform } from 'node:process';
-import { existsSync, mkdirSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { basename as pathLabel } from 'node:path';
+import { existsSync, mkdirSync, readlinkSync } from 'node:fs';
+import { spawn, ChildProcess } from 'node:child_process';
+import { screen } from 'electron';
+import getPort from 'get-port';
+import { captureBrowserWindowsBeforeLaunch, recordNewHedraBrowserWindows } from './browserWindowOwnership';
+import { openChromeInternalPage, ChromeExtensionActionError } from './openChromeInternalPage';
 
 import { getStableProfilePath } from './bookmarksTemplate';
+import { createNoteWidget } from './noteWidgetManager';
+import { db } from '../db/DBServer';
+import { renderLog } from './LogsHelper';
+import { closeBrowserGracefully } from './gracefulBrowserClose';
+import { runBrowserWindowNative } from './browserWindowNative';
+
+// 保持对子进程的引用，防止被 GC 回收
+const keepAliveProcesses: Map<number, ChildProcess> = new Map();
+
+export const emailToPidMap = new Map<string, number>();
+export const sysDirToPidMap = new Map<string, number>();
 
 export async function spawnFallbackOpen(ids: number[], emailOf: Record<number, string>, urlMap: Record<number, string> = {}) {
   const chrome = await guessChromeExecutablePath();
   if (!chrome) return;
-  const openMap = {};
-  for (const id of ids) {
+  const settings = await db.Settings.getSettings().catch(() => null);
+  const openMap: Record<number, number> = {};
+  const beforeWindows = await captureBrowserWindowsBeforeLaunch();
+  await Promise.all(ids.map(async id => {
     const email = emailOf[id];
-    if (!email) continue;
+    if (!email) return;
     const userDataDir = getStableProfilePath(email);
-    const url = urlMap[id];
-    const pid = spawnChromeDetached(chrome, userDataDir, url);
-    if (pid) openMap[id] = pid;
-  }
+    const url = urlMap[id] || 'https://www.hedra.com/';
+    // 分配本机调试端口，供 mini 悬浮栏显示浏览器画面
+    const pid = await launchChromeWithExtensions(chrome, userDataDir, url, 'Default', undefined, beforeWindows, { maximize: true, previewPort: true });
+    if (pid) {
+      openMap[id] = pid;
+      emailToPidMap.set(email, pid);
+      if (settings?.enableNoteWidget !== false) {
+        createNoteWidget(pid, { email });
+      }
+    }
+  }));
   return openMap;
 }
 
@@ -34,23 +59,86 @@ export function guessChromeExecutablePath(): Promise<string | undefined> {
   return Promise.resolve(undefined);
 }
 
-function spawnChromeDetached(chromePath: string, userDataDir: string, url?: string): number | null {
+/** 普通批量打开时让窗口铺满鼠标所在屏幕的可用区域（保留菜单栏和 Dock）。 */
+function maximizedWindowArgs(): string[] {
+  try {
+    const { x, y, width, height } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    return [`--window-position=${x},${y}`, `--window-size=${width},${height}`];
+  } catch {
+    return ['--start-maximized'];
+  }
+}
+
+/**
+ * 启动 Chrome（简单 spawn）
+ */
+export async function launchChromeWithExtensions(
+  chromePath: string,
+  userDataDir: string,
+  url?: string,
+  profileDirectory = 'Default',
+  port?: number,
+  windowSnapshot?: Set<string> | null,
+  options?: { maximize?: boolean; previewPort?: boolean },
+): Promise<number | null> {
   try {
     mkdirSync(userDataDir, { recursive: true });
+    const targetUrl = (url && typeof url === 'string' && url.trim()) ? url.trim() : 'about:blank';
+    const isInternalPage = /^chrome:\/\//i.test(targetUrl);
+    // previewPort：「打开选中」也开启调试端口（Chrome 默认只监听 127.0.0.1），mini 悬浮栏才能显示实时画面
+    const debugPort = port || (isInternalPage || options?.previewPort ? await getPort() : undefined);
     const args = [
       `--user-data-dir=${userDataDir}`,
-      '--profile-directory=Default',
+      `--profile-directory=${profileDirectory}`,
       '--no-first-run',
       '--no-default-browser-check',
-      // 如果提供了 url 则用它；否则 about:blank
-      (url && typeof url === 'string' && url.trim()) ? url.trim() : 'about:blank',
+      '--disable-blink-features=AutomationControlled',
+      // 只对新启动的浏览器生效；已打开的配置会在原窗口里新开标签页。
+      ...(options?.maximize ? maximizedWindowArgs() : []),
+      // 窗口被其他窗口挡住时继续渲染，否则 mini 悬浮栏里的画面会停住
+      ...(options?.previewPort ? ['--disable-backgrounding-occluded-windows'] : []),
+      // 让 Chrome 复用同一配置目录的已有窗口，在其中打开新标签页。
+      isInternalPage ? 'about:blank' : targetUrl,
     ];
+    if (debugPort) {
+      args.push(`--remote-debugging-port=${debugPort}`);
+      args.push('--enable-unsafe-extension-debugging');
+    }
+    console.log('[ChromeOperator] launch args:', args);
+    const beforeWindows = windowSnapshot === undefined ? await captureBrowserWindowsBeforeLaunch() : windowSnapshot;
     const child = spawn(chromePath, args, { detached: true, stdio: 'ignore' });
     child.unref();
-    return child.pid ?? null;
+    let chromePid = child.pid;
+    // Chrome 可能复用已运行的配置目录，启动命令的短暂进程不是窗口进程。
+    try {
+      const lock = readlinkSync(`${userDataDir}/SingletonLock`);
+      const existingPid = Number(lock.slice(lock.lastIndexOf('-') + 1));
+      if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) chromePid = existingPid;
+    } catch {}
+    if (chromePid) recordNewHedraBrowserWindows(beforeWindows, chromePid, userDataDir, profileDirectory === 'Default' ? pathLabel(userDataDir) : `系统 Chrome · ${profileDirectory}`);
+    if (isInternalPage && debugPort) {
+      // 先返回并登记打开状态，扩展按钮和目录确认在后台执行。
+      void (async () => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          try {
+            await openChromeInternalPage(debugPort, targetUrl, chromePid);
+            return;
+          } catch (error) {
+            if (error instanceof ChromeExtensionActionError) throw error;
+            await new Promise(resolve => setTimeout(resolve, 300));
+          }
+        }
+        throw new Error('扩展管理页未能打开，请先关闭该账号浏览器，再重新打开');
+      })().catch(error => {
+        console.error('[扩展管理页]', error);
+        renderLog(`扩展管理页操作失败：${error instanceof Error ? error.message : String(error)}`, 'error');
+      });
+    }
+    return chromePid ?? null;
   } catch (e) {
     console.error(e);
-
+    if (url && /^chrome:\/\//i.test(url.trim())) throw e;
     return null;
   }
 }
@@ -60,7 +148,24 @@ export function isPidAlive(pid?: number) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (e: any) {
+    // On Windows, signal 0 is not supported, throwing EINVAL.
+    // If it throws EINVAL or EPERM, the process is alive.
+    // If it throws ESRCH, the process is dead.
+    return e.code === 'EPERM' || e.code === 'EINVAL';
   }
+}
+
+// 用于账号列表“打开选中”产生的、未建立 Playwright 会话的浏览器。
+export async function closeChromeProcess(pid: number): Promise<void> {
+  await closeBrowserGracefully({
+    requestClose: async () => {
+      if (platform === 'darwin') {
+        const result = await runBrowserWindowNative(['quit-app', String(pid)]);
+        if (result.error) throw new Error(result.error);
+      }
+    },
+    isAlive: () => isPidAlive(pid),
+    terminate: signal => { process.kill(pid, signal); },
+  });
 }

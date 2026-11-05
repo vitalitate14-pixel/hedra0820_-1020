@@ -1,11 +1,13 @@
 import { app, BrowserWindow, Menu } from 'electron';
 import { join } from 'node:path';
-import { fileURLToPath, URL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { getMenu } from '@main/menu';
 
 let mainWindow: InstanceType<typeof BrowserWindow> | null = null;
 
 async function createWindow() {
+  const isDev = !app.isPackaged;
+
   mainWindow = new BrowserWindow({
     show: false, // Use the 'ready-to-show' event to show the instantiated BrowserWindow.
     webPreferences: {
@@ -16,10 +18,10 @@ async function createWindow() {
       preload: join(app.getAppPath(), 'packages/preload/dist/index.cjs'),
     },
     resizable: true,
-    minWidth: 1440,
-    width: 1440,
-    height: 767,
-    minHeight: 768,
+    minWidth: 835,
+    width: 835,
+    height: 700,
+    minHeight: 500,
   });
 
   /**
@@ -33,17 +35,21 @@ async function createWindow() {
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show();
 
-    if (import.meta.env.DEV) {
+    if (isDev) {
       mainWindow?.webContents.openDevTools({
         mode: 'bottom',
       });
     }
   });
 
+  // Prefer the dev server only when running unpackaged and the URL is provided,
+  // otherwise fall back to the built renderer bundle to avoid blank screens in production builds.
+  const devServerURL = process.env.VITE_DEV_SERVER_URL || import.meta.env.VITE_DEV_SERVER_URL;
+  const localRendererUrl = pathToFileURL(join(app.getAppPath(), 'packages/renderer/dist/index.html')).toString();
   const pageUrl =
-    import.meta.env.DEV && import.meta.env.VITE_DEV_SERVER_URL !== undefined
-      ? import.meta.env.VITE_DEV_SERVER_URL
-      : new URL('../renderer/dist/index.html', `file://${__dirname}`).toString();
+    isDev && devServerURL
+      ? devServerURL
+      : localRendererUrl;
 
   await mainWindow.loadURL(pageUrl);
 
@@ -56,7 +62,7 @@ async function createWindow() {
  * Restore an existing BrowserWindow or Create a new BrowserWindow.
  */
 export async function restoreOrCreateWindow() {
-  let window = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+  let window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
 
   if (window === undefined) {
     window = await createWindow();

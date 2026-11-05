@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Button, Flex, Input, Space, Typography, message, Tooltip, Divider, Popconfirm, Card } from 'antd';
+import { Button, Flex, Input, Space, Typography, message, Tooltip, Divider, Popconfirm } from 'antd';
 import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd';
 import type { ColumnsType } from 'antd/es/table';
 import { PlusOutlined, SaveOutlined, UploadOutlined, DeleteOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -82,9 +82,9 @@ export default function PresetBookmarks() {
 
   const handleDragEnd = React.useCallback((result: any) => {
     const { destination, source } = result;
-    
+
     if (!destination || destination.index === source.index) return;
-    
+
     setEntries(prev => {
       const newEntries = Array.from(prev);
       const [draggedEntry] = newEntries.splice(source.index, 1);
@@ -159,7 +159,10 @@ export default function PresetBookmarks() {
                   minHeight: '200px',
                   padding: '8px',
                   border: '1px solid #d9d9d9',
-                  borderRadius: '6px'
+                  borderRadius: '6px',
+                  overflow: 'hidden',
+                  width: '100%',
+                  boxSizing: 'border-box',
                 }}
               >
                 {loading ? (
@@ -174,62 +177,64 @@ export default function PresetBookmarks() {
                   entries.map((entry, index) => (
                     <Draggable key={entry.key} draggableId={entry.key} index={index}>
                       {(provided, snapshot) => (
-                        <Card
+                        <div
                           ref={provided.innerRef}
                           {...provided.draggableProps}
-                          size="small"
-                          bodyStyle={{ padding: '8px' }}
                           style={{
                             ...provided.draggableProps.style,
                             marginBottom: '4px',
+                            padding: '6px 8px',
                             backgroundColor: snapshot.isDragging ? '#e6f7ff' : 'white',
                             border: snapshot.isDragging ? '2px solid #1890ff' : '1px solid #d9d9d9',
-                            boxShadow: snapshot.isDragging 
-                              ? '0 8px 16px rgba(24,144,255,0.2)' 
-                              : '0 2px 4px rgba(0,0,0,0.05)',
-                            transform: snapshot.isDragging 
-                              ? provided.draggableProps.style?.transform
-                              : 'none',
-                            cursor: snapshot.isDragging ? 'grabbing' : 'default'
+                            borderRadius: '6px',
+                            boxShadow: snapshot.isDragging
+                              ? '0 8px 16px rgba(24,144,255,0.2)'
+                              : '0 1px 2px rgba(0,0,0,0.04)',
+                            cursor: snapshot.isDragging ? 'grabbing' : 'default',
+                            overflow: 'hidden',
                           }}
                         >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <div 
-                              {...provided.dragHandleProps} 
-                              style={{ 
-                                cursor: 'grab', 
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', width: '100%', overflow: 'hidden' }}>
+                            <div
+                              {...provided.dragHandleProps}
+                              style={{
+                                cursor: 'grab',
                                 padding: '2px',
-                                color: '#999',
-                                fontSize: '14px',
-                                lineHeight: 1
+                                color: '#bbb',
+                                fontSize: '12px',
+                                lineHeight: 1,
+                                flexShrink: 0,
                               }}
                               title="拖拽排序"
                             >
                               ⋮⋮
                             </div>
-                            <Input 
+                            <Input
                               size="small"
-                              placeholder="显示名称" 
-                              value={entry.name} 
+                              placeholder="名称"
+                              value={entry.name}
                               onChange={(e) => updateEntry(index, 'name', e.target.value)}
-                              style={{ flex: 1, minWidth: '200px' }}
+                              style={{ flex: '1 1 0', minWidth: 0 }}
                             />
-                            <Input 
+                            <Input
                               size="small"
-                              placeholder="https://example.com" 
-                              value={entry.url} 
+                              placeholder="https://example.com"
+                              value={entry.url}
                               onChange={(e) => updateEntry(index, 'url', e.target.value)}
-                              style={{ flex: 2, minWidth: '300px' }}
+                              style={{ flex: '2 1 0', minWidth: 0 }}
                             />
                             <Tooltip title="删除该行">
-                              <Button 
-                                danger 
-                                icon={<DeleteOutlined />} 
+                              <Button
+                                size="small"
+                                danger
+                                type="text"
+                                icon={<DeleteOutlined />}
                                 onClick={() => removeRow(entry.key)}
+                                style={{ flexShrink: 0 }}
                               />
                             </Tooltip>
                           </div>
-                        </Card>
+                        </div>
                       )}
                     </Draggable>
                   ))

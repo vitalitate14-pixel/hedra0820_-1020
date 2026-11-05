@@ -1,9 +1,11 @@
+import { dismissGoogleOptionalPrompt } from './GoogleOptionalPrompts';
+import { rejectGoogleDeviceVerification } from './GoogleDeviceVerification';
 /**
  * Google登录模块
  * 提取的浏览器启动和Google登录逻辑
  */
 
-import { ElementHandle, Page } from 'playwright-core';
+import { ElementHandle, Page, Browser } from 'playwright-core';
 import totp from 'totp-generator';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import {
@@ -14,12 +16,16 @@ import {
   sleep,
   addHighlightBorder,
   removeHighlightBorder,
+  isBrowserConnected,
+  BrowserDisconnectedError,
+  ensurePageReachedTarget,
 } from './LoginCommon';
 import { selectors, useSelector } from './CommonSelector';
 
 // 执行Google登录流程
 async function performGoogleLogin(
   page: Page,
+  browser: Browser,
   accountInfo: AccountInfo,
   callbacks?: LoginCallbacks,
 ): Promise<void> {
@@ -35,13 +41,50 @@ async function performGoogleLogin(
 
   const { clickBySelector, isElementExist, deleteCookieConfirm } = useSelector(page);
 
+  const checkBrowserConnected = () => {
+    if (!isBrowserConnected(browser)) {
+      throw new BrowserDisconnectedError();
+    }
+  };
+
+  async function clickFirstVisible(
+    selectors: string[],
+    timeout = 2000,
+    options?: { focus?: boolean; delayAfter?: number },
+  ): Promise<boolean> {
+    for (const sel of selectors) {
+      try {
+        const locator = page.locator(sel).first();
+        await locator.waitFor({ state: 'visible', timeout });
+        if (options?.focus) {
+          await locator.focus();
+          await sleep(0.2);
+        }
+        await locator.click();
+        if (options?.delayAfter) {
+          await sleep(options.delayAfter);
+        } else {
+          await sleep(1);
+        }
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+
   // 处理手动验证等待的通用函数
   async function waitForManualVerification(urlPattern: string) {
+    await rejectGoogleDeviceVerification(page);
     await bringToFront(page, loginEmail);
     await addHighlightBorder(page);
 
     let isPassed = false;
     while (!isPassed) {
+      await rejectGoogleDeviceVerification(page);
+      if (await dismissGoogleOptionalPrompt(page)) continue;
+      checkBrowserConnected();
       try {
         await sleep(1);
         const url = await page.url();
@@ -50,6 +93,8 @@ async function performGoogleLogin(
           break;
         }
       } catch (error) {
+        if (error instanceof BrowserDisconnectedError) throw error;
+        if (!isBrowserConnected(browser)) throw new BrowserDisconnectedError();
         await sleep(1);
       }
     }
@@ -80,7 +125,17 @@ async function performGoogleLogin(
   ];
 
   while (!isGoogleLogined) {
-    const url = (await page.url()).split('?')[0];
+    checkBrowserConnected();
+    let url: string;
+    try {
+      url = (await page.url()).split('?')[0];
+    } catch (error) {
+      if (!isBrowserConnected(browser)) throw new BrowserDisconnectedError();
+      throw error;
+    }
+    await rejectGoogleDeviceVerification(page);
+    if (await dismissGoogleOptionalPrompt(page)) continue;
+
     if (url === lastUrl && retryCount != -1) {
       if (retryCount > 15) {
         if (url.includes('challenge/pwd')) {
@@ -125,9 +180,24 @@ async function performGoogleLogin(
 
     // 输入邮箱操作
     if (url.includes(`signin/identifier`)) {
-      await page.click('input[type="email"]');
-      await sleep(0.5);
-      await page.keyboard.type(loginEmail);
+      // 检查是否有"找不到账号"错误提示
+      const accountNotFound = await page.$("//*[contains(text(),'找不到您的 Google 账号') or contains(text(),'Couldn') or contains(text(),'無法找到您的 Google 帳戶')]");
+      if (accountNotFound) {
+        await sleep(3);
+        const error = new Error('Google 账号不存在！');
+        callbacks?.onError?.(error);
+        throw error;
+      }
+      // 检查是否有"邮箱格式无效"错误提示
+      const invalidEmail = await page.$("//*[contains(text(),'请输入有效的电子邮件地址') or contains(text(),'Enter a valid email') or contains(text(),'請輸入有效的電子郵件地址')]");
+      if (invalidEmail) {
+        await sleep(3);
+        const error = new Error('邮箱格式无效！');
+        callbacks?.onError?.(error);
+        throw error;
+      }
+      if (!page.url().includes('identifier')) continue;
+      await page.locator('#identifierId, input[name="identifier"]').first().fill(loginEmail);
       await page.click('#identifierNext');
       continue;
     }
@@ -135,31 +205,31 @@ async function performGoogleLogin(
     // 输入密码操作（增强稳定性）
     if (url.includes(`challenge/pwd`)) {
       console.log('检测到密码输入页面，准备输入密码...');
-      
+
       try {
         // 等待密码输入框出现并可见
         await page.waitForSelector('input[type="password"]', { state: 'visible', timeout: 10000 });
         console.log('密码输入框已找到，准备输入...');
-        
+
         // 清空输入框并等待
         await page.focus('input[type="password"]');
         await page.keyboard.press('Control+a'); // 全选
         await page.keyboard.press('Delete'); // 删除
         await sleep(1); // 增加等待时间
-        
+
         // 逐字符输入密码，模拟真实用户输入
         console.log('开始逐字符输入密码...');
         for (const char of loginPassword) {
           await page.keyboard.type(char);
           await sleep(0.1); // 每个字符间隔0.1秒
         }
-        
+
         await sleep(1); // 输入完成后等待1秒
-        
+
         // 等待下一步按钮可点击
         await page.waitForSelector('#passwordNext', { state: 'visible', timeout: 5000 });
         console.log('密码输入完成，准备点击下一步...');
-        
+
         await page.click('#passwordNext');
         console.log('已点击下一步按钮，等待页面跳转...');
         await sleep(2); // 等待页面跳转
@@ -180,7 +250,7 @@ async function performGoogleLogin(
           throw error;
         }
 
-        const telInput = page.locator('input[type="tel"]');
+        const telInput = page.locator('input#totpPin, input[name="totpPin"]');
         await telInput.waitFor({ state: 'visible', timeout: 10000 });
 
         // 连续尝试 3 次，规避边界时钟偏差
@@ -211,12 +281,12 @@ async function performGoogleLogin(
     // 同意授权
     if (url.includes('signin/oauth/id')) {
       console.log('检测到授权页面，尝试点击继续按钮...');
-      
+
       // 等待按钮出现
       try {
         await page.waitForSelector(selectors['continue-button'].join(','), { timeout: 10000 });
         console.log('继续按钮已找到，准备滚动到按钮位置...');
-        
+
         // 滚动到按钮位置，确保按钮可见
         console.log('开始滚动到按钮位置...');
         await page.evaluate((selector) => {
@@ -229,7 +299,7 @@ async function performGoogleLogin(
             console.log('未找到按钮元素');
           }
         }, selectors['continue-button'].join(','));
-        
+
         // 尝试多种滚动方式
         try {
           // 方式1：滚动到页面底部
@@ -237,7 +307,7 @@ async function performGoogleLogin(
             window.scrollTo(0, document.body.scrollHeight);
           });
           await sleep(0.5);
-          
+
           // 方式2：滚动到按钮位置
           await page.evaluate((selector) => {
             const button = document.querySelector(selector) as HTMLElement;
@@ -246,19 +316,19 @@ async function performGoogleLogin(
               window.scrollTo(0, window.pageYOffset + rect.top - window.innerHeight / 2);
             }
           }, selectors['continue-button'].join(','));
-          
+
           await sleep(1); // 等待滚动完成
           console.log('滚动完成');
         } catch (scrollError) {
           console.log('滚动失败:', scrollError);
         }
-        
+
         // 确保按钮可见和可点击
         await page.waitForFunction((selector) => {
           const button = document.querySelector(selector) as HTMLElement;
           return button && button.offsetParent !== null;
         }, selectors['continue-button'].join(','), { timeout: 5000 });
-        
+
         console.log('按钮已滚动到可见位置，准备点击...');
         await clickBySelector('continue-button');
         console.log('继续按钮已点击，等待页面跳转...');
@@ -305,14 +375,18 @@ async function performGoogleLogin(
 
     // 需要用户绑定手机号了
     if (url.includes('challenge/iap')) {
-      await waitForManualVerification('challenge/iap');
-      continue;
+      await sleep(3);
+      const error = new Error('需要绑定手机号进行验证，无法自动登录！');
+      callbacks?.onError?.(error);
+      throw error;
     }
 
     // 需要用户输入验证码
     if (url.includes('challenge/recaptcha')) {
-      await waitForManualVerification('challenge/recaptcha');
-      continue;
+      await sleep(3);
+      const error = new Error('触发了 reCAPTCHA 人机验证，无法自动登录！');
+      callbacks?.onError?.(error);
+      throw error;
     }
 
     // 需要用户发送手机验证码
@@ -326,21 +400,92 @@ async function performGoogleLogin(
       continue;
     }
 
-    const error = new Error('未配置的链接');
-    callbacks?.onError?.(error);
-    throw error;
+    // Google 安全提示页面（speedbump）
+    if (url.includes('signin/speedbump')) {
+      if (
+        await clickFirstVisible(
+          [
+            "//span[text()='以后再说']",
+            "//span[text()='暂不']",
+            "//span[text()='跳过']",
+            "//span[text()='Skip']",
+            "//span[text()='Not now']",
+            "//span[text()='稍后再说']",
+            "//span[text()='稍後再說']",
+            "//button/span[text()='以后再说']",
+            "//button/span[text()='暂不']",
+            "//button/span[text()='跳过']",
+            "//button/span[text()='Skip']",
+            "//button/span[text()='Not now']",
+            "//div[@role='button' and (text()='以后再说' or text()='暂不' or text()='跳过' or text()='Skip' or text()='Not now')]",
+          ],
+          3000,
+        )
+      ) {
+        continue;
+      }
+      await waitForManualVerification('signin/speedbump');
+      continue;
+    }
+
+    // 兜底：尝试所有可能的 "跳过/以后再说/Not now" 按钮
+    if (
+      await clickFirstVisible(
+        [
+          "//span[text()='跳过']",
+          "//span[text()='Skip']",
+          "//span[text()='Not now']",
+          "//span[text()='稍后再说']",
+          "//span[text()='稍後再說']",
+          "//span[text()='以后再说']",
+          "//span[text()='暂不']",
+          "//button[span[text()='跳过'] or span[text()='Skip'] or span[text()='Not now'] or span[text()='以后再说'] or span[text()='暂不'] or span[text()='稍后再说'] or span[text()='稍後再說']]",
+          "//button[text()='跳过' or text()='Skip' or text()='Not now' or text()='以后再说' or text()='暂不' or text()='稍后再说' or text()='稍後再說']",
+          "//div[@role='button' and (text()='跳过' or text()='Skip' or text()='Not now' or text()='以后再说' or text()='暂不' or text()='稍后再说' or text()='稍後再說')]",
+          "//span[text()='取消']",
+          "//button[text()='Cancel']",
+          "//button[span[text()='取消' or text()='Cancel']]",
+        ],
+        2000,
+      )
+    ) {
+      continue;
+    }
+
+    // 最终兜底：高亮等待人工处理（不再直接崩溃）
+    await waitForManualVerification(url);
+    continue;
   }
 
-  await page.waitForURL('https://www.hedra.com/app/home');
+  // 等待跳转到 Hedra 应用首页（兼容可能的 URL 变化）
+  try {
+    await page.waitForURL(/hedra\.com\/(app|dashboard|home)/, { timeout: 60_000 });
+  } catch {
+    // 如果精确匹配失败，检查是否已离开 Google 登录页面
+    const currentUrl = page.url();
+    if (!currentUrl.includes('accounts.google.com')) {
+      // 已离开 Google，可能是 Hedra 的新 URL 结构
+      console.log('[LoginWithGoogle] 已离开 Google 登录，当前 URL:', currentUrl);
+    } else {
+      throw new Error('登录后未能跳转到 Hedra 应用页面');
+    }
+  }
 
   await sleep(2);
 
-  // 同意所有条款
-  const checkboxes = await page.$$('.lucide-circle');
+  // 同意所有条款（兼容多种 UI 组件）
   await deleteCookieConfirm();
-
-  for (const checkbox of checkboxes) {
-    await checkbox.click();
+  const checkboxes = await page.$$('.lucide-circle');
+  if (checkboxes.length > 0) {
+    for (const checkbox of checkboxes) {
+      await checkbox.click();
+    }
+  } else {
+    // 兜底：尝试其他常见的 checkbox 选择器
+    const fallbackCheckboxes = await page.$$('input[type="checkbox"]:not(:checked), [role="checkbox"][aria-checked="false"]');
+    for (const cb of fallbackCheckboxes) {
+      try { await cb.click(); } catch { }
+    }
   }
 
   // 点击创建账号
@@ -362,27 +507,25 @@ export async function loginWithGoogle(
     // 启动浏览器会话
     const browserSession = await launchBrowserSession(accountInfo.email, callbacks);
 
-    performGoogleLogin(browserSession.page, accountInfo, callbacks)
-      .then(() => {
+    performGoogleLogin(browserSession.page, browserSession.browser, accountInfo, callbacks)
+      .then(async () => {
         if (closeMenuall) {
           return;
         }
-        bringToFront(browserSession.page, accountInfo.email);
-        callbacks?.onWaitingForActions?.();
-
-        browserSession.page.on('close', () => {
-          callbacks?.onSuccess?.();
-        });
-        browserSession.browser.on('disconnected', () => {
-          callbacks?.onSuccess?.();
-        });
+        void bringToFront(browserSession.page, accountInfo.email, { reason: 'success' }).catch(() => { });
+        await ensurePageReachedTarget(browserSession.page, callbacks?.targetUrl);
+        callbacks?.onSuccess?.();
       })
-      .catch((error) => {
+      .catch(async (error) => {
         if (closeMenuall) {
           return;
         }
-        callbacks?.onError?.(error as Error);
-        browserSession.closeBrowser();
+        if (error instanceof BrowserDisconnectedError) {
+          await callbacks?.onError?.(new Error('浏览器连接已断开，登录未完成'));
+          return;
+        }
+        await callbacks?.onError?.(error as Error);
+        await browserSession.closeBrowser();
       });
 
     return {

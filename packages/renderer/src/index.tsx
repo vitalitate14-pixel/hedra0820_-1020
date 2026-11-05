@@ -3,6 +3,8 @@ import './styles/global.less';
 import 'antd/dist/reset.css';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import BrowserSwitcher from './components/BrowserSwitcher';
+import BrowserViewer from './components/BrowserViewer';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
 import relativeTime from 'dayjs/plugin/relativeTime';
@@ -34,7 +36,7 @@ console.warn = (message, ...args) => {
   const root = createRoot(container);
   root.render(
     <SWRProvider>
-      <App />
+      {new URLSearchParams(window.location.search).has('viewer') ? <BrowserViewer /> : new URLSearchParams(window.location.search).has('browsers') ? <BrowserSwitcher /> : <App />}
     </SWRProvider>,
   );
 })();

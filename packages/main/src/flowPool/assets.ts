@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
@@ -391,16 +392,39 @@ export function moveToOutput(src: string, outputDir: string, groupName: string) 
 }
 
 /** 用 macOS 自带的 sips 生成水平翻转副本（文件名保持不变，便于插件按图片名匹配） */
+/**
+ * 生成上传用的「短名字副本」：HF + 8 位哈希 + 原后缀（例如 HF3a9c1e2b.jpg）。
+ * Flow 的资源面板会把长名字截断显示，短名字不会被截断，而且同一张图永远是同一个名字、不同图绝不重名。
+ * suffix 用来区分翻转图（F）。
+ */
+export function makeUploadCopy(src: string, workDir: string, suffix = ''): string {
+  let key = src;
+  try { const st = statSync(src); key = `${src}|${st.size}|${st.mtimeMs}`; } catch { }
+  const hash = createHash('sha1').update(key).digest('hex').slice(0, 8);
+  const ext = (extname(src) || '.jpg').toLowerCase();
+  const dir = join(workDir, 'upload');
+  mkdirSync(dir, { recursive: true });
+  const dst = join(dir, `HF${hash}${suffix}${ext}`);
+  if (!existsSync(dst)) copyFileSync(src, dst);
+  return dst;
+}
+
+/** 用 macOS 自带的 sips 生成水平翻转副本（短名字 HFxxxxxxxxF.jpg，与原图名字不同，避免面板里重名） */
 export function flipImage(src: string, workDir: string): Promise<string> {
   return new Promise((resolve, reject) => {
     if (process.platform !== 'darwin') {
       reject(new Error('图片翻转目前只支持 macOS'));
       return;
     }
-    const outDir = join(workDir, 'flipped', Date.now().toString(36));
-    mkdirSync(outDir, { recursive: true });
-    const dst = join(outDir, basename(src));
-    copyFileSync(src, dst);
+    let dst: string;
+    try {
+      const plain = makeUploadCopy(src, workDir);
+      dst = plain.replace(/(\.[^.]+)$/, 'F$1');
+      copyFileSync(src, dst);
+    } catch (e) {
+      reject(e);
+      return;
+    }
     execFile('/usr/bin/sips', ['-f', 'horizontal', dst], { timeout: 30000 }, (err) => {
       if (err) reject(err);
       else resolve(dst);

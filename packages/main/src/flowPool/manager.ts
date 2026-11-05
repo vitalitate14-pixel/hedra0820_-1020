@@ -10,7 +10,7 @@ import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { closeChromeProcess, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -1028,7 +1028,11 @@ export class FlowPoolManager {
       r.accountId = slot.accountId;
       r.accountEmail = slot.email;
       r.message = `已分配给 ${slot.email}`;
-      slot.chunkPaths[r.id] = r.flippedPath && existsSync(r.flippedPath) ? r.flippedPath : r.imagePath!;
+      // 上传短名字副本（HFxxxxxxxx.jpg），避免 Flow 资源面板把长名字截断后选不上
+      if (r.flippedPath && existsSync(r.flippedPath)) slot.chunkPaths[r.id] = r.flippedPath;
+      else {
+        try { slot.chunkPaths[r.id] = makeUploadCopy(r.imagePath!, getFlowPoolDir()); } catch { slot.chunkPaths[r.id] = r.imagePath!; }
+      }
     }
     this.save();
 

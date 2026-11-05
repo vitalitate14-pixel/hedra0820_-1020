@@ -140,6 +140,11 @@ export class FlowPoolManager {
     // 上次异常退出时残留的「已分配/生成中」状态恢复为待生成
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
+      // 修复旧版本 bug 留下的数据：已标记重新生成、却被改回「已生成」的行 → 恢复为待重新生成
+      if (r.forceRegenerate && (r.status === 'generated' || r.status === 'done')) {
+        r.status = 'pending';
+        r.message = '已标记重新生成（会替换已有视频）';
+      }
       if (!r.uploadName && r.imagePath && existsSync(r.imagePath)) {
         try { r.uploadName = r.flippedPath && existsSync(r.flippedPath) ? basename(r.flippedPath) : uploadNameFor(r.imagePath); } catch { }
       }
@@ -361,6 +366,11 @@ export class FlowPoolManager {
     this.refreshGenerated();
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
+      // 修复旧版本 bug 留下的数据：已标记重新生成、却被改回「已生成」的行 → 恢复为待重新生成
+      if (r.forceRegenerate && (r.status === 'generated' || r.status === 'done')) {
+        r.status = 'pending';
+        r.message = '已标记重新生成（会替换已有视频）';
+      }
       if (!r.forceRegenerate) {
         const p = isGenerated(s.outputDir, r.groupName);
         if (p && r.status !== 'done') {

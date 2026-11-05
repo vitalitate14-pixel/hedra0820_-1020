@@ -1,0 +1,572 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Alert, Badge, Button, Card, Checkbox, Col, Divider, Empty, Input, InputNumber, Modal, Popconfirm, Row, Segmented,
+  Select, Space, Table, Tabs, Tag, Tooltip, Typography, message,
+} from 'antd';
+import { IPC } from '@renderer/IPC';
+import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState } from '@mainTypes';
+import { clipboardToGrid, parseToolkitGrid } from './toolkitParser';
+
+const { Text } = Typography;
+
+const MODEL_OPTIONS = [
+  { value: 'omni_1_1_flash', label: 'Omni 1.1 Flash（默认）' },
+  { value: 'veo_3_1_lite', label: 'Veo 3.1 - Lite' },
+  { value: 'veo_3_1_fast', label: 'Veo 3.1 - Fast' },
+  { value: 'veo_3_1_quality', label: 'Veo 3.1 - Quality' },
+  { value: 'veo_3_1_lite_low_priority', label: 'Veo 3.1 - Lite [Lower Priority]' },
+];
+
+const ROW_STATUS: Record<FlowRow['status'], { color: string; text: string }> = {
+  pending: { color: 'default', text: '待生成' },
+  assigned: { color: 'processing', text: '已分配' },
+  running: { color: 'blue', text: '生成中' },
+  done: { color: 'success', text: '✅ 已完成' },
+  generated: { color: 'green', text: '✅ 已生成' },
+  failed: { color: 'error', text: '❌ 失败' },
+};
+
+const PHASE_TEXT: Record<FlowSlotView['phase'], string> = {
+  launching: '启动中',
+  waiting_plugin: '⏳ 等待插件连接',
+  need_project: '⚠️ 等待进入项目',
+  probing: '读取积分',
+  uploading: '上传图片',
+  running: '生成中',
+  idle: '空闲',
+  closing: '关闭中',
+};
+
+const ACCOUNT_STATE: Record<FlowAccountRunState, { color: string; text: string }> = {
+  queued: { color: 'default', text: '排队中' },
+  active: { color: 'processing', text: '运行中' },
+  finished: { color: 'success', text: '已完成' },
+  exhausted: { color: 'warning', text: '积分用完' },
+  error: { color: 'error', text: '出错' },
+  skipped: { color: 'default', text: '已跳过' },
+  cooldown: { color: 'purple', text: '冷却中' },
+};
+
+type AccountItem = { id: number; email: string; tags: string[] };
+
+/** 报警声：反复响，直到用户点掉弹窗 */
+function useAlarmSound(active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    let ctx: AudioContext | null = null;
+    try { ctx = new AudioContext(); } catch { return; }
+    const beep = () => {
+      if (!ctx) return;
+      [0, 0.35, 0.7].forEach((t) => {
+        const osc = ctx!.createOscillator();
+        const gain = ctx!.createGain();
+        osc.type = 'square';
+        osc.frequency.value = 880;
+        gain.gain.value = 0.15;
+        osc.connect(gain).connect(ctx!.destination);
+        osc.start(ctx!.currentTime + t);
+        osc.stop(ctx!.currentTime + t + 0.2);
+      });
+    };
+    beep();
+    const timer = setInterval(beep, 2500);
+    return () => {
+      clearInterval(timer);
+      try { ctx?.close(); } catch { }
+    };
+  }, [active]);
+}
+
+export default function FlowPool() {
+  const [state, setState] = useState<FlowPoolState | null>(null);
+  const [accounts, setAccounts] = useState<AccountItem[]>([]);
+  const [tagFilter, setTagFilter] = useState<string>('');
+  const [search, setSearch] = useState('');
+  const [rowFilter, setRowFilter] = useState<string>('all');
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [pastePreview, setPastePreview] = useState<{ rows: ReturnType<typeof parseToolkitGrid>['rows']; format: string } | null>(null);
+  const settingsTimer = useRef<any>(null);
+  const pendingPatch = useRef<Partial<FlowPoolSettings>>({});
+  const [localSettings, setLocalSettings] = useState<FlowPoolSettings | null>(null);
+
+  const refresh = useCallback(async () => {
+    const s = await IPC.send('flowPoolGetState');
+    setState(s);
+    setLocalSettings((prev) => prev || s.settings);
+  }, []);
+
+  const loadAccounts = useCallback(async () => {
+    try {
+      const list: any[] = await (window as any).db.Account.getAllAccounts();
+      const ids = list.map((a) => a.id);
+      const meta = ids.length ? await IPC.send('getAccountMeta', ids) : {};
+      setAccounts(list.map((a) => ({ id: a.id, email: a.email, tags: meta?.[a.id]?.tags || [] })));
+    } catch (e) {
+      console.error(e);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    loadAccounts();
+    const off1 = IPC.on('flowPoolStateChange', (s) => setState(s));
+    const off2 = IPC.on('accountDataChange', () => loadAccounts());
+    return () => { off1(); off2(); };
+  }, [refresh, loadAccounts]);
+
+  useAlarmSound(!!state?.alert);
+
+  const settings = localSettings || state?.settings;
+
+  const patchSettings = (patch: Partial<FlowPoolSettings>) => {
+    setLocalSettings((prev) => ({ ...(prev || state!.settings), ...patch }));
+    if (settingsTimer.current) clearTimeout(settingsTimer.current);
+    pendingPatch.current = { ...pendingPatch.current, ...patch };
+    settingsTimer.current = setTimeout(() => {
+      const merged = pendingPatch.current;
+      pendingPatch.current = {};
+      settingsTimer.current = null;
+      IPC.send('flowPoolUpdateSettings', merged).catch(() => { });
+    }, 400);
+  };
+
+  const flushSettings = async () => {
+    if (settingsTimer.current) {
+      clearTimeout(settingsTimer.current);
+      settingsTimer.current = null;
+      const merged = pendingPatch.current;
+      pendingPatch.current = {};
+      await IPC.send('flowPoolUpdateSettings', merged);
+    }
+  };
+
+  const run = async (fn: () => Promise<any>, okMsg?: string | ((r: any) => string)) => {
+    setBusy(true);
+    try {
+      await flushSettings();
+      const r = await fn();
+      if (okMsg) message.success(typeof okMsg === 'function' ? okMsg(r) : okMsg);
+      return r;
+    } catch {
+      return null;
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+
+  // ───────── 粘贴
+  const handleClipboard = async (html: string, text: string) => {
+    const grid = clipboardToGrid(html, text);
+    const parsed = parseToolkitGrid(grid);
+    if (!parsed.rows.length) {
+      message.warning('剪贴板里没有识别到表格数据，请在 AI 创作工具包的「图＋词交付表格」里复制后再粘贴');
+      return;
+    }
+    setPastePreview(parsed);
+  };
+
+  const pasteFromClipboard = async () => {
+    const { html, text } = await IPC.send('flowPoolReadClipboard');
+    handleClipboard(html, text);
+  };
+
+  const onPasteEvent = (e: React.ClipboardEvent) => {
+    const html = e.clipboardData.getData('text/html');
+    const text = e.clipboardData.getData('text/plain');
+    if (html || text) {
+      e.preventDefault();
+      handleClipboard(html, text);
+    }
+  };
+
+  const confirmPaste = async (mode: 'replace' | 'append') => {
+    if (!pastePreview) return;
+    const rows = pastePreview.rows;
+    setPastePreview(null);
+    await run(() => IPC.send('flowPoolSetRows', rows, mode), (r) => `已导入 ${r.added} 行（共 ${r.total} 行）`);
+  };
+
+  // ───────── 统计
+  const rows = state?.rows || [];
+  const stats = useMemo(() => {
+    const c = { total: rows.length, pending: 0, running: 0, done: 0, failed: 0, missing: 0 };
+    for (const r of rows) {
+      if (r.status === 'done' || r.status === 'generated') c.done++;
+      else if (r.status === 'failed') c.failed++;
+      else if (r.status === 'running' || r.status === 'assigned') c.running++;
+      else c.pending++;
+      if (!r.imagePath && r.status === 'pending') c.missing++;
+    }
+    return c;
+  }, [rows]);
+
+  const filteredRows = useMemo(() => {
+    switch (rowFilter) {
+      case 'pending': return rows.filter((r) => r.status === 'pending');
+      case 'running': return rows.filter((r) => r.status === 'running' || r.status === 'assigned');
+      case 'done': return rows.filter((r) => r.status === 'done' || r.status === 'generated');
+      case 'failed': return rows.filter((r) => r.status === 'failed');
+      case 'missing': return rows.filter((r) => !r.imagePath && r.status === 'pending');
+      default: return rows;
+    }
+  }, [rows, rowFilter]);
+
+  // ───────── 账号
+  const allTags = useMemo(() => Array.from(new Set(accounts.flatMap((a) => a.tags))).sort(), [accounts]);
+  const shownAccounts = useMemo(() => accounts.filter((a) =>
+    (!tagFilter || a.tags.includes(tagFilter)) && (!search || a.email.toLowerCase().includes(search.toLowerCase()))), [accounts, tagFilter, search]);
+  const selectedIds = settings?.accountIds || [];
+  const slotOf = (id: number) => state?.slots.find((s) => s.accountId === id);
+
+  const setAccountSelection = (ids: number[]) => {
+    // 保持账号管理里的顺序
+    const order = new Map(accounts.map((a, i) => [a.id, i]));
+    patchSettings({ accountIds: Array.from(new Set(ids)).sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)) });
+  };
+
+  if (!state || !settings) return <Card loading />;
+
+  const running = state.running;
+
+  const rowColumns = [
+    { title: '#', width: 56, render: (_: any, __: any, i: number) => i + 1 },
+    {
+      title: '状态', dataIndex: 'status', width: 100,
+      render: (s: FlowRow['status']) => <Tag color={ROW_STATUS[s].color}>{ROW_STATUS[s].text}</Tag>,
+    },
+    {
+      title: '图片名字', dataIndex: 'imageName', width: 200, ellipsis: true,
+      render: (v: string, r: FlowRow) => (
+        <Space size={4}>
+          {r.imagePath
+            ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
+            : <Tooltip title="未找到素材"><Badge status="error" /></Tooltip>}
+          <span>{v || <Text type="secondary">（空）</Text>}</span>
+          {r.flippedPath ? <Tooltip title="上传被拒后已自动水平翻转"><Tag color="orange">翻转</Tag></Tooltip> : null}
+        </Space>
+      ),
+    },
+    {
+      title: '图片组名字（导出文件名）', dataIndex: 'groupName', width: 220, ellipsis: true,
+      render: (v: string, r: FlowRow) => r.outputPath
+        ? <a onClick={() => IPC.send('flowPoolOpenPath', r.outputPath!)}>{v}.mp4</a>
+        : <span>{v}.mp4</span>,
+    },
+    { title: '最终描述词', dataIndex: 'prompt', ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={<div style={{ whiteSpace: 'pre-wrap', maxHeight: 400, overflow: 'auto' }}>{v}</div>}><span>{v}</span></Tooltip> },
+    { title: '账号', dataIndex: 'accountEmail', width: 180, ellipsis: true },
+    { title: '尝试', dataIndex: 'attempts', width: 56 },
+    { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={v}><Text type="secondary">{v}</Text></Tooltip> },
+  ];
+
+  const accountColumns = [
+    {
+      title: '邮箱', dataIndex: 'email', ellipsis: true,
+      render: (v: string, a: AccountItem) => <Space size={4}><span>{v}</span>{a.tags.map((t) => <Tag key={t}>{t}</Tag>)}</Space>,
+    },
+    {
+      title: '轮换状态', width: 220,
+      render: (_: any, a: AccountItem) => {
+        const slot = slotOf(a.id);
+        const st = state.accountStates[a.id];
+        if (slot) {
+          return (
+            <Space direction="vertical" size={0}>
+              <Tag color={slot.pluginConnected ? 'processing' : 'warning'}>{PHASE_TEXT[slot.phase]}</Tag>
+              {slot.message ? <Text type="secondary" style={{ fontSize: 12 }}>{slot.message}</Text> : null}
+            </Space>
+          );
+        }
+        if (!st) return selectedIds.includes(a.id) ? <Tag>待运行</Tag> : null;
+        return (
+          <Space direction="vertical" size={0}>
+            <Tag color={ACCOUNT_STATE[st.state].color}>{ACCOUNT_STATE[st.state].text}</Tag>
+            {st.message ? <Text type="secondary" style={{ fontSize: 12 }}>{st.message}</Text> : null}
+          </Space>
+        );
+      },
+    },
+    {
+      title: '积分', width: 70,
+      render: (_: any, a: AccountItem) => {
+        const slot = slotOf(a.id);
+        const v = slot ? slot.points : state.accountRecords[a.id]?.lastPoints;
+        return v == null ? <Text type="secondary">-</Text> : v;
+      },
+    },
+    {
+      title: '本次/累计生成', width: 110,
+      render: (_: any, a: AccountItem) => `${slotOf(a.id)?.doneCount ?? 0} / ${state.accountRecords[a.id]?.totalGenerated ?? 0}`,
+    },
+    {
+      title: '上次项目链接（轮换池专用）', width: 240, ellipsis: true,
+      render: (_: any, a: AccountItem) => {
+        const rec = state.accountRecords[a.id];
+        if (!rec?.lastProjectUrl) return <Text type="secondary">首次运行会自动新建</Text>;
+        return (
+          <Space size={4}>
+            <Tooltip title={rec.lastProjectUrl}><Text style={{ maxWidth: 160 }} ellipsis>{rec.lastProjectUrl.replace('https://flow.google.com/project/', '')}</Text></Tooltip>
+            <Button size="small" type="link" onClick={() => IPC.send('flowPoolClearAccountProject', a.id)}>清除</Button>
+          </Space>
+        );
+      },
+    },
+    {
+      title: '操作', width: 150,
+      render: (_: any, a: AccountItem) => (
+        <Space size={4}>
+          {slotOf(a.id) || state.accountStates[a.id]?.state === 'queued'
+            ? <Popconfirm title="跳过这个账号？（会关闭它的浏览器，未完成的任务退回队列）" onConfirm={() => IPC.send('flowPoolSkipAccount', a.id)}><Button size="small" danger>跳过</Button></Popconfirm>
+            : null}
+          {state.accountRecords[a.id]?.exhaustedAt
+            ? <Tooltip title="清除「积分用完」记录，下次可立即使用"><Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', a.id)}>清冷却</Button></Tooltip>
+            : null}
+        </Space>
+      ),
+    },
+  ];
+
+  const logColor = { info: undefined, warn: '#d48806', error: '#cf1322', success: '#389e0d' } as const;
+
+  return (
+    <div className="p-2" onPaste={onPasteEvent}>
+      <Card size="small" style={{ marginBottom: 8 }}>
+        <Row gutter={8} align="middle" wrap>
+          <Col flex="auto">
+            <Space wrap>
+              <Text strong style={{ fontSize: 16 }}>🎬 Flow 批量（浏览器轮换池）</Text>
+              <Tag>共 {stats.total}</Tag>
+              <Tag color="default">待生成 {stats.pending}</Tag>
+              <Tag color="blue">生成中 {stats.running}</Tag>
+              <Tag color="success">已完成 {stats.done}</Tag>
+              <Tag color="error">失败 {stats.failed}</Tag>
+              {stats.missing ? <Tag color="warning">缺素材 {stats.missing}</Tag> : null}
+              {running ? <Tag color="processing">运行中浏览器 {state.slots.length}/{Math.min(10, settings.maxConcurrent)}</Tag> : null}
+              {running && state.consecutiveFailures ? <Tag color="red">连续失败 {state.consecutiveFailures}/{settings.alertThreshold}</Tag> : null}
+            </Space>
+          </Col>
+          <Col>
+            <Space>
+              {!running && <Button type="primary" loading={busy} onClick={() => run(() => IPC.send('flowPoolStart'))}>▶ 开始</Button>}
+              {running && !state.paused && <Button onClick={() => run(() => IPC.send('flowPoolPause'))}>⏸ 暂停</Button>}
+              {running && state.paused && <Button type="primary" onClick={() => run(() => IPC.send('flowPoolResume'))}>▶ 继续</Button>}
+              {running && <Popconfirm title="停止并关闭轮换池打开的所有浏览器？" onConfirm={() => run(() => IPC.send('flowPoolStop'))}><Button danger>⏹ 停止</Button></Popconfirm>}
+            </Space>
+          </Col>
+        </Row>
+        {state.serverError ? <Alert style={{ marginTop: 8 }} type="error" showIcon message={state.serverError} /> : null}
+        {running && state.paused && !state.alert ? <Alert style={{ marginTop: 8 }} type="warning" showIcon message="已暂停：不再启动新浏览器、不再分配新任务，正在生成的会继续完成" /> : null}
+        {running && state.strayClients > 0 ? (
+          <Alert style={{ marginTop: 8 }} type="info" showIcon
+            message={`有 ${state.strayClients} 个插件连接不属于轮换池（例如你手动打开的浏览器），它们不会被分配任务`} />
+        ) : null}
+      </Card>
+
+      <Card size="small" title="设置" style={{ marginBottom: 8 }}>
+        <Row gutter={[12, 8]}>
+          <Col span={12}>
+            <Space.Compact style={{ width: '100%' }}>
+              <Input addonBefore="素材文件夹" value={settings.materialDir} readOnly placeholder="会搜索全部子文件夹" />
+              <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) patchSettings({ materialDir: p }); }}>选择</Button>
+            </Space.Compact>
+          </Col>
+          <Col span={12}>
+            <Space.Compact style={{ width: '100%' }}>
+              <Input addonBefore="视频保存到" value={settings.outputDir} readOnly placeholder="生成的视频命名为「图片组名字.mp4」" />
+              <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'output'); if (p) patchSettings({ outputDir: p }); }}>选择</Button>
+            </Space.Compact>
+          </Col>
+          <Col>
+            <Space wrap>
+              <span>模型</span>
+              <Select style={{ width: 230 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} />
+              <span>比例</span>
+              <Segmented value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} />
+              <span>模式</span>
+              <Select style={{ width: 150 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })}
+                options={[{ value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }, { value: 'VIDEO_REFERENCES', label: '素材模式' }]} />
+              <span>时长(秒)</span>
+              <InputNumber min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 6 })} />
+              <span>每条积分</span>
+              <InputNumber min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 10 })} />
+              <span>任务间隔(秒)</span>
+              <InputNumber min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} />
+            </Space>
+          </Col>
+          <Col>
+            <Space wrap>
+              <span>单批启动</span>
+              <InputNumber min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} />
+              <span>同时最多</span>
+              <InputNumber min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} />
+              <span>批间隔(秒)</span>
+              <InputNumber min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} />
+              <span>每个浏览器每批最多</span>
+              <InputNumber min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 5 })} />
+              <span>读不到积分时按</span>
+              <InputNumber min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 5 })} addonAfter="条" />
+            </Space>
+          </Col>
+          <Col>
+            <Space wrap>
+              <span>失败重试</span>
+              <InputNumber min={0} max={10} value={settings.maxRetries} onChange={(v) => patchSettings({ maxRetries: Number(v) ?? 2 })} addonAfter="次" />
+              <span>卡住判定</span>
+              <InputNumber min={3} max={120} value={settings.stuckMinutes} onChange={(v) => patchSettings({ stuckMinutes: Number(v) || 15 })} addonAfter="分钟" />
+              <span>连续失败报警</span>
+              <InputNumber min={1} max={20} value={settings.alertThreshold} onChange={(v) => patchSettings({ alertThreshold: Number(v) || 5 })} addonAfter="个账号" />
+              <span>每</span>
+              <InputNumber min={0} max={500} value={settings.newProjectEvery} onChange={(v) => patchSettings({ newProjectEvery: Number(v) ?? 30 })} />
+              <span>条新建项目（0=不新建）</span>
+              <span>积分用完冷却</span>
+              <InputNumber min={0} max={168} value={settings.exhaustedCooldownHours} onChange={(v) => patchSettings({ exhaustedCooldownHours: Number(v) ?? 24 })} addonAfter="小时" />
+            </Space>
+          </Col>
+        </Row>
+      </Card>
+
+      <Card size="small">
+        <Tabs
+          items={[
+            {
+              key: 'rows',
+              label: `任务表格（${rows.length}）`,
+              children: (
+                <>
+                  <Space wrap style={{ marginBottom: 8 }}>
+                    <Button type="primary" onClick={pasteFromClipboard}>📋 粘贴表格</Button>
+                    <Text type="secondary">（也可以直接在本页按 ⌘V；格式和 AI 创作工具包「图＋词交付表格」一样）</Text>
+                    <Divider type="vertical" />
+                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets'))}>🔍 查找素材</Button>
+                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'))}>📁 检测已生成</Button>
+                    <Button onClick={() => run(() => IPC.send('flowPoolResetRows', null, true), (r) => `已把 ${r.reset} 行失败任务重新加入队列`)}>🔁 只重跑失败</Button>
+                    <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false), (r) => `已标记 ${r.reset} 行重新生成`)}>重跑选中</Button>
+                    <Popconfirm title={`删除选中的 ${selectedRowKeys.length} 行？`} disabled={!selectedRowKeys.length}
+                      onConfirm={() => run(async () => { await IPC.send('flowPoolDeleteRows', selectedRowKeys as string[]); setSelectedRowKeys([]); })}>
+                      <Button danger disabled={!selectedRowKeys.length}>删除选中</Button>
+                    </Popconfirm>
+                    <Popconfirm title="清空整个表格？" disabled={running} onConfirm={() => run(() => IPC.send('flowPoolSetRows', [], 'replace'))}>
+                      <Button danger disabled={running}>清空</Button>
+                    </Popconfirm>
+                  </Space>
+                  <div style={{ marginBottom: 8 }}>
+                    <Segmented value={rowFilter} onChange={(v) => setRowFilter(String(v))} options={[
+                      { label: `全部 ${stats.total}`, value: 'all' },
+                      { label: `待生成 ${stats.pending}`, value: 'pending' },
+                      { label: `生成中 ${stats.running}`, value: 'running' },
+                      { label: `已完成 ${stats.done}`, value: 'done' },
+                      { label: `失败 ${stats.failed}`, value: 'failed' },
+                      { label: `缺素材 ${stats.missing}`, value: 'missing' },
+                    ]} />
+                  </div>
+                  {rows.length ? (
+                    <Table
+                      size="small"
+                      rowKey="id"
+                      dataSource={filteredRows}
+                      columns={rowColumns as any}
+                      pagination={{ pageSize: 50, showSizeChanger: true, pageSizeOptions: [50, 100, 200, 500] }}
+                      rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
+                      scroll={{ x: 1200 }}
+                    />
+                  ) : <Empty description="还没有任务：在 AI 创作工具包复制「图＋词交付表格」，回到这里点「粘贴表格」或按 ⌘V" />}
+                </>
+              ),
+            },
+            {
+              key: 'accounts',
+              label: `账号池（已选 ${selectedIds.length}）`,
+              children: (
+                <>
+                  <Alert
+                    style={{ marginBottom: 8 }}
+                    type="info"
+                    showIcon
+                    message="勾选已经在 Hedra 里登录过的账号（需要有浏览器配置，并且手动装好了 FlowCue 插件）。按列表顺序轮换；浏览器打开后会一直等插件连接，不会超时关闭，不想等可以点「跳过」。"
+                  />
+                  <Space wrap style={{ marginBottom: 8 }}>
+                    <Select allowClear placeholder="按标签筛选" style={{ width: 180 }} value={tagFilter || undefined} onChange={(v) => setTagFilter(v || '')}
+                      options={allTags.map((t) => ({ value: t, label: t }))} />
+                    <Input.Search allowClear placeholder="搜索邮箱" style={{ width: 220 }} onSearch={setSearch} onChange={(e) => !e.target.value && setSearch('')} />
+                    <Button disabled={running} onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.map((a) => a.id)])}>全选当前列表</Button>
+                    <Button disabled={running} onClick={() => setAccountSelection(selectedIds.filter((id) => !shownAccounts.some((a) => a.id === id)))}>取消当前列表</Button>
+                    <Text type="secondary">运行中不能改选账号</Text>
+                  </Space>
+                  <Table
+                    size="small"
+                    rowKey="id"
+                    dataSource={shownAccounts}
+                    columns={accountColumns as any}
+                    pagination={{ pageSize: 50, showSizeChanger: true }}
+                    rowSelection={{
+                      selectedRowKeys: selectedIds,
+                      getCheckboxProps: () => ({ disabled: running }),
+                      onChange: (keys) => {
+                        const shownSet = new Set(shownAccounts.map((a) => a.id));
+                        setAccountSelection([...selectedIds.filter((id) => !shownSet.has(id)), ...(keys as number[])]);
+                      },
+                    }}
+                  />
+                </>
+              ),
+            },
+            {
+              key: 'logs',
+              label: '运行日志',
+              children: (
+                <div style={{ maxHeight: 520, overflow: 'auto', fontFamily: 'Menlo, monospace', fontSize: 12 }}>
+                  {[...state.logs].reverse().map((l, i) => (
+                    <div key={i} style={{ color: logColor[l.level] }}>
+                      [{new Date(l.ts).toLocaleTimeString()}] {l.text}
+                    </div>
+                  ))}
+                  {!state.logs.length ? <Empty description="暂无日志" /> : null}
+                </div>
+              ),
+            },
+          ]}
+        />
+      </Card>
+
+      <Modal
+        open={!!pastePreview}
+        title={`识别到 ${pastePreview?.rows.length || 0} 行 · ${pastePreview?.format || ''}`}
+        width={900}
+        onCancel={() => setPastePreview(null)}
+        footer={[
+          <Button key="c" onClick={() => setPastePreview(null)}>取消</Button>,
+          <Button key="a" disabled={!rows.length} onClick={() => confirmPaste('append')}>追加到表格末尾</Button>,
+          <Button key="r" type="primary" disabled={running && rows.length > 0} onClick={() => confirmPaste('replace')}>覆盖当前表格</Button>,
+        ]}
+      >
+        <Table
+          size="small"
+          rowKey={(_, i) => String(i)}
+          dataSource={pastePreview?.rows.slice(0, 200) || []}
+          pagination={false}
+          scroll={{ y: 400 }}
+          columns={[
+            { title: '图片名字', dataIndex: 'imageName', width: 200, ellipsis: true },
+            { title: '图片组名字', dataIndex: 'groupName', width: 220, ellipsis: true },
+            { title: '最终描述词', dataIndex: 'prompt', ellipsis: true },
+          ]}
+        />
+        {(pastePreview?.rows.length || 0) > 200 ? <Text type="secondary">只预览前 200 行</Text> : null}
+      </Modal>
+
+      <Modal
+        open={!!state.alert}
+        title={<span style={{ color: '#cf1322' }}>🚨 {state.alert?.title}</span>}
+        closable={false}
+        maskClosable={false}
+        footer={[
+          <Button key="ack" onClick={() => IPC.send('flowPoolAckAlert')}>知道了（保持暂停）</Button>,
+          <Button key="resume" type="primary" onClick={() => run(() => IPC.send('flowPoolResume'))}>已处理，继续运行</Button>,
+        ]}
+      >
+        <div style={{ whiteSpace: 'pre-wrap' }}>{state.alert?.message}</div>
+      </Modal>
+    </div>
+  );
+}

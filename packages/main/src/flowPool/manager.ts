@@ -1,0 +1,1208 @@
+import { execFile } from 'node:child_process';
+import { existsSync, readlinkSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { Notification, shell } from 'electron';
+import getPort from 'get-port';
+import { IPC } from '@main/IPC';
+import { db } from '@main/db/DBServer';
+import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
+import { closeChromeProcess, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
+import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
+import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
+import { findAssets, flipImage, getProfileDownloadDir, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
+import type {
+  FlowAccountRecord, FlowAccountRunState, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
+  FlowRow, FlowSlotPhase, FlowSlotView,
+} from './types';
+
+/**
+ * Flow 批量 · 浏览器轮换池
+ *
+ * 流程（每个账号一个 slot）：
+ *   启动浏览器（直接打开该账号上次的 Flow 项目链接，强制 ?hl=zh-CN）
+ *   → 等待 FlowCue 插件连接（不设超时，用户可手动装插件）
+ *   → 确认在项目页（没有就打开上次链接 / 自动点「新建项目」/ 等用户手动进入）
+ *   → 读积分 → 按积分分配 N 条 → 上传图片（被拒自动水平翻转重传）→ 插件生成并下载
+ *   → 视频移动到输出目录「图片组名字.mp4」→ 积分不够就关浏览器，换下一个账号
+ */
+
+interface Slot {
+  accountId: number;
+  email: string;
+  phase: FlowSlotPhase;
+  pid?: number;
+  port: number;
+  profileRoot: string;
+  downloadDir: string;
+  clientId?: string;
+  points: number | null;
+  currentUrl?: string;
+  pageWsUrl?: string;
+  doneCount: number;
+  failCount: number;
+  chunkId?: string;
+  chunkRowIds: string[];
+  /** 本批每行实际上传的图片路径（翻转后可能变化） */
+  chunkPaths: Record<string, string>;
+  chunkSuccess: number;
+  chunkFail: number;
+  /** 正在把下载好的视频移动到输出目录的行 */
+  finalizing: Map<string, Promise<void>>;
+  message?: string;
+  startedAt: number;
+  lastProgressAt: number;
+  busy: boolean;
+  triedLastUrl: boolean;
+  newProjectTries: number;
+  /** 本 slot 曾经开始过实际工作（用于区分“用户手动关掉还没开始的浏览器”） */
+  worked: boolean;
+}
+
+const MAX_LOGS = 400;
+
+function now() {
+  return Date.now();
+}
+
+function execText(cmd: string, args: string[], timeout = 5000): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout }, (err, stdout) => resolve(err ? String(stdout || '') : String(stdout || '')));
+  });
+}
+
+/** 通过插件连接的本地端口，找到发起连接的进程 PID（Chrome 的网络服务子进程） */
+async function pidForRemotePort(port: number): Promise<number | null> {
+  if (!port || process.platform === 'win32') return null;
+  const out = await execText('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:ESTABLISHED', '-Fpn']);
+  let cur: number | null = null;
+  for (const line of out.split('\n')) {
+    if (line.startsWith('p')) cur = Number(line.slice(1)) || null;
+    else if (line.startsWith('n') && cur && cur !== process.pid) {
+      // n127.0.0.1:54321->127.0.0.1:18188 —— 本地端口等于 remotePort 的那一端才是插件所在进程
+      const local = line.slice(1).split('->')[0] || '';
+      if (local.endsWith(`:${port}`)) return cur;
+    }
+  }
+  return null;
+}
+
+async function parentPid(pid: number): Promise<number | null> {
+  const out = (await execText('/bin/ps', ['-o', 'ppid=', '-p', String(pid)])).trim();
+  const n = Number(out);
+  return Number.isInteger(n) && n > 1 ? n : null;
+}
+
+function singletonPid(userDataDir: string): number | null {
+  try {
+    const lock = readlinkSync(join(userDataDir, 'SingletonLock'));
+    const pid = Number(lock.slice(lock.lastIndexOf('-') + 1));
+    return Number.isInteger(pid) && pid > 0 && isPidAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+export class FlowPoolManager {
+  private data: FlowPoolPersisted;
+  private server = new FlowPluginServer();
+  private running = false;
+  private paused = false;
+  private serverError?: string;
+  private slots = new Map<number, Slot>();
+  private accountStates: Record<number, { state: FlowAccountRunState; message?: string }> = {};
+  private consecutiveFailures = 0;
+  private alert: FlowPoolAlert | null = null;
+  private logs: FlowLogItem[] = [];
+  private tickTimer: NodeJS.Timeout | null = null;
+  private ticking = false;
+  private lastBatchLaunchAt = 0;
+  private emitTimer: NodeJS.Timeout | null = null;
+  private clientAccount = new Map<string, number>();
+  private resolving = new Set<string>();
+
+  constructor() {
+    this.data = loadFlowPoolState();
+    // 上次异常退出时残留的「已分配/生成中」状态恢复为待生成
+    for (const r of this.data.rows) {
+      if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
+    }
+    this.server.on('connect', (c: FlowPluginClient) => this.onClient(c));
+    this.server.on('update', (c: FlowPluginClient) => this.onClient(c));
+    this.server.on('disconnect', (c: FlowPluginClient) => this.onClientGone(c));
+    this.server.on('hosted', (c: FlowPluginClient, type: string, msg: any) => this.onHosted(c, type, msg));
+    this.server.on('alarm', (c: FlowPluginClient, message: string) => this.onAlarm(c, message));
+  }
+
+  // ───────────────────────────── 状态 / 持久化 / 推送
+
+  private get settings(): FlowPoolSettings {
+    return this.data.settings;
+  }
+
+  private record(id: number): FlowAccountRecord {
+    if (!this.data.accountRecords[id]) this.data.accountRecords[id] = {};
+    return this.data.accountRecords[id];
+  }
+
+  private save(immediate = false) {
+    saveFlowPoolState(this.data, immediate);
+  }
+
+  private log(text: string, level: FlowLogItem['level'] = 'info') {
+    this.logs.push({ ts: now(), level, text });
+    if (this.logs.length > MAX_LOGS) this.logs.splice(0, this.logs.length - MAX_LOGS);
+    console.log(`[FlowPool] ${text}`);
+    this.emit();
+  }
+
+  private emit() {
+    if (this.emitTimer) return;
+    this.emitTimer = setTimeout(() => {
+      this.emitTimer = null;
+      try { IPC.send('flowPoolStateChange', this.getState()); } catch { }
+    }, 600);
+  }
+
+  getState(): FlowPoolState {
+    const mapped = new Set(this.clientAccount.keys());
+    return {
+      running: this.running,
+      paused: this.paused,
+      serverListening: this.server.listening,
+      serverError: this.serverError,
+      settings: this.settings,
+      rows: this.data.rows,
+      slots: [...this.slots.values()].map((s): FlowSlotView => ({
+        accountId: s.accountId,
+        email: s.email,
+        phase: s.phase,
+        pid: s.pid,
+        debugPort: s.port,
+        pluginConnected: !!s.clientId,
+        points: s.points,
+        currentUrl: s.currentUrl,
+        doneCount: s.doneCount,
+        failCount: s.failCount,
+        rowIds: s.chunkRowIds,
+        message: s.message,
+        startedAt: s.startedAt,
+        lastProgressAt: s.lastProgressAt,
+      })),
+      accountStates: this.accountStates,
+      accountRecords: this.data.accountRecords,
+      consecutiveFailures: this.consecutiveFailures,
+      alert: this.alert,
+      logs: this.logs.slice(-200),
+      strayClients: [...this.server.clients.keys()].filter((id) => !mapped.has(id)).length,
+    };
+  }
+
+  // ───────────────────────────── 表格 / 设置操作（供 IPC 调用）
+
+  updateSettings(patch: Partial<FlowPoolSettings>) {
+    this.data.settings = { ...DEFAULT_FLOW_POOL_SETTINGS, ...this.settings, ...patch };
+    this.save();
+    this.emit();
+    return this.settings;
+  }
+
+  /** 粘贴表格：mode=replace 覆盖，append 追加 */
+  setRows(rows: Array<Pick<FlowRow, 'imageName' | 'groupName' | 'prompt'>>, mode: 'replace' | 'append') {
+    if (this.running && mode === 'replace') throw new Error('运行中不能覆盖表格，请先停止');
+    const stamp = now().toString(36);
+    const fresh: FlowRow[] = rows.map((r, i) => ({
+      id: `${stamp}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+      imageName: String(r.imageName || '').trim(),
+      groupName: String(r.groupName || '').trim(),
+      prompt: String(r.prompt || '').trim(),
+      status: 'pending',
+      attempts: 0,
+    }));
+    this.data.rows = mode === 'replace' ? fresh : [...this.data.rows, ...fresh];
+    if (this.settings.materialDir) findAssets(fresh, this.settings.materialDir);
+    this.refreshGenerated(fresh);
+    this.save();
+    this.emit();
+    return { added: fresh.length, total: this.data.rows.length };
+  }
+
+  deleteRows(ids: string[]) {
+    const set = new Set(ids);
+    const busy = this.data.rows.filter((r) => set.has(r.id) && (r.status === 'assigned' || r.status === 'running'));
+    if (busy.length) throw new Error(`有 ${busy.length} 行正在生成中，不能删除`);
+    this.data.rows = this.data.rows.filter((r) => !set.has(r.id));
+    this.save();
+    this.emit();
+  }
+
+  findAssets() {
+    if (!this.settings.materialDir) throw new Error('请先选择素材文件夹');
+    if (!existsSync(this.settings.materialDir)) throw new Error('素材文件夹不存在');
+    const res = findAssets(this.data.rows, this.settings.materialDir);
+    this.save();
+    this.log(`🔍 查找素材：共扫描 ${res.indexed} 张图片，匹配成功 ${res.found} 行，未找到 ${res.missing} 行`, res.missing ? 'warn' : 'success');
+    return res;
+  }
+
+  private refreshGenerated(rows = this.data.rows) {
+    let n = 0;
+    for (const r of rows) {
+      if (r.status === 'assigned' || r.status === 'running') continue;
+      const p = isGenerated(this.settings.outputDir, r.groupName);
+      if (p) {
+        if (r.status !== 'done') r.status = 'generated';
+        r.outputPath = p;
+        n++;
+      } else if (r.status === 'generated' || r.status === 'done') {
+        // 文件被删掉了 → 重新待生成
+        r.status = 'pending';
+        r.outputPath = undefined;
+      }
+    }
+    return n;
+  }
+
+  checkGenerated() {
+    if (!this.settings.outputDir) throw new Error('请先选择视频保存文件夹');
+    const n = this.refreshGenerated();
+    this.save();
+    this.log(`📁 检测成片：输出目录里已存在 ${n} 个视频，启动时会自动跳过`);
+    return { generated: n };
+  }
+
+  /** 重新生成：onlyFailed=true 时只重置失败行；否则重置指定行（会忽略已存在的视频文件检测） */
+  resetRows(ids: string[] | null, onlyFailed: boolean) {
+    const set = ids ? new Set(ids) : null;
+    let n = 0;
+    for (const r of this.data.rows) {
+      if (set && !set.has(r.id)) continue;
+      if (r.status === 'assigned' || r.status === 'running') continue;
+      if (onlyFailed && r.status !== 'failed') continue;
+      r.status = 'pending';
+      r.attempts = 0;
+      r.message = set && !onlyFailed ? '已标记重新生成（会覆盖已有视频）' : '';
+      r.accountId = undefined;
+      r.accountEmail = undefined;
+      (r as any).forceRegenerate = !!(set && !onlyFailed);
+      n++;
+    }
+    this.save();
+    this.emit();
+    return { reset: n };
+  }
+
+  // ───────────────────────────── 运行控制
+
+  async start() {
+    if (this.running) return { ok: true };
+    const s = this.settings;
+    if (!this.data.rows.length) throw new Error('表格是空的，请先粘贴任务');
+    if (!s.outputDir) throw new Error('请先选择视频保存文件夹');
+    if (!s.accountIds.length) throw new Error('请先勾选参与轮换的账号');
+    const settings = await db.Settings.getSettings().catch(() => null as any);
+    const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
+    if (!chrome) throw new Error('没有找到 Chrome，请在「设置」里配置浏览器路径');
+
+    if (s.materialDir) findAssets(this.data.rows.filter((r) => !r.imagePath || !existsSync(r.imagePath)), s.materialDir);
+    for (const r of this.data.rows) {
+      if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
+      if (!(r as any).forceRegenerate) {
+        const p = isGenerated(s.outputDir, r.groupName);
+        if (p && r.status !== 'done') {
+          r.status = 'generated';
+          r.outputPath = p;
+        }
+      }
+    }
+    const ready = this.dispatchable().length;
+    if (!ready) throw new Error('没有可生成的行（都已生成 / 失败 / 未找到素材）');
+
+    const res = await this.server.start();
+    if (!res.ok) {
+      this.serverError = res.error;
+      this.emit();
+      throw new Error(res.error);
+    }
+    this.serverError = undefined;
+
+    this.accountStates = {};
+    const cooldownMs = Math.max(0, s.exhaustedCooldownHours) * 3600_000;
+    for (const id of s.accountIds) {
+      const rec = this.record(id);
+      if (rec.exhaustedAt && cooldownMs && now() - rec.exhaustedAt < cooldownMs) {
+        const left = Math.ceil((cooldownMs - (now() - rec.exhaustedAt)) / 3600_000);
+        this.accountStates[id] = { state: 'cooldown', message: `积分已用完，约 ${left} 小时后再用` };
+      } else {
+        this.accountStates[id] = { state: 'queued' };
+      }
+    }
+    this.consecutiveFailures = 0;
+    this.alert = null;
+    this.paused = false;
+    this.running = true;
+    this.lastBatchLaunchAt = 0;
+    this.save(true);
+    const missing = this.data.rows.filter((r) => r.status === 'pending' && !r.imagePath).length;
+    this.log(`🚀 开始：${ready} 行待生成${missing ? `（另有 ${missing} 行没找到素材，会跳过）` : ''}，${s.accountIds.length} 个账号参与轮换，单批启动 ${s.batchSize} 个、同时最多 ${s.maxConcurrent} 个浏览器`, 'success');
+    if (!this.tickTimer) this.tickTimer = setInterval(() => this.tick(), 2000);
+    this.tick();
+    return { ok: true };
+  }
+
+  pause() {
+    if (!this.running) return;
+    this.paused = true;
+    this.log('⏸ 已暂停：不再启动新浏览器、不再分配新任务（正在生成的会继续完成）', 'warn');
+  }
+
+  resume() {
+    if (!this.running) return;
+    this.paused = false;
+    this.alert = null;
+    this.consecutiveFailures = 0;
+    this.log('▶️ 已继续运行', 'success');
+  }
+
+  ackAlert() {
+    this.alert = null;
+    this.emit();
+  }
+
+  async stop() {
+    if (!this.running && !this.slots.size) {
+      this.server.stop();
+      this.emit();
+      return;
+    }
+    this.running = false;
+    this.paused = false;
+    this.log('⏹ 正在停止：通知插件停止并关闭轮换池打开的浏览器…', 'warn');
+    const slots = [...this.slots.values()];
+    for (const s of slots) {
+      if (s.clientId) this.server.notify(s.clientId, 'stop_tasks', {});
+      this.releaseChunk(s, '已手动停止', false);
+    }
+    await Promise.all(slots.map((s) => this.closeSlot(s, 'finished', '已停止')));
+    this.server.stop();
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = null;
+    this.save(true);
+    this.log('⏹ 已停止', 'warn');
+  }
+
+  async skipAccount(accountId: number) {
+    const slot = this.slots.get(accountId);
+    if (slot) {
+      if (slot.clientId) this.server.notify(slot.clientId, 'stop_tasks', {});
+      this.releaseChunk(slot, '账号被手动跳过，任务退回队列', false);
+      await this.closeSlot(slot, 'skipped', '已手动跳过');
+    } else if (this.accountStates[accountId]) {
+      this.accountStates[accountId] = { state: 'skipped', message: '已手动跳过' };
+    }
+    this.log(`⏭ 已跳过账号 #${accountId}`);
+  }
+
+  /** 清除某个账号记住的项目链接（下次会重新新建项目） */
+  clearAccountProject(accountId: number) {
+    const rec = this.record(accountId);
+    rec.lastProjectUrl = undefined;
+    rec.projectGenerated = 0;
+    this.save();
+    this.emit();
+  }
+
+  clearCooldown(accountId: number) {
+    const rec = this.record(accountId);
+    rec.exhaustedAt = undefined;
+    if (this.accountStates[accountId]?.state === 'cooldown') this.accountStates[accountId] = { state: 'queued' };
+    this.save();
+    this.emit();
+  }
+
+  // ───────────────────────────── 行状态
+
+  private dispatchable() {
+    return this.data.rows.filter((r) => r.status === 'pending' && !!r.imagePath && !!r.prompt && !!r.groupName);
+  }
+
+  private rowById(id: string) {
+    return this.data.rows.find((r) => r.id === id);
+  }
+
+  private failRow(row: FlowRow, reason: string, countAttempt = true) {
+    if (countAttempt) row.attempts = (row.attempts || 0) + 1;
+    row.message = reason;
+    row.updatedAt = now();
+    if (row.attempts > this.settings.maxRetries) {
+      row.status = 'failed';
+    } else {
+      row.status = 'pending';
+      row.accountId = undefined;
+    }
+  }
+
+  /** 把 slot 当前批次里还没完成的行退回队列 */
+  private releaseChunk(slot: Slot, reason: string, countAttempt: boolean) {
+    for (const id of slot.chunkRowIds) {
+      const r = this.rowById(id);
+      if (r && (r.status === 'assigned' || r.status === 'running')) this.failRow(r, reason, countAttempt);
+    }
+    slot.chunkRowIds = [];
+    slot.chunkPaths = {};
+    slot.chunkId = undefined;
+    this.save();
+  }
+
+  // ───────────────────────────── 插件连接 → 账号
+
+  private onClient(c: FlowPluginClient) {
+    if (this.clientAccount.has(c.id)) {
+      const slot = this.slots.get(this.clientAccount.get(c.id)!);
+      if (slot && c.url) this.preferClient(slot, c);
+      this.emit();
+      return;
+    }
+    if (this.resolving.has(c.id)) return;
+    this.resolving.add(c.id);
+    this.resolveClient(c).finally(() => this.resolving.delete(c.id));
+  }
+
+  private async resolveClient(c: FlowPluginClient) {
+    let accountId: number | null = null;
+    // 1) 按进程归属：插件连接所在进程的父进程 = 轮换池启动的浏览器主进程
+    try {
+      let pid = await pidForRemotePort(c.remotePort);
+      const pidToAccount = new Map<number, number>();
+      for (const s of this.slots.values()) if (s.pid) pidToAccount.set(s.pid, s.accountId);
+      for (let i = 0; pid && i < 6 && accountId == null; i++) {
+        if (pidToAccount.has(pid)) accountId = pidToAccount.get(pid)!;
+        else pid = await parentPid(pid);
+      }
+    } catch { }
+    // 2) 兜底：按插件读到的谷歌邮箱
+    if (accountId == null && c.email) {
+      for (const s of this.slots.values()) {
+        if (s.email.toLowerCase() === c.email.toLowerCase()) accountId = s.accountId;
+      }
+    }
+    if (accountId == null || !this.server.clients.has(c.id)) {
+      this.emit();
+      return;
+    }
+    this.clientAccount.set(c.id, accountId);
+    const slot = this.slots.get(accountId);
+    if (slot) {
+      const first = !slot.clientId;
+      this.preferClient(slot, c);
+      if (first) this.log(`🔌 ${slot.email} 插件已连接`);
+    }
+    this.emit();
+  }
+
+  /** 同一浏览器可能有多个连接（多个标签页/iframe），优先使用 Flow 项目页那个 */
+  private preferClient(slot: Slot, c: FlowPluginClient) {
+    if (!slot.clientId || !this.server.clients.has(slot.clientId)) {
+      slot.clientId = c.id;
+      return;
+    }
+    if (slot.clientId === c.id) return;
+    const cur = this.server.clients.get(slot.clientId);
+    if (!cur?.url.includes('/project/') && c.url.includes('/project/') && slot.phase !== 'running' && slot.phase !== 'uploading') {
+      slot.clientId = c.id;
+    }
+  }
+
+  private onClientGone(c: FlowPluginClient) {
+    const accountId = this.clientAccount.get(c.id);
+    this.clientAccount.delete(c.id);
+    if (accountId == null) {
+      this.emit();
+      return;
+    }
+    const slot = this.slots.get(accountId);
+    if (!slot || slot.clientId !== c.id) {
+      this.emit();
+      return;
+    }
+    // 换成同一浏览器的其他连接
+    const other = [...this.clientAccount.entries()].find(([cid, aid]) => aid === accountId && this.server.clients.has(cid));
+    slot.clientId = other ? other[0] : undefined;
+    if (!slot.clientId && (slot.phase === 'running' || slot.phase === 'uploading')) {
+      this.log(`⚠️ ${slot.email} 插件连接断开（页面被刷新或关闭），本批未完成的任务退回队列`, 'warn');
+      this.releaseChunk(slot, '插件连接断开，已退回队列', false);
+      slot.phase = 'waiting_plugin';
+      slot.busy = false;
+    }
+    this.emit();
+  }
+
+  private slotOfClient(c: FlowPluginClient) {
+    const id = this.clientAccount.get(c.id);
+    return id == null ? undefined : this.slots.get(id);
+  }
+
+  // ───────────────────────────── 插件事件
+
+  private onHosted(c: FlowPluginClient, type: string, msg: any) {
+    const slot = this.slotOfClient(c);
+    if (!slot || !slot.chunkId || msg?.batch_id !== slot.chunkId) return;
+    slot.lastProgressAt = now();
+
+    if (type === 'hosted_task_status') {
+      const rowId = slot.chunkRowIds[Number(msg.row)];
+      const row = rowId ? this.rowById(rowId) : undefined;
+      if (!row || row.status !== 'running' || slot.finalizing.has(row.id)) return;
+      if (msg.status === 'success') this.startFinalize(slot, row, String(msg.download_path || ''));
+      else if (msg.status === 'failed') {
+        // 插件内部可能还会自动重试这一条，以本批结束时的汇总结果为准，这里只做提示
+        row.message = `插件报告失败（等本批结束确认）：${msg.message || '未知原因'}`;
+        this.log(`⚠️ ${row.groupName} 插件报告失败（${slot.email}）：${msg.message || ''}`, 'warn');
+        this.emit();
+      }
+      return;
+    }
+
+    // hosted_batch_finished
+    void (async () => {
+      const results: any[] = Array.isArray(msg.results) ? msg.results : [];
+      for (const r of results) {
+        const rowId = slot.chunkRowIds[Number(r.row)];
+        const row = rowId ? this.rowById(rowId) : undefined;
+        if (!row || row.status !== 'running' || slot.finalizing.has(row.id)) continue;
+        if (r.status === 'success') this.startFinalize(slot, row, String(r.download_path || ''));
+        else {
+          slot.chunkFail++;
+          slot.failCount++;
+          this.failRow(row, `生成失败：${r.message || '未完成'}`);
+        }
+      }
+      await Promise.all([...slot.finalizing.values()]);
+      // 插件没有汇报到的行
+      for (const id of slot.chunkRowIds) {
+        const row = this.rowById(id);
+        if (row && row.status === 'running') this.failRow(row, '插件未汇报结果');
+      }
+      if (!this.slots.has(slot.accountId)) return;
+      const ok = slot.chunkSuccess;
+      const bad = slot.chunkFail;
+      this.log(`🏁 ${slot.email} 本批完成：✅ ${ok} 条，❌ ${bad} 条${msg.stopped ? '（插件被手动停止）' : ''}`, ok ? 'success' : 'warn');
+      slot.chunkRowIds = [];
+      slot.chunkPaths = {};
+      slot.chunkId = undefined;
+      slot.phase = 'idle';
+      slot.busy = false;
+      this.save();
+      if (ok > 0) {
+        this.consecutiveFailures = 0;
+      } else if (bad >= 2 && !msg.stopped) {
+        // 一批里 2 条以上全部失败，大概率是账号本身有问题（单条失败多半是描述词/图片问题，不算账号失败）
+        await this.failAccount(slot, `本批 ${bad} 条全部失败`);
+      }
+      this.emit();
+    })();
+  }
+
+  private startFinalize(slot: Slot, row: FlowRow, downloadPath: string) {
+    const p = this.finishRowSuccess(slot, row, downloadPath).finally(() => slot.finalizing.delete(row.id));
+    slot.finalizing.set(row.id, p);
+  }
+
+  private async finishRowSuccess(slot: Slot, row: FlowRow, downloadPath: string) {
+    if (row.status !== 'running') return;
+    row.message = '下载完成，正在保存视频…';
+    const rel = downloadPath || `HedraFlow/${slot.chunkId}/${outputFileName(row.groupName)}`;
+    let src: string | null = null;
+    for (let i = 0; i < 45 && !src; i++) {
+      src = locateDownloaded(slot.downloadDir, rel);
+      if (!src) await new Promise((r) => setTimeout(r, 2000));
+    }
+    if (!src) {
+      slot.chunkFail++;
+      slot.failCount++;
+      this.failRow(row, `插件报告成功，但在下载目录里没找到视频：${join(slot.downloadDir, rel)}`);
+      this.log(`⚠️ ${row.groupName} 下载文件没找到（${slot.downloadDir}）`, 'warn');
+      this.save();
+      this.emit();
+      return;
+    }
+    try {
+      const dst = moveToOutput(src, this.settings.outputDir, row.groupName);
+      row.status = 'done';
+      row.outputPath = dst;
+      row.message = '';
+      row.updatedAt = now();
+      (row as any).forceRegenerate = false;
+      slot.chunkSuccess++;
+      slot.doneCount++;
+      const rec = this.record(slot.accountId);
+      rec.projectGenerated = (rec.projectGenerated || 0) + 1;
+      rec.totalGenerated = (rec.totalGenerated || 0) + 1;
+      this.consecutiveFailures = 0;
+      this.log(`🎬 ${outputFileName(row.groupName)} 已保存（${slot.email}）`, 'success');
+    } catch (e: any) {
+      slot.chunkFail++;
+      this.failRow(row, `移动视频失败：${e?.message || e}`);
+    }
+    this.save();
+    this.emit();
+  }
+
+  private async onAlarm(c: FlowPluginClient, message: string) {
+    const slot = this.slotOfClient(c);
+    if (!slot) return;
+    this.log(`🚨 ${slot.email} 触发 Google 安全限制：${message}`, 'error');
+    this.server.notify(slot.clientId!, 'stop_tasks', {});
+    this.releaseChunk(slot, '账号触发安全限制，已退回队列', false);
+    await this.failAccount(slot, `Google 安全限制：${message}`);
+  }
+
+  // ───────────────────────────── 失败熔断
+
+  private async failAccount(slot: Slot, reason: string) {
+    const rec = this.record(slot.accountId);
+    rec.lastError = reason;
+    this.releaseChunk(slot, `账号出错退回：${reason}`, false);
+    this.consecutiveFailures++;
+    this.log(`❌ 账号 ${slot.email} 出错：${reason}（连续失败 ${this.consecutiveFailures}/${this.settings.alertThreshold}）`, 'error');
+    await this.closeSlot(slot, 'error', reason);
+    if (this.consecutiveFailures >= Math.max(1, this.settings.alertThreshold) && this.running && !this.alert) {
+      this.raiseAlert('连续账号报错，轮换池已暂停', `已经连续 ${this.consecutiveFailures} 个账号运行出错，最后一个：${slot.email}\n原因：${reason}\n\n请检查网络 / 账号 / 插件后，点击「继续」恢复运行。`);
+    }
+  }
+
+  private raiseAlert(title: string, message: string) {
+    this.paused = true;
+    this.alert = { title, message, ts: now() };
+    this.log(`🔔 ${title}`, 'error');
+    try { shell.beep(); } catch { }
+    try {
+      if (Notification.isSupported()) new Notification({ title: `Flow 批量：${title}`, body: message.slice(0, 200), silent: false }).show();
+    } catch { }
+    try { IPC.send('flowPoolAlert', this.alert!); } catch { }
+    this.emit();
+  }
+
+  // ───────────────────────────── 浏览器启动 / 关闭
+
+  private async launchAccount(accountId: number): Promise<boolean> {
+    const acc = await db.Account.getAccountById(accountId).catch(() => null);
+    const email = acc?.email || '';
+    if (!email) {
+      this.accountStates[accountId] = { state: 'skipped', message: '账号不存在' };
+      return false;
+    }
+    const profileRoot = getStableProfilePath(email);
+    if (!existsSync(join(profileRoot, 'Default', 'Preferences'))) {
+      this.accountStates[accountId] = { state: 'skipped', message: '没有浏览器配置（这个账号还没在 Hedra 里登录过）' };
+      this.log(`⏭ ${email} 没有浏览器配置，跳过`, 'warn');
+      return false;
+    }
+    if (singletonPid(profileRoot)) {
+      this.accountStates[accountId] = { state: 'skipped', message: '这个账号的浏览器已经被手动打开，请先关掉再让轮换池使用' };
+      this.log(`⏭ ${email} 的浏览器已被手动打开，轮换池跳过（关掉后可重新开始）`, 'warn');
+      return false;
+    }
+    const settings = await db.Settings.getSettings().catch(() => null as any);
+    const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
+    if (!chrome) throw new Error('没有找到 Chrome');
+
+    const rec = this.record(accountId);
+    const url = toChineseFlowUrl(rec.lastProjectUrl);
+    const port = await getPort();
+    const slot: Slot = {
+      accountId, email, phase: 'launching', port, profileRoot,
+      downloadDir: getProfileDownloadDir(profileRoot),
+      points: null, doneCount: 0, failCount: 0, chunkRowIds: [], chunkPaths: {},
+      chunkSuccess: 0, chunkFail: 0, finalizing: new Map(), startedAt: now(), lastProgressAt: now(), busy: false,
+      triedLastUrl: !!rec.lastProjectUrl, newProjectTries: 0, worked: false,
+    };
+    this.slots.set(accountId, slot);
+    this.accountStates[accountId] = { state: 'active' };
+    rec.lastRunAt = now();
+    this.log(`🌐 启动 ${email}${rec.lastProjectUrl ? '（打开上次的项目）' : '（首次运行，将自动新建项目）'}`);
+
+    const pid = await launchChromeWithExtensions(chrome, profileRoot, url, 'Default', port, undefined, {
+      extraArgs: [
+        '--lang=zh-CN',
+        // 多个窗口互相遮挡时也要保持运行，否则插件的定时器会被降速导致卡住
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+      ],
+    });
+    if (!pid) {
+      this.slots.delete(accountId);
+      await this.failAccountNoSlot(accountId, email, '浏览器启动失败');
+      return false;
+    }
+    slot.pid = pid;
+    slot.phase = 'waiting_plugin';
+    slot.message = '等待插件连接（请确认这个浏览器已安装 FlowCue 插件）';
+    this.emit();
+    return true;
+  }
+
+  private async failAccountNoSlot(accountId: number, email: string, reason: string) {
+    this.accountStates[accountId] = { state: 'error', message: reason };
+    this.record(accountId).lastError = reason;
+    this.consecutiveFailures++;
+    this.log(`❌ 账号 ${email} 出错：${reason}（连续失败 ${this.consecutiveFailures}/${this.settings.alertThreshold}）`, 'error');
+    if (this.consecutiveFailures >= Math.max(1, this.settings.alertThreshold) && this.running && !this.alert) {
+      this.raiseAlert('连续账号报错，轮换池已暂停', `已经连续 ${this.consecutiveFailures} 个账号运行出错，最后一个：${email}\n原因：${reason}`);
+    }
+  }
+
+  private async closeSlot(slot: Slot, state: FlowAccountRunState, message?: string) {
+    if (!this.slots.has(slot.accountId)) return;
+    slot.phase = 'closing';
+    this.emit();
+    const pid = slot.pid;
+    if (pid && isPidAlive(pid)) {
+      try {
+        await Promise.race([closeChromeProcess(pid), new Promise((r) => setTimeout(r, 20000))]);
+      } catch { }
+      if (isPidAlive(pid)) {
+        try { process.kill(pid, 'SIGTERM'); } catch { }
+      }
+    }
+    for (const [cid, aid] of [...this.clientAccount.entries()]) if (aid === slot.accountId) this.clientAccount.delete(cid);
+    this.slots.delete(slot.accountId);
+    this.accountStates[slot.accountId] = { state, message };
+    this.save();
+    this.emit();
+  }
+
+  // ───────────────────────────── 主循环
+
+  private async tick() {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      if (!this.running) return;
+      await this.refreshPages();
+      for (const slot of [...this.slots.values()]) {
+        await this.checkSlotHealth(slot);
+      }
+      for (const slot of [...this.slots.values()]) {
+        if (!slot.busy && this.slots.has(slot.accountId)) {
+          slot.busy = true;
+          this.advance(slot)
+            .catch((e) => this.log(`⚠️ ${slot.email}：${e?.message || e}`, 'warn'))
+            .finally(() => {
+              // running 阶段由插件事件结束，不在这里清 busy
+              if (slot.phase !== 'running') slot.busy = false;
+            });
+        }
+      }
+      await this.maybeLaunch();
+      this.maybeFinish();
+    } catch (e) {
+      console.error('[FlowPool] tick error', e);
+    } finally {
+      this.ticking = false;
+      this.emit();
+    }
+  }
+
+  /** 读取每个浏览器当前页面链接，并记住最后所在的 Flow 项目 */
+  private async refreshPages() {
+    await Promise.all([...this.slots.values()].map(async (slot) => {
+      if (!slot.pid || slot.phase === 'launching' || slot.phase === 'closing') return;
+      const pages: CdpPage[] = await listPages(slot.port);
+      if (!pages.length) return;
+      const flow = pages.find((p) => extractProjectId(p.url)) || pages.find((p) => isFlowUrl(p.url)) || pages[0];
+      slot.currentUrl = flow.url;
+      slot.pageWsUrl = flow.webSocketDebuggerUrl;
+      const pid = extractProjectId(flow.url);
+      if (pid) {
+        const rec = this.record(slot.accountId);
+        const url = toChineseFlowUrl(flow.url);
+        if (rec.lastProjectUrl !== url) {
+          rec.lastProjectUrl = url;
+          rec.projectGenerated = 0;
+          this.save();
+        }
+      }
+    }));
+  }
+
+  private async checkSlotHealth(slot: Slot) {
+    if (slot.phase === 'closing' || slot.phase === 'launching') return;
+    if (slot.pid && !isPidAlive(slot.pid)) {
+      if (!slot.worked) {
+        this.releaseChunk(slot, '浏览器被关闭', false);
+        await this.closeSlot(slot, 'skipped', '浏览器被关闭（还没开始工作）');
+        this.log(`⏭ ${slot.email} 浏览器被关闭`, 'warn');
+      } else {
+        await this.failAccount(slot, '浏览器意外关闭/崩溃');
+      }
+      return;
+    }
+    const url = slot.currentUrl || '';
+    if (/^https:\/\/accounts\.google\.com\//i.test(url) && /signin|ServiceLogin|v3\/signin/i.test(url)) {
+      await this.failAccount(slot, '登录已失效（跳到了谷歌登录页），请在 Hedra 里重新登录这个账号');
+      return;
+    }
+    if ((slot.phase === 'running' || slot.phase === 'uploading') && this.settings.stuckMinutes > 0) {
+      const idle = now() - slot.lastProgressAt;
+      if (idle > this.settings.stuckMinutes * 60_000) {
+        if (slot.clientId) this.server.notify(slot.clientId, 'stop_tasks', {});
+        await this.failAccount(slot, `超过 ${this.settings.stuckMinutes} 分钟没有任何进度`);
+      }
+    }
+  }
+
+  private onProjectPage(slot: Slot) {
+    return !!extractProjectId(slot.currentUrl);
+  }
+
+  private async advance(slot: Slot) {
+    if (!this.running || slot.phase === 'closing' || slot.phase === 'running' || slot.phase === 'uploading' || slot.phase === 'launching') return;
+
+    // 1) 等插件
+    if (!slot.clientId || !this.server.clients.has(slot.clientId)) {
+      slot.clientId = undefined;
+      slot.phase = 'waiting_plugin';
+      slot.message = '等待插件连接（请确认这个浏览器已安装 FlowCue 插件，并停留在 Flow 页面）';
+      // 页面不在 Flow（比如被手动导航走了）→ 拉回去
+      if (slot.pageWsUrl && slot.currentUrl && !isFlowUrl(slot.currentUrl) && !/accounts\.google\.com/.test(slot.currentUrl)
+        && now() - slot.startedAt > 15000) {
+        await navigate(slot.pageWsUrl, toChineseFlowUrl(this.record(slot.accountId).lastProjectUrl)).catch(() => { });
+      }
+      return;
+    }
+
+    // 2) 必须在项目页
+    if (!this.onProjectPage(slot)) {
+      await this.ensureProject(slot);
+      return;
+    }
+
+    if (this.paused) {
+      slot.phase = 'idle';
+      slot.message = '已暂停';
+      return;
+    }
+
+    // 3) 每 N 条新建项目，避免项目里视频太多变卡
+    const rec = this.record(slot.accountId);
+    const everyN = this.settings.newProjectEvery;
+    if (everyN > 0 && (rec.projectGenerated || 0) >= everyN) {
+      this.log(`🆕 ${slot.email} 当前项目已生成 ${rec.projectGenerated} 条，自动新建项目`);
+      rec.projectGenerated = 0;
+      // 不要再跳回旧项目；重新允许自动点「新建项目」
+      slot.triedLastUrl = true;
+      slot.newProjectTries = 0;
+      this.save();
+      if (slot.pageWsUrl) await navigate(slot.pageWsUrl, toChineseFlowUrl()).catch(() => { });
+      return;
+    }
+
+    const pending = this.dispatchable();
+    if (!pending.length) {
+      slot.phase = 'idle';
+      slot.message = '没有待生成的任务了';
+      if (!this.hasRunningWork()) await this.closeSlot(slot, 'finished', '任务已全部完成');
+      return;
+    }
+
+    // 4) 读积分
+    slot.phase = 'probing';
+    slot.message = '读取积分…';
+    this.emit();
+    let points: number | null = null;
+    try {
+      const res = await this.server.call(slot.clientId, 'get_points', {}, 25_000);
+      const v = res?.data?.remaining_points;
+      points = typeof v === 'number' ? v : (v != null && !isNaN(Number(v)) ? Number(v) : null);
+    } catch (e: any) {
+      this.log(`⚠️ ${slot.email} 读取积分失败：${e?.message || e}`, 'warn');
+    }
+    slot.points = points;
+    rec.lastPoints = points;
+    const cost = Math.max(1, this.settings.costPerTask);
+    if (points != null && points < cost) {
+      rec.exhaustedAt = now();
+      this.log(`🪫 ${slot.email} 剩余积分 ${points}，不够生成 1 条（每条 ${cost}），关闭浏览器换下一个账号`);
+      this.save();
+      await this.closeSlot(slot, 'exhausted', `剩余积分 ${points}`);
+      return;
+    }
+    const want = points != null
+      ? Math.min(Math.floor(points / cost), Math.max(1, this.settings.maxPerChunk))
+      : Math.max(1, this.settings.fallbackChunk);
+
+    // 5) 领取任务
+    const chunk = this.dispatchable().slice(0, want);
+    if (!chunk.length) {
+      slot.phase = 'idle';
+      return;
+    }
+    const chunkId = `hf${now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+    slot.chunkId = chunkId;
+    slot.chunkRowIds = chunk.map((r) => r.id);
+    slot.chunkPaths = {};
+    slot.chunkSuccess = 0;
+    slot.chunkFail = 0;
+    slot.worked = true;
+    for (const r of chunk) {
+      r.status = 'assigned';
+      r.accountId = slot.accountId;
+      r.accountEmail = slot.email;
+      r.message = `已分配给 ${slot.email}`;
+      slot.chunkPaths[r.id] = r.flippedPath && existsSync(r.flippedPath) ? r.flippedPath : r.imagePath!;
+    }
+    this.save();
+
+    // 6) 上传图片
+    slot.phase = 'uploading';
+    slot.lastProgressAt = now();
+    slot.message = `上传 ${chunk.length} 张图片…`;
+    this.emit();
+    let failedRows: FlowRow[] | 'not_project';
+    try {
+      failedRows = await this.uploadChunk(slot, chunk);
+    } catch (e: any) {
+      this.log(`⚠️ ${slot.email} ${e?.message || e}，本批退回队列`, 'warn');
+      if (this.slots.has(slot.accountId) && slot.chunkId === chunkId) {
+        this.releaseChunk(slot, '上传图片出错，已退回队列', false);
+        slot.phase = 'idle';
+      }
+      return;
+    }
+    if (!this.slots.has(slot.accountId) || slot.chunkId !== chunkId) return;
+    if (failedRows === 'not_project') {
+      this.releaseChunk(slot, '浏览器不在项目页，已退回队列', false);
+      slot.phase = 'idle';
+      return;
+    }
+    const okRows = chunk.filter((r) => !failedRows.includes(r));
+    for (const r of failedRows) {
+      r.status = 'failed';
+      r.attempts = (r.attempts || 0) + 1;
+      r.message = '图片上传被拒（已自动水平翻转重传，仍然失败）';
+    }
+    slot.chunkRowIds = okRows.map((r) => r.id);
+    if (!okRows.length) {
+      slot.chunkId = undefined;
+      slot.phase = 'idle';
+      this.save();
+      return;
+    }
+
+    // 7) 提交生成
+    const s = this.settings;
+    const tasks = okRows.map((r, i) => {
+      const p = slot.chunkPaths[r.id];
+      return {
+        prompt: r.prompt,
+        image_name: basename(p),
+        local_image_path: p,
+        download_path: `HedraFlow/${chunkId}/${outputFileName(r.groupName)}`,
+        flatFilename: outputFileName(r.groupName),
+        duration: s.duration,
+        aspect_ratio: s.aspectRatio,
+        model: s.model,
+        mode: s.mode,
+        resolution: s.resolution,
+        interval: s.interval,
+        count: 1,
+        segment_index: i + 1,
+      };
+    });
+    slot.message = `提交 ${okRows.length} 条到插件…`;
+    let res: any = null;
+    try {
+      res = await this.server.call(slot.clientId!, 'run_tasks', { batch_id: chunkId, tasks, clear_existing: true }, 30_000);
+    } catch (e: any) {
+      res = { success: false, error: e?.message || String(e) };
+    }
+    if (!this.slots.has(slot.accountId) || slot.chunkId !== chunkId) return;
+    if (!res?.success) {
+      const err = String(res?.error || '未知错误');
+      if (/正在运行/.test(err)) {
+        this.server.notify(slot.clientId!, 'stop_tasks', {});
+        this.releaseChunk(slot, '插件上一批还在运行，稍后重试', false);
+        slot.phase = 'idle';
+        return;
+      }
+      if (/不在 Flow/.test(err)) {
+        this.releaseChunk(slot, '浏览器不在项目页，已退回队列', false);
+        slot.phase = 'idle';
+        return;
+      }
+      await this.failAccount(slot, `插件拒绝任务：${err}`);
+      return;
+    }
+    for (const r of okRows) {
+      r.status = 'running';
+      r.message = `生成中（${slot.email}）`;
+    }
+    slot.phase = 'running';
+    slot.lastProgressAt = now();
+    slot.message = `生成中：${okRows.length} 条`;
+    this.log(`📨 ${slot.email} 领取 ${okRows.length} 条（积分 ${points ?? '未知'}）`);
+    this.save();
+    // busy 保持为 true，直到 hosted_batch_finished
+  }
+
+  /** 上传本批图片，返回上传失败（翻转后仍失败）的行；'not_project' 表示页面不对 */
+  private async uploadChunk(slot: Slot, chunk: FlowRow[]): Promise<FlowRow[] | 'not_project'> {
+    const call = async (paths: string[]) => {
+      const res = await this.server.call(slot.clientId!, 'upload_images', {
+        paths, timeout_seconds: Math.min(300, 60 + paths.length * 15), upload_id: slot.chunkId,
+      }, (Math.min(300, 60 + paths.length * 15) + 60) * 1000);
+      return res?.data || {};
+    };
+    let data: any;
+    try {
+      data = await call(chunk.map((r) => slot.chunkPaths[r.id]));
+    } catch (e: any) {
+      throw new Error(`上传图片失败：${e?.message || e}`);
+    }
+    slot.lastProgressAt = now();
+    const failed: string[] = Array.isArray(data.failed) ? data.failed : [];
+    const errors = data.errors || {};
+    if (failed.length && failed.every((p) => /不在 Flow 项目页面/.test(String(errors[p] || errors._all || '')))) return 'not_project';
+    if (!failed.length) return [];
+
+    // 被拒的图片：水平翻转后重传一次
+    const retryRows: FlowRow[] = [];
+    for (const r of chunk) {
+      if (!failed.includes(slot.chunkPaths[r.id])) continue;
+      if (r.flippedPath && slot.chunkPaths[r.id] === r.flippedPath) continue; // 已经是翻转图
+      try {
+        const flipped = await flipImage(r.imagePath!, getFlowPoolDir());
+        r.flippedPath = flipped;
+        slot.chunkPaths[r.id] = flipped;
+        retryRows.push(r);
+        this.log(`🔁 ${r.imageName} 上传被拒，已水平翻转后重传`, 'warn');
+      } catch (e: any) {
+        this.log(`⚠️ ${r.imageName} 翻转失败：${e?.message || e}`, 'warn');
+      }
+    }
+    let stillFailed = new Set(failed);
+    if (retryRows.length) {
+      try {
+        const d2 = await call(retryRows.map((r) => slot.chunkPaths[r.id]));
+        const f2: string[] = Array.isArray(d2.failed) ? d2.failed : [];
+        for (const r of retryRows) {
+          stillFailed.delete(r.imagePath!);
+          if (f2.includes(slot.chunkPaths[r.id])) stillFailed.add(slot.chunkPaths[r.id]);
+        }
+      } catch {
+        // 保持失败
+      }
+    }
+    slot.lastProgressAt = now();
+    return chunk.filter((r) => stillFailed.has(slot.chunkPaths[r.id]) || stillFailed.has(r.imagePath!));
+  }
+
+  /** 让浏览器进入一个 Flow 项目页 */
+  private async ensureProject(slot: Slot) {
+    const rec = this.record(slot.accountId);
+    if (!slot.pageWsUrl) {
+      slot.phase = 'need_project';
+      slot.message = '读不到浏览器页面，请手动打开 Flow 项目';
+      return;
+    }
+    if (rec.lastProjectUrl && !slot.triedLastUrl) {
+      slot.triedLastUrl = true;
+      slot.message = '打开上次的项目…';
+      await navigate(slot.pageWsUrl, toChineseFlowUrl(rec.lastProjectUrl)).catch(() => { });
+      return;
+    }
+    if (slot.newProjectTries < 3) {
+      slot.newProjectTries++;
+      slot.message = '自动新建项目…';
+      // 先保证在 Flow 首页（且是中文界面）
+      const url = slot.currentUrl || '';
+      if (!isFlowUrl(url) || !/[?&]hl=zh-CN/.test(url)) {
+        await navigate(slot.pageWsUrl, toChineseFlowUrl()).catch(() => { });
+        await new Promise((r) => setTimeout(r, 6000));
+        const pages = await listPages(slot.port);
+        const flow = pages.find((p) => isFlowUrl(p.url));
+        if (flow) {
+          slot.currentUrl = flow.url;
+          slot.pageWsUrl = flow.webSocketDebuggerUrl;
+        }
+      }
+      try {
+        const r = await evaluate(slot.pageWsUrl!, clickNewProjectExpression, 30000);
+        if (r === 'clicked') this.log(`🆕 ${slot.email} 已自动点击「新建项目」`);
+        else if (r === 'not_found') this.log(`⚠️ ${slot.email} 没找到「新建项目」按钮`, 'warn');
+      } catch (e: any) {
+        this.log(`⚠️ ${slot.email} 自动新建项目失败：${e?.message || e}`, 'warn');
+      }
+      return;
+    }
+    slot.phase = 'need_project';
+    slot.message = '请在这个浏览器里手动点「新建项目」或打开一个项目，进入后会自动继续';
+  }
+
+  private hasRunningWork() {
+    return [...this.slots.values()].some((s) => s.chunkRowIds.length > 0);
+  }
+
+  private async maybeLaunch() {
+    if (!this.running || this.paused || this.alert) return;
+    const s = this.settings;
+    const pendingCount = this.dispatchable().length;
+    if (!pendingCount) return;
+    const active = this.slots.size;
+    const capacity = Math.max(0, Math.min(10, s.maxConcurrent) - active);
+    if (!capacity) return;
+    if ([...this.slots.values()].some((x) => x.phase === 'launching')) return;
+    if (this.lastBatchLaunchAt && now() - this.lastBatchLaunchAt < Math.max(5, s.batchIntervalSec) * 1000) return;
+
+    // 已开但还没领到任务的浏览器，也算能分担一批
+    const idleSlots = [...this.slots.values()].filter((x) => !x.chunkRowIds.length).length;
+    const needed = Math.ceil(pendingCount / Math.max(1, s.maxPerChunk)) - idleSlots;
+    const want = Math.min(Math.max(1, s.batchSize), capacity, needed);
+    if (want <= 0) return;
+
+    const queue = s.accountIds.filter((id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id));
+    if (!queue.length) return;
+    this.lastBatchLaunchAt = now();
+    let launched = 0;
+    for (const id of queue) {
+      if (launched >= want || !this.running) break;
+      try {
+        if (await this.launchAccount(id)) launched++;
+      } catch (e: any) {
+        this.log(`❌ 启动账号 #${id} 失败：${e?.message || e}`, 'error');
+      }
+    }
+    if (launched) this.log(`🚀 本批启动 ${launched} 个浏览器（运行中 ${this.slots.size}/${Math.min(10, s.maxConcurrent)}）`);
+  }
+
+  private maybeFinish() {
+    if (!this.running || this.slots.size) return;
+    const pending = this.dispatchable().length;
+    const queue = this.settings.accountIds.filter((id) => this.accountStates[id]?.state === 'queued');
+    if (pending && queue.length) return;
+    if (pending && this.paused) return;
+    this.running = false;
+    this.paused = false;
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = null;
+    this.server.stop();
+    const done = this.data.rows.filter((r) => r.status === 'done').length;
+    const failed = this.data.rows.filter((r) => r.status === 'failed').length;
+    const msg = pending
+      ? `账号已经轮换完，还有 ${pending} 行没生成（成功 ${done}，失败 ${failed}）`
+      : `全部完成：成功 ${done} 条，失败 ${failed} 条`;
+    this.log(`🎉 ${msg}`, pending ? 'warn' : 'success');
+    try {
+      if (Notification.isSupported()) new Notification({ title: 'Flow 批量', body: msg }).show();
+    } catch { }
+    this.save(true);
+  }
+
+  async shutdown() {
+    try { await this.stop(); } catch { }
+  }
+}
+
+export const flowPoolManager = new FlowPoolManager();

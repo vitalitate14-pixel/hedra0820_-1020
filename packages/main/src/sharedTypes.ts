@@ -5,3 +5,4 @@
 export * from './db/types';
 export * from './IPC/messageType';
 export * from './logsModule/type';
+export * from './flowPool/types';

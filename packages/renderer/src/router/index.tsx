@@ -4,6 +4,7 @@ import { RouterNameEnum } from '../enums';
 import Settings from '@renderer/views/Settings';
 import Accounts from '@renderer/views/Accounts';
 import BookmarkManager from '@renderer/views/BookmarkManager';
+import FlowPool from '@renderer/views/FlowPool';
 
 const router = createMemoryRouter([
   {
@@ -22,6 +23,10 @@ const router = createMemoryRouter([
   {
     path: `/${RouterNameEnum.BOOKMARKS}`,
     element: <BookmarkManager />,
+  },
+  {
+    path: `/${RouterNameEnum.FLOW_POOL}`,
+    element: <FlowPool />,
   },
 ] as any, {
   future: {

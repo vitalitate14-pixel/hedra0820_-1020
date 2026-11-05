@@ -1,0 +1,154 @@
+/**
+ * Flow 批量（浏览器轮换池）共享类型 —— 纯类型文件，可被 renderer 引用。
+ */
+
+/** 表格中一行任务（来自 AI 创作工具包「图＋词交付表格」格式） */
+export type FlowRowStatus =
+  | 'pending'   // 等待分配
+  | 'assigned'  // 已分配给某个浏览器，等待上传/生成
+  | 'running'   // 已提交到插件，生成中
+  | 'done'      // 本次运行生成成功
+  | 'generated' // 输出目录里已存在同名视频（检测到已生成）
+  | 'failed';   // 多次重试后仍失败
+
+export interface FlowRow {
+  id: string;
+  /** 图片名字（素材文件名） */
+  imageName: string;
+  /** 图片组名字（最终导出视频名，不含 .mp4） */
+  groupName: string;
+  /** 最终描述词 */
+  prompt: string;
+  /** 「查找素材」匹配到的本地图片绝对路径 */
+  imagePath?: string;
+  /** 上传被拒后自动水平翻转生成的副本 */
+  flippedPath?: string;
+  status: FlowRowStatus;
+  /** 已尝试次数（生成失败一次 +1） */
+  attempts: number;
+  message?: string;
+  /** 当前/最后一次执行它的账号 */
+  accountId?: number;
+  accountEmail?: string;
+  /** 成功后的视频路径 */
+  outputPath?: string;
+  updatedAt?: number;
+}
+
+export interface FlowPoolSettings {
+  /** 素材文件夹（查找素材时会搜索全部子文件夹） */
+  materialDir: string;
+  /** 视频保存文件夹 */
+  outputDir: string;
+  model: string;
+  aspectRatio: '9:16' | '16:9';
+  duration: number;
+  mode: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
+  resolution: string;
+  /** 插件里每条任务之间的间隔（秒） */
+  interval: number;
+  /** 每条视频消耗积分 */
+  costPerTask: number;
+  /** 单个浏览器每批最多分配多少条 */
+  maxPerChunk: number;
+  /** 读不到积分时，按多少条分配 */
+  fallbackChunk: number;
+  /** 单批启动浏览器数 */
+  batchSize: number;
+  /** 同时运行浏览器上限 */
+  maxConcurrent: number;
+  /** 两批浏览器之间至少间隔（秒） */
+  batchIntervalSec: number;
+  /** 单条任务最多重试次数（不含第一次） */
+  maxRetries: number;
+  /** 浏览器多少分钟没有任何进度视为卡死 */
+  stuckMinutes: number;
+  /** 连续多少个账号失败后暂停并报警 */
+  alertThreshold: number;
+  /** 积分用完的账号多少小时内不再使用 */
+  exhaustedCooldownHours: number;
+  /** 同一个 Flow 项目累计生成多少条后自动新建项目（0 = 不自动新建） */
+  newProjectEvery: number;
+  /** 参与轮换的账号 ID（按顺序轮换） */
+  accountIds: number[];
+}
+
+/** 每个账号在轮换池里的长期记录（与 Hedra 原有的分组网址/打开逻辑完全独立） */
+export interface FlowAccountRecord {
+  /** 上次运行时所在的 Flow 项目链接（已规范为简体中文链接） */
+  lastProjectUrl?: string;
+  /** 该项目里已经生成的条数（用于「每 N 条新建项目」） */
+  projectGenerated?: number;
+  /** 积分用完的时间 */
+  exhaustedAt?: number;
+  lastPoints?: number | null;
+  lastError?: string;
+  lastRunAt?: number;
+  totalGenerated?: number;
+}
+
+export type FlowSlotPhase =
+  | 'launching'      // 正在启动浏览器
+  | 'waiting_plugin' // 浏览器已打开，等待插件连接（不设超时）
+  | 'need_project'   // 等待进入 Flow 项目页（自动新建失败时需要手动点）
+  | 'probing'        // 读取积分
+  | 'uploading'      // 上传图片
+  | 'running'        // 生成中
+  | 'idle'           // 本批完成，准备分配下一批
+  | 'closing';
+
+export interface FlowSlotView {
+  accountId: number;
+  email: string;
+  phase: FlowSlotPhase;
+  pid?: number;
+  debugPort?: number;
+  pluginConnected: boolean;
+  points: number | null;
+  currentUrl?: string;
+  doneCount: number;
+  failCount: number;
+  rowIds: string[];
+  message?: string;
+  startedAt: number;
+  lastProgressAt: number;
+}
+
+export type FlowAccountRunState =
+  | 'queued'     // 等待轮到
+  | 'active'     // 正在运行（见 slot）
+  | 'finished'   // 本轮已用完/完成
+  | 'exhausted'  // 积分不足
+  | 'error'      // 出错
+  | 'skipped'    // 手动跳过/浏览器已被手动打开
+  | 'cooldown';  // 冷却中（之前积分用完）
+
+export interface FlowLogItem {
+  ts: number;
+  level: 'info' | 'warn' | 'error' | 'success';
+  text: string;
+}
+
+export interface FlowPoolAlert {
+  title: string;
+  message: string;
+  ts: number;
+}
+
+export interface FlowPoolState {
+  running: boolean;
+  paused: boolean;
+  /** 插件通信服务是否在监听 */
+  serverListening: boolean;
+  serverError?: string;
+  settings: FlowPoolSettings;
+  rows: FlowRow[];
+  slots: FlowSlotView[];
+  accountStates: Record<number, { state: FlowAccountRunState; message?: string }>;
+  accountRecords: Record<number, FlowAccountRecord>;
+  consecutiveFailures: number;
+  alert?: FlowPoolAlert | null;
+  logs: FlowLogItem[];
+  /** 未匹配到任何账号的插件连接数（例如手动打开的浏览器） */
+  strayClients: number;
+}

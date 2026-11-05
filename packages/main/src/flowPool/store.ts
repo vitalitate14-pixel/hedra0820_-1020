@@ -1,0 +1,94 @@
+import { app } from 'electron';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { FlowAccountRecord, FlowPoolSettings, FlowRow } from './types';
+
+/**
+ * Flow 批量的持久化存储（userData/flow-pool/state.json）。
+ * 与 Hedra 原有的账号数据库、分组网址、lowdb 设置完全分开，互不影响。
+ */
+
+export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
+  materialDir: '',
+  outputDir: '',
+  model: 'omni_1_1_flash',
+  aspectRatio: '9:16',
+  duration: 6,
+  mode: 'VIDEO_FRAMES',
+  resolution: '720p',
+  interval: 5,
+  costPerTask: 10,
+  maxPerChunk: 5,
+  fallbackChunk: 5,
+  batchSize: 4,
+  maxConcurrent: 6,
+  batchIntervalSec: 30,
+  maxRetries: 2,
+  stuckMinutes: 15,
+  alertThreshold: 5,
+  exhaustedCooldownHours: 24,
+  newProjectEvery: 30,
+  accountIds: [],
+};
+
+export interface FlowPoolPersisted {
+  settings: FlowPoolSettings;
+  rows: FlowRow[];
+  accountRecords: Record<number, FlowAccountRecord>;
+}
+
+export function getFlowPoolDir() {
+  const dir = join(app.getPath('userData'), 'flow-pool');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function stateFile() {
+  return join(getFlowPoolDir(), 'state.json');
+}
+
+export function loadFlowPoolState(): FlowPoolPersisted {
+  const empty: FlowPoolPersisted = { settings: { ...DEFAULT_FLOW_POOL_SETTINGS }, rows: [], accountRecords: {} };
+  try {
+    const file = stateFile();
+    if (!existsSync(file)) return empty;
+    const raw = JSON.parse(readFileSync(file, 'utf-8'));
+    return {
+      settings: { ...DEFAULT_FLOW_POOL_SETTINGS, ...(raw?.settings || {}) },
+      rows: Array.isArray(raw?.rows) ? raw.rows : [],
+      accountRecords: raw?.accountRecords && typeof raw.accountRecords === 'object' ? raw.accountRecords : {},
+    };
+  } catch (e) {
+    console.error('[FlowPool] 读取状态失败', e);
+    return empty;
+  }
+}
+
+let saveTimer: NodeJS.Timeout | null = null;
+let pending: FlowPoolPersisted | null = null;
+
+function writeNow(data: FlowPoolPersisted) {
+  const file = stateFile();
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  renameSync(tmp, file);
+}
+
+/** 合并 500ms 内的多次保存 */
+export function saveFlowPoolState(data: FlowPoolPersisted, immediate = false) {
+  pending = data;
+  if (immediate) {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    try { writeNow(data); } catch (e) { console.error('[FlowPool] 保存状态失败', e); }
+    pending = null;
+    return;
+  }
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    if (!pending) return;
+    try { writeNow(pending); } catch (e) { console.error('[FlowPool] 保存状态失败', e); }
+    pending = null;
+  }, 500);
+}

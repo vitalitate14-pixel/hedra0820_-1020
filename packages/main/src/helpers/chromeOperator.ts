@@ -79,7 +79,7 @@ export async function launchChromeWithExtensions(
   profileDirectory = 'Default',
   port?: number,
   windowSnapshot?: Set<string> | null,
-  options?: { maximize?: boolean; previewPort?: boolean },
+  options?: { maximize?: boolean; previewPort?: boolean; extraArgs?: string[] },
 ): Promise<number | null> {
   try {
     mkdirSync(userDataDir, { recursive: true });
@@ -97,6 +97,8 @@ export async function launchChromeWithExtensions(
       ...(options?.maximize ? maximizedWindowArgs() : []),
       // 窗口被其他窗口挡住时继续渲染，否则 mini 悬浮栏里的画面会停住
       ...(options?.previewPort ? ['--disable-backgrounding-occluded-windows'] : []),
+      // 调用方额外指定的参数（例如 Flow 批量轮换池的 --lang=zh-CN），默认没有
+      ...(options?.extraArgs || []),
       // 让 Chrome 复用同一配置目录的已有窗口，在其中打开新标签页。
       isInternalPage ? 'about:blank' : targetUrl,
     ];

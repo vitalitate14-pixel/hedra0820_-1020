@@ -1,5 +1,6 @@
 import { ChromeBookmarks } from '@main/helpers/bookmarksTemplate';
 import { AccountMeta } from '@main/helpers/metaStore';
+import type { FlowPoolAlert, FlowPoolSettings, FlowPoolState } from '@main/flowPool/types';
 import { message } from 'antd';
 
 export type RenderMessage = {
@@ -308,6 +309,26 @@ export type RenderMessage = {
   syncGroupUrls(map: Record<string, string>): Promise<boolean>;
   getGroupUrls(): Promise<Record<string, string>>;
   syncPresetOpenLinks(links: Array<{ id: string; name: string; url: string }>): Promise<boolean>;
+
+  // Flow 批量（浏览器轮换池）
+  flowPoolGetState(): Promise<FlowPoolState>;
+  flowPoolUpdateSettings(patch: Partial<FlowPoolSettings>): Promise<FlowPoolSettings>;
+  flowPoolPickFolder(kind: 'material' | 'output'): Promise<string | null>;
+  flowPoolSetRows(rows: Array<{ imageName: string; groupName: string; prompt: string }>, mode: 'replace' | 'append'): Promise<{ added: number; total: number }>;
+  flowPoolDeleteRows(ids: string[]): Promise<void>;
+  flowPoolFindAssets(): Promise<{ found: number; missing: number; indexed: number }>;
+  flowPoolCheckGenerated(): Promise<{ generated: number }>;
+  flowPoolResetRows(ids: string[] | null, onlyFailed: boolean): Promise<{ reset: number }>;
+  flowPoolStart(): Promise<{ ok: boolean }>;
+  flowPoolPause(): Promise<void>;
+  flowPoolResume(): Promise<void>;
+  flowPoolStop(): Promise<void>;
+  flowPoolSkipAccount(accountId: number): Promise<void>;
+  flowPoolAckAlert(): Promise<void>;
+  flowPoolClearAccountProject(accountId: number): Promise<void>;
+  flowPoolClearCooldown(accountId: number): Promise<void>;
+  flowPoolOpenPath(path: string): Promise<void>;
+  flowPoolReadClipboard(): Promise<{ html: string; text: string }>;
 };
 
 export type MainMessage = {
@@ -330,4 +351,9 @@ export type MainMessage = {
 
   /** 浏览器书签文件发生变化 */
   bookmarkFileChanged(): void;
+
+  /** Flow 批量：状态变化 */
+  flowPoolStateChange(state: FlowPoolState): void;
+  /** Flow 批量：连续失败报警 */
+  flowPoolAlert(alert: FlowPoolAlert): void;
 };

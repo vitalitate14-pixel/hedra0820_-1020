@@ -367,13 +367,13 @@ export default function FlowPool() {
         <Row gutter={[12, 8]}>
           <Col span={12}>
             <Space.Compact style={{ width: '100%' }}>
-              <Input addonBefore="素材文件夹" value={settings.materialDir} readOnly placeholder="会搜索全部子文件夹" />
+              <Input addonBefore="素材文件夹" value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="可选（默认不限文件夹，自动全盘查找下载/桌面/外接硬盘）" />
               <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) patchSettings({ materialDir: p }); }}>选择</Button>
             </Space.Compact>
           </Col>
           <Col span={12}>
             <Space.Compact style={{ width: '100%' }}>
-              <Input addonBefore="视频保存到" value={settings.outputDir} readOnly placeholder="生成的视频命名为「图片组名字.mp4」" />
+              <Input addonBefore="视频保存到" value={settings.outputDir} readOnly placeholder="无论浏览器原下载设置如何，统一保存到此目录「图片组名字.mp4」" />
               <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'output'); if (p) patchSettings({ outputDir: p }); }}>选择</Button>
             </Space.Compact>
           </Col>
@@ -438,8 +438,8 @@ export default function FlowPool() {
                     <Button type="primary" onClick={pasteFromClipboard}>📋 粘贴表格</Button>
                     <Text type="secondary">（也可以直接在本页按 ⌘V；格式和 AI 创作工具包「图＋词交付表格」一样）</Text>
                     <Divider type="vertical" />
-                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets'))}>🔍 查找素材</Button>
-                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'))}>📁 检测已生成</Button>
+                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets'), (r) => `查找完成：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>🔍 查找素材</Button>
+                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'), (r) => `检测完成：已存在 ${r.generated} 个成片`)}>📁 检测已生成</Button>
                     <Button onClick={() => run(() => IPC.send('flowPoolResetRows', null, true), (r) => `已把 ${r.reset} 行失败任务重新加入队列`)}>🔁 只重跑失败</Button>
                     <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false), (r) => `已标记 ${r.reset} 行重新生成`)}>重跑选中</Button>
                     <Popconfirm title={`删除选中的 ${selectedRowKeys.length} 行？`} disabled={!selectedRowKeys.length}

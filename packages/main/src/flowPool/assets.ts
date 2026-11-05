@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
 import type { FlowRow } from './types';
@@ -10,6 +10,16 @@ import type { FlowRow } from './types';
 
 export const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp)$/i;
 const SEGMENT_SUFFIX_RE = /^(.*?)(?:[-_—\s]*片段\s*(\d+))$/;
+
+/** 全盘查找时自动跳过的系统/代码/浏览器缓存目录，保证几万张图在 0.5 秒内扫完 */
+const SKIP_DIRS = new Set([
+  'node_modules', '.git', '.pnpm-store', '.Spotlight-V100', '.fseventsd',
+  '.Trashes', '.DocumentRevisions-V100', '.TemporaryItems', '.PKInstallSandboxManager',
+  '代码', '虚拟机', 'Library', 'Applications', 'System', 'private', 'usr', 'bin', 'sbin', 'opt',
+  'hedra0820', 'hedra0820_副本2', 'Cache', 'Code Cache', 'GPUCache', 'Service Worker',
+  'ShaderCache', 'GrShaderCache', 'DawnCache', 'blob_storage', '_hedra_flipped',
+  'dist', 'dist-electron', 'Recovery', 'Preboot', 'VM', 'Update',
+]);
 
 /** 与插件 background.js 的 handleDownload 文件名清理规则保持一致 */
 export function sanitizeFileName(name: string) {
@@ -42,19 +52,49 @@ function parseGroupName(g: string): { prefix: string; seg: number | null } {
   return { prefix: s, seg: null };
 }
 
-export function indexImages(dir: string, limit = 50000): string[] {
+/** 收集默认搜索根目录：优先用户指定的素材文件夹，其次自动覆盖下载、桌面、文稿、图片及所有外接磁盘（不限制文件夹） */
+export function getSearchRoots(preferredDir?: string): string[] {
+  const home = homedir();
+  const roots: string[] = [];
+  const add = (p?: string) => {
+    if (!p) return;
+    const trimmed = p.trim();
+    if (trimmed && !roots.includes(trimmed) && existsSync(trimmed)) roots.push(trimmed);
+  };
+  add(preferredDir);
+  add(join(home, 'Downloads'));
+  add(join(home, 'Desktop'));
+  add(join(home, 'Documents'));
+  add(join(home, 'Pictures'));
+  try {
+    for (const ent of readdirSync('/Volumes', { withFileTypes: true })) {
+      if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name) || ent.name === 'Macintosh HD') continue;
+      const full = join('/Volumes', ent.name);
+      try {
+        if (lstatSync(full).isSymbolicLink()) continue;
+        if (statSync(full).isDirectory()) add(full);
+      } catch { }
+    }
+  } catch { }
+  return roots;
+}
+
+export function indexImages(preferredDir?: string, limit = 100000): string[] {
   const out: string[] = [];
-  if (!dir || !existsSync(dir)) return out;
-  const stack = [dir];
+  const roots = getSearchRoots(preferredDir);
+  const visited = new Set<string>();
+  // 用倒序入栈保证 preferredDir 和常用目录最先被扫描
+  const stack = [...roots].reverse();
   while (stack.length && out.length < limit) {
     const cur = stack.pop()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
     let entries: import('node:fs').Dirent[] = [];
     try { entries = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
     for (const ent of entries) {
-      if (ent.name.startsWith('.')) continue;
+      if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name)) continue;
       const full = join(cur, ent.name);
       if (ent.isDirectory()) {
-        if (ent.name === '_hedra_flipped') continue;
         stack.push(full);
       } else if (IMAGE_EXT_RE.test(ent.name)) {
         out.push(full);
@@ -64,15 +104,45 @@ export function indexImages(dir: string, limit = 50000): string[] {
   return out;
 }
 
-/** 移植自 FlowCue services/ai_toolkit_parser.py → resolve_local_image */
-export function resolveImage(imageName: string, groupName: string, files: string[]): string | null {
-  if (!files.length) return null;
+interface IndexedImagePool {
+  files: string[];
+  preferredDir?: string;
+  byLowerName: Map<string, string[]>;
+  byLowerStem: Map<string, string[]>;
+  byZStem: Map<string, string[]>;
+}
+
+function buildImagePool(files: string[], preferredDir?: string): IndexedImagePool {
+  const byLowerName = new Map<string, string[]>();
+  const byLowerStem = new Map<string, string[]>();
+  const byZStem = new Map<string, string[]>();
+  const push = (map: Map<string, string[]>, k: string, v: string) => {
+    if (!k) return;
+    const arr = map.get(k);
+    if (arr) arr.push(v);
+    else map.set(k, [v]);
+  };
+  for (const f of files) {
+    push(byLowerName, basename(f).toLowerCase(), f);
+    const st = stemOf(f);
+    push(byLowerStem, st.toLowerCase(), f);
+    push(byZStem, zKey(st), f);
+  }
+  return { files, preferredDir: preferredDir?.trim() || undefined, byLowerName, byLowerStem, byZStem };
+}
+
+/** 移植自 FlowCue services/ai_toolkit_parser.py → resolve_local_image（支持全盘无文件夹限制快速匹配） */
+export function resolveImage(imageName: string, groupName: string, filesOrPool: string[] | IndexedImagePool): string | null {
+  const pool = Array.isArray(filesOrPool) ? buildImagePool(filesOrPool) : filesOrPool;
+  if (!pool.files.length) return null;
   const clean = basename(String(imageName || '').replace(/\\/g, '/')).trim();
   const { prefix, seg } = parseGroupName(groupName);
   const groupZ = zKey(prefix);
+  const prefPrefix = pool.preferredDir ? (pool.preferredDir.endsWith('/') ? pool.preferredDir : `${pool.preferredDir}/`) : '';
 
   const score = (f: string) => {
     let s = 0;
+    if (prefPrefix && (f === pool.preferredDir || f.startsWith(prefPrefix))) s += 200;
     const parentZ = zKey(basename(dirname(f)));
     const stemZ = zKey(stemOf(f));
     if (groupZ) {
@@ -81,21 +151,32 @@ export function resolveImage(imageName: string, groupName: string, files: string
     }
     return s;
   };
-  const best = (arr: string[]) => arr.sort((a, b) => score(b) - score(a))[0];
+  const best = (arr: string[]) => {
+    if (arr.length === 1) return arr[0];
+    return [...arr].sort((a, b) => {
+      const diff = score(b) - score(a);
+      if (diff !== 0) return diff;
+      try { return statSync(b).mtimeMs - statSync(a).mtimeMs; } catch { return 0; }
+    })[0];
+  };
 
   if (clean) {
     const lower = clean.toLowerCase();
-    const exact = files.filter((f) => basename(f).toLowerCase() === lower);
-    if (exact.length) return best(exact);
+    const exact = pool.byLowerName.get(lower);
+    if (exact && exact.length) return best(exact);
     const cStem = stemOf(clean).toLowerCase();
+    const byStem = pool.byLowerStem.get(cStem);
+    if (byStem && byStem.length) return best(byStem);
     const cStemZ = zKey(stemOf(clean));
-    const stemMatches = files.filter((f) => stemOf(f).toLowerCase() === cStem || zKey(stemOf(f)) === cStemZ);
-    if (stemMatches.length) return best(stemMatches);
+    const byZ = pool.byZStem.get(cStemZ);
+    if (byZ && byZ.length) return best(byZ);
     return null;
   }
 
   if (groupZ) {
-    const byStem = files.find((f) => {
+    const exactZ = pool.byZStem.get(groupZ);
+    if (exactZ && exactZ.length) return best(exactZ);
+    const byStem = pool.files.find((f) => {
       const sz = zKey(stemOf(f));
       return sz && (groupZ === sz || groupZ.startsWith(sz));
     });
@@ -103,25 +184,28 @@ export function resolveImage(imageName: string, groupName: string, files: string
     if (seg != null) {
       const s1 = String(seg);
       const s2 = s1.padStart(2, '0');
-      const m = files.find((f) => {
-        if (score(f) < 100) return false;
+      const candidates = pool.files.filter((f) => {
         const st = stemOf(f);
         return st === s1 || st === s2 || [s1, s2].some((p) => st.startsWith(`${p}_`) || st.startsWith(`${p}-`));
       });
-      if (m) return m;
+      if (candidates.length) return best(candidates);
     }
   }
   return null;
 }
 
-export function findAssets(rows: FlowRow[], materialDir: string) {
+export function findAssets(rows: FlowRow[], materialDir?: string) {
   const files = indexImages(materialDir);
+  const pool = buildImagePool(files, materialDir);
   let found = 0;
   let missing = 0;
   for (const r of rows) {
-    const p = resolveImage(r.imageName, r.groupName, files);
+    const p = resolveImage(r.imageName, r.groupName, pool);
     if (p) {
       r.imagePath = p;
+      found++;
+    } else if (r.imagePath && existsSync(r.imagePath)) {
+      // 保留之前已经匹配成功的路径，不因切换文件夹而清空
       found++;
     } else {
       r.imagePath = undefined;
@@ -141,36 +225,97 @@ export function isGenerated(outputDir: string, groupName: string) {
   return null;
 }
 
-/** 读取浏览器配置的默认下载目录 */
-export function getProfileDownloadDir(profileRoot: string) {
+/**
+ * 启动浏览器前修正 Profile 的下载设置：
+ * 1. 关闭「下载前询问每个文件的保存位置」(prompt_for_download = false)，避免弹窗卡住
+ * 2. 若原自定义下载目录已不存在，自动清理回退到系统默认下载目录
+ */
+export function ensureSilentDownloadPrefs(profileRoot: string) {
   try {
-    const pref = JSON.parse(readFileSync(join(profileRoot, 'Default', 'Preferences'), 'utf-8'));
-    const d = pref?.download?.default_directory;
-    if (d && typeof d === 'string' && existsSync(d)) return d;
+    const prefPath = join(profileRoot, 'Default', 'Preferences');
+    if (!existsSync(prefPath)) return;
+    const pref = JSON.parse(readFileSync(prefPath, 'utf-8'));
+    let changed = false;
+    if (!pref.download || typeof pref.download !== 'object') {
+      pref.download = {};
+      changed = true;
+    }
+    if (pref.download.prompt_for_download !== false) {
+      pref.download.prompt_for_download = false;
+      changed = true;
+    }
+    if (pref.download.directory_upgrade !== true) {
+      pref.download.directory_upgrade = true;
+      changed = true;
+    }
+    const curDir = pref.download.default_directory;
+    if (curDir && typeof curDir === 'string' && !existsSync(curDir)) {
+      delete pref.download.default_directory;
+      changed = true;
+    }
+    if (changed) {
+      writeFileSync(prefPath, JSON.stringify(pref));
+    }
   } catch { }
-  return join(homedir(), 'Downloads');
 }
 
-/** 在下载目录里找到插件下载完成的视频（兼容子目录失败降级为单层文件名、以及 (1) 重名） */
-export function locateDownloaded(downloadDir: string, downloadPath: string): string | null {
+/** 读取浏览器配置的所有可能下载目录（不管浏览器里设置了什么下载位置都能找到） */
+export function getProfileDownloadDirs(profileRoot: string, outputDir?: string): string[] {
+  const dirs: string[] = [];
+  const add = (d?: string) => {
+    if (d && typeof d === 'string' && !dirs.includes(d) && existsSync(d)) dirs.push(d);
+  };
+  try {
+    const pref = JSON.parse(readFileSync(join(profileRoot, 'Default', 'Preferences'), 'utf-8'));
+    add(pref?.download?.default_directory);
+    add(pref?.savefile?.default_directory);
+  } catch { }
+  try {
+    for (const ent of readdirSync(profileRoot, { withFileTypes: true })) {
+      if (ent.isDirectory() && ent.name.startsWith('Profile ')) {
+        try {
+          const pref = JSON.parse(readFileSync(join(profileRoot, ent.name, 'Preferences'), 'utf-8'));
+          add(pref?.download?.default_directory);
+          add(pref?.savefile?.default_directory);
+        } catch { }
+      }
+    }
+  } catch { }
+  add(join(homedir(), 'Downloads'));
+  add(outputDir);
+  return dirs.length ? dirs : [join(homedir(), 'Downloads')];
+}
+
+/** 读取浏览器配置的默认下载目录 */
+export function getProfileDownloadDir(profileRoot: string) {
+  return getProfileDownloadDirs(profileRoot)[0];
+}
+
+/** 在所有候选下载目录里找到插件下载完成的视频（兼容浏览器任意自定义下载目录、子目录降级及 (1) 重名） */
+export function locateDownloaded(downloadDirOrDirs: string | string[], downloadPath: string): string | null {
+  const dirs = Array.isArray(downloadDirOrDirs) ? downloadDirOrDirs : [downloadDirOrDirs];
+  const allDirs = [...new Set([...dirs, join(homedir(), 'Downloads')].filter(Boolean))];
   const rel = downloadPath.split('/').filter(Boolean);
   const flat = rel[rel.length - 1];
-  const candidates = [join(downloadDir, ...rel), join(downloadDir, flat)];
-  for (const c of candidates) {
-    try {
-      if (existsSync(c) && statSync(c).size > 0 && !existsSync(`${c}.crdownload`)) return c;
-    } catch { }
-  }
-  // 重名时 Chrome 会改成「名字 (1).mp4」
-  const stem = flat.replace(/\.mp4$/i, '');
-  for (const dir of [join(downloadDir, ...rel.slice(0, -1)), downloadDir]) {
-    try {
-      const hit = readdirSync(dir)
-        .filter((n) => n.startsWith(`${stem} (`) && n.toLowerCase().endsWith('.mp4'))
-        .map((n) => join(dir, n))
-        .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
-      if (hit) return hit;
-    } catch { }
+
+  for (const downloadDir of allDirs) {
+    const candidates = [join(downloadDir, ...rel), join(downloadDir, flat)];
+    for (const c of candidates) {
+      try {
+        if (existsSync(c) && statSync(c).size > 0 && !existsSync(`${c}.crdownload`)) return c;
+      } catch { }
+    }
+    // 重名时 Chrome 会改成「名字 (1).mp4」
+    const stem = flat.replace(/\.mp4$/i, '');
+    for (const dir of [join(downloadDir, ...rel.slice(0, -1)), downloadDir]) {
+      try {
+        const hit = readdirSync(dir)
+          .filter((n) => n.startsWith(`${stem} (`) && n.toLowerCase().endsWith('.mp4'))
+          .map((n) => join(dir, n))
+          .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+        if (hit) return hit;
+      } catch { }
+    }
   }
   return null;
 }

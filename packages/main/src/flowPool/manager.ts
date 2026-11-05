@@ -9,7 +9,7 @@ import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { closeChromeProcess, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { findAssets, flipImage, getProfileDownloadDir, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, flipImage, getProfileDownloadDir, getProfileDownloadDirs, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -127,6 +127,10 @@ export class FlowPoolManager {
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
     }
+    if (this.data.rows.some((r) => !r.imagePath || !existsSync(r.imagePath))) {
+      findAssets(this.data.rows, this.settings.materialDir);
+      this.save(true);
+    }
     this.server.on('connect', (c: FlowPluginClient) => this.onClient(c));
     this.server.on('update', (c: FlowPluginClient) => this.onClient(c));
     this.server.on('disconnect', (c: FlowPluginClient) => this.onClientGone(c));
@@ -201,13 +205,21 @@ export class FlowPoolManager {
   // ───────────────────────────── 表格 / 设置操作（供 IPC 调用）
 
   updateSettings(patch: Partial<FlowPoolSettings>) {
+    const prevMaterialDir = this.settings.materialDir;
+    const prevOutputDir = this.settings.outputDir;
     this.data.settings = { ...DEFAULT_FLOW_POOL_SETTINGS, ...this.settings, ...patch };
+    if (patch.materialDir !== undefined && patch.materialDir !== prevMaterialDir && this.data.rows.length) {
+      findAssets(this.data.rows, this.settings.materialDir);
+    }
+    if (patch.outputDir !== undefined && patch.outputDir !== prevOutputDir && this.data.rows.length) {
+      this.refreshGenerated();
+    }
     this.save();
     this.emit();
     return this.settings;
   }
 
-  /** 粘贴表格：mode=replace 覆盖，append 追加 */
+  /** 粘贴表格：mode=replace 覆盖，append 追加（粘贴后自动全盘查找素材 + 检测已生成） */
   setRows(rows: Array<Pick<FlowRow, 'imageName' | 'groupName' | 'prompt'>>, mode: 'replace' | 'append') {
     if (this.running && mode === 'replace') throw new Error('运行中不能覆盖表格，请先停止');
     const stamp = now().toString(36);
@@ -220,7 +232,7 @@ export class FlowPoolManager {
       attempts: 0,
     }));
     this.data.rows = mode === 'replace' ? fresh : [...this.data.rows, ...fresh];
-    if (this.settings.materialDir) findAssets(fresh, this.settings.materialDir);
+    findAssets(fresh, this.settings.materialDir);
     this.refreshGenerated(fresh);
     this.save();
     this.emit();
@@ -237,11 +249,9 @@ export class FlowPoolManager {
   }
 
   findAssets() {
-    if (!this.settings.materialDir) throw new Error('请先选择素材文件夹');
-    if (!existsSync(this.settings.materialDir)) throw new Error('素材文件夹不存在');
     const res = findAssets(this.data.rows, this.settings.materialDir);
     this.save();
-    this.log(`🔍 查找素材：共扫描 ${res.indexed} 张图片，匹配成功 ${res.found} 行，未找到 ${res.missing} 行`, res.missing ? 'warn' : 'success');
+    this.log(`🔍 查找素材（不限文件夹）：共扫描 ${res.indexed} 张图片，匹配成功 ${res.found} 行，未找到 ${res.missing} 行`, res.missing ? 'warn' : 'success');
     return res;
   }
 
@@ -304,7 +314,8 @@ export class FlowPoolManager {
     const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
     if (!chrome) throw new Error('没有找到 Chrome，请在「设置」里配置浏览器路径');
 
-    if (s.materialDir) findAssets(this.data.rows.filter((r) => !r.imagePath || !existsSync(r.imagePath)), s.materialDir);
+    const missingRows = this.data.rows.filter((r) => !r.imagePath || !existsSync(r.imagePath));
+    if (missingRows.length) findAssets(missingRows, s.materialDir);
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
       if (!(r as any).forceRegenerate) {
@@ -614,7 +625,8 @@ export class FlowPoolManager {
     const rel = downloadPath || `HedraFlow/${slot.chunkId}/${outputFileName(row.groupName)}`;
     let src: string | null = null;
     for (let i = 0; i < 45 && !src; i++) {
-      src = locateDownloaded(slot.downloadDir, rel);
+      const dirs = getProfileDownloadDirs(slot.profileRoot, this.settings.outputDir);
+      src = locateDownloaded(dirs, rel);
       if (!src) await new Promise((r) => setTimeout(r, 2000));
     }
     if (!src) {
@@ -710,6 +722,7 @@ export class FlowPoolManager {
     const rec = this.record(accountId);
     const url = toChineseFlowUrl(rec.lastProjectUrl);
     const port = await getPort();
+    ensureSilentDownloadPrefs(profileRoot);
     const slot: Slot = {
       accountId, email, phase: 'launching', port, profileRoot,
       downloadDir: getProfileDownloadDir(profileRoot),

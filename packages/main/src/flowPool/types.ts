@@ -33,6 +33,8 @@ export interface FlowRow {
   /** 成功后的视频路径 */
   outputPath?: string;
   updatedAt?: number;
+  /** 上传到 Flow 时用的短名字副本（如 HF3a9c1e2b.jpg） */
+  uploadName?: string;
 }
 
 export interface FlowPoolSettings {

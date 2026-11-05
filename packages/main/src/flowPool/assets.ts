@@ -202,6 +202,7 @@ export function findAssets(rows: FlowRow[], materialDir?: string) {
     const p = resolveImage(r.imageName, r.groupName, pool);
     if (p) {
       r.imagePath = p;
+      r.uploadName = r.flippedPath && existsSync(r.flippedPath) ? basename(r.flippedPath) : uploadNameFor(p);
       found++;
     } else if (r.imagePath && existsSync(r.imagePath)) {
       // 保留之前已经匹配成功的路径，不因切换文件夹而清空
@@ -397,14 +398,19 @@ export function moveToOutput(src: string, outputDir: string, groupName: string) 
  * Flow 的资源面板会把长名字截断显示，短名字不会被截断，而且同一张图永远是同一个名字、不同图绝不重名。
  * suffix 用来区分翻转图（F）。
  */
-export function makeUploadCopy(src: string, workDir: string, suffix = ''): string {
+/** 计算某张原图对应的上传短名字（不复制文件） */
+export function uploadNameFor(src: string, suffix = ''): string {
   let key = src;
   try { const st = statSync(src); key = `${src}|${st.size}|${st.mtimeMs}`; } catch { }
   const hash = createHash('sha1').update(key).digest('hex').slice(0, 8);
   const ext = (extname(src) || '.jpg').toLowerCase();
+  return `HF${hash}${suffix}${ext}`;
+}
+
+export function makeUploadCopy(src: string, workDir: string, suffix = ''): string {
   const dir = join(workDir, 'upload');
   mkdirSync(dir, { recursive: true });
-  const dst = join(dir, `HF${hash}${suffix}${ext}`);
+  const dst = join(dir, uploadNameFor(src, suffix));
   if (!existsSync(dst)) copyFileSync(src, dst);
   return dst;
 }

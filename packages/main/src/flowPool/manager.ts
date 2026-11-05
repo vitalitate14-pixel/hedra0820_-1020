@@ -10,7 +10,7 @@ import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { closeChromeProcess, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -132,6 +132,9 @@ export class FlowPoolManager {
     // 上次异常退出时残留的「已分配/生成中」状态恢复为待生成
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
+      if (!r.uploadName && r.imagePath && existsSync(r.imagePath)) {
+        try { r.uploadName = r.flippedPath && existsSync(r.flippedPath) ? basename(r.flippedPath) : uploadNameFor(r.imagePath); } catch { }
+      }
     }
     if (this.data.rows.some((r) => !r.imagePath || !existsSync(r.imagePath))) {
       findAssets(this.data.rows, this.settings.materialDir);
@@ -1033,6 +1036,7 @@ export class FlowPoolManager {
       else {
         try { slot.chunkPaths[r.id] = makeUploadCopy(r.imagePath!, getFlowPoolDir()); } catch { slot.chunkPaths[r.id] = r.imagePath!; }
       }
+      r.uploadName = basename(slot.chunkPaths[r.id]);
     }
     this.save();
 
@@ -1157,6 +1161,7 @@ export class FlowPoolManager {
         const flipped = await flipImage(r.imagePath!, getFlowPoolDir());
         r.flippedPath = flipped;
         slot.chunkPaths[r.id] = flipped;
+        r.uploadName = basename(flipped);
         retryRows.push(r);
         this.log(`🔁 ${r.imageName} 上传被拒，已水平翻转后重传`, 'warn');
       } catch (e: any) {

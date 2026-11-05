@@ -245,8 +245,9 @@ export default function FlowPool() {
         : null,
     },
     {
-      title: '图片名字', dataIndex: 'imageName', width: 200, ellipsis: true,
+      title: '图片名字', dataIndex: 'imageName', width: 240,
       render: (v: string, r: FlowRow) => (
+        <div>
         <Space size={4}>
           {r.imagePath
             ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
@@ -254,6 +255,14 @@ export default function FlowPool() {
           <span>{v || <Text type="secondary">（空）</Text>}</span>
           {r.flippedPath ? <Tooltip title="上传被拒后已自动水平翻转"><Tag color="orange">翻转</Tag></Tooltip> : null}
         </Space>
+        {r.uploadName ? (
+          <div>
+            <Tooltip title="上传到 Flow 时用的短名字（在 Flow 网页里看到的就是这个名字）">
+              <Text type="secondary" copyable={{ text: r.uploadName }} style={{ fontSize: 12 }}>上传名：{r.uploadName}</Text>
+            </Tooltip>
+          </div>
+        ) : null}
+        </div>
       ),
     },
     {

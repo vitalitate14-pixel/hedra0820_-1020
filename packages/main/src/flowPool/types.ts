@@ -95,6 +95,10 @@ export interface FlowPoolSettings {
   enabledGroups?: string[];
   /** 账号池排除不参与的分组（记住选择，带这些标签的账号不显示也不参与） */
   excludedGroups?: string[];
+  /** 点「开始」时的默认选号起点：continue=接着上次进度往后选，from_start=每次从头第1个开始 */
+  startOrderMode?: 'continue' | 'from_start';
+  /** 上一次最后启动的账号 ID（用于「接着上次进度」续跑） */
+  lastLaunchedAccountId?: number;
   /** 参与轮换的账号 ID（按顺序轮换） */
   accountIds: number[];
 }

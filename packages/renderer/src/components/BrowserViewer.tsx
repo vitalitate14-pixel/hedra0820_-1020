@@ -157,6 +157,22 @@ export default function BrowserViewer() {
                 <span title={page.url}>{page.title || ''}{page.url ? ` · ${page.url}` : ''}</span>
             </div>
             {error && <em className="viewer-error" title={error}>{error}</em>}
+            <button
+                className="viewer-activate"
+                style={{ background: '#334155', marginRight: 4 }}
+                title="仅跳过此账号（关闭浏览器换下一个号，未完成任务退回队列，保留勾选）"
+                onClick={() => invoke('browsers:viewer-skip-flow', false).then(result => { if (result?.error) setError(result.error); }).catch(console.error)}
+            >
+                ⏭ 仅跳过换号
+            </button>
+            <button
+                className="viewer-activate"
+                style={{ background: '#dc2626', marginRight: 4 }}
+                title="标记为【🚨异常账号】+ 从轮换池剔除勾选（重跑不再用）+ 关闭此浏览器换下一个号"
+                onClick={() => invoke('browsers:viewer-skip-flow', true).then(result => { if (result?.error) setError(result.error); }).catch(console.error)}
+            >
+                🚫 异常跳过(不再用)
+            </button>
             <button className="viewer-activate" title="把真实的浏览器窗口切到前台" onClick={() => invoke('browsers:viewer-activate').then(result => { if (result?.error) setError(result.error); }).catch(console.error)}>切到真实窗口</button>
         </header>
         <div ref={stageRef} className="viewer-stage" onMouseDown={onMouseDown} onMouseUp={onMouseUp} onMouseMove={onMouseMove} onWheel={onWheel} onContextMenu={event => event.preventDefault()}>

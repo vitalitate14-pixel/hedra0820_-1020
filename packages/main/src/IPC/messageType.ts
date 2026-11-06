@@ -322,11 +322,15 @@ export type RenderMessage = {
   flowPoolCheckGenerated(): Promise<{ generated: number }>;
   flowPoolResetRows(ids: string[] | null, onlyFailed: boolean): Promise<{ reset: number }>;
   flowPoolFlipRows(ids: string[], flip: boolean, rerun: boolean): Promise<{ count: number }>;
-  flowPoolStart(): Promise<{ ok: boolean }>;
+  flowPoolStart(fromStart?: boolean): Promise<{ ok: boolean }>;
   flowPoolPause(): Promise<void>;
   flowPoolResume(): Promise<void>;
   flowPoolStop(): Promise<void>;
   flowPoolSkipAccount(accountId: number): Promise<void>;
+  flowPoolSkipAndMark(
+    target: { accountId?: number; pid?: number; email?: string },
+    opts?: { markAbnormal?: boolean; uncheckFromPool?: boolean; reason?: string },
+  ): Promise<{ ok: boolean; email?: string; accountId?: number; abnormalCount?: number; unchecked?: boolean; message: string }>;
   flowPoolAckAlert(): Promise<void>;
   flowPoolClearAccountProject(accountId: number | number[]): Promise<void>;
   flowPoolClearCooldown(accountId: number | number[]): Promise<void>;

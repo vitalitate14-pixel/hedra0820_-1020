@@ -37,6 +37,8 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   autoFlipOnReject: false,
   enabledGroups: [],
   excludedGroups: [],
+  startOrderMode: 'continue',
+  lastLaunchedAccountId: 0,
   accountIds: [],
 };
 

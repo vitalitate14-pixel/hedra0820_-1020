@@ -416,7 +416,7 @@ export class FlowPoolManager {
 
   // ───────────────────────────── 运行控制
 
-  async start() {
+  async start(fromStart?: boolean) {
     if (this.running) return { ok: true };
     const s = this.settings;
     if (!this.data.rows.length) throw new Error('表格是空的，请先粘贴任务');
@@ -456,6 +456,14 @@ export class FlowPoolManager {
     }
     this.serverError = undefined;
 
+    const resetToStart = fromStart !== undefined ? fromStart : s.startOrderMode === 'from_start';
+    if (resetToStart) {
+      this.lastLaunchedAccountId = 0;
+      this.data.settings.lastLaunchedAccountId = 0;
+    } else {
+      this.lastLaunchedAccountId = this.data.settings.lastLaunchedAccountId || this.lastLaunchedAccountId || 0;
+    }
+
     this.accountStates = {};
     const cooldownMs = Math.max(0, s.exhaustedCooldownHours) * 3600_000;
     for (const id of s.accountIds) {
@@ -474,7 +482,8 @@ export class FlowPoolManager {
     this.lastBatchLaunchAt = 0;
     this.save(true);
     const missing = this.data.rows.filter((r) => r.status === 'pending' && !r.imagePath).length;
-    this.log(`🚀 开始：${ready} 行待生成${missing ? `（另有 ${missing} 行没找到素材，会跳过）` : ''}，${s.accountIds.length} 个账号参与轮换，单批启动 ${s.batchSize} 个、同时最多 ${s.maxConcurrent} 个浏览器`, 'success');
+    const modeLabel = resetToStart || !this.lastLaunchedAccountId ? '从第 1 个账号开始' : '接着上次选号进度继续';
+    this.log(`🚀 开始（${modeLabel}）：${ready} 行待生成${missing ? `（另有 ${missing} 行没找到素材，会跳过）` : ''}，${s.accountIds.length} 个账号参与轮换，单批启动 ${s.batchSize} 个、同时最多 ${s.maxConcurrent} 个浏览器`, 'success');
     if (!this.tickTimer) this.tickTimer = setInterval(() => this.tick(), 2000);
     this.tick();
     return { ok: true };
@@ -521,16 +530,118 @@ export class FlowPoolManager {
     this.log('⏹ 已停止', 'warn');
   }
 
-  async skipAccount(accountId: number) {
+  async skipAccount(accountId: number, reasonMsg = '已手动跳过') {
     const slot = this.slots.get(accountId);
+    const email = slot?.email || `#${accountId}`;
     if (slot) {
       if (slot.clientId) this.server.notify(slot.clientId, 'stop_tasks', {});
       this.releaseChunk(slot, '账号被手动跳过，任务退回队列', false);
-      await this.closeSlot(slot, 'skipped', '已手动跳过');
+      await this.closeSlot(slot, 'skipped', reasonMsg);
     } else if (this.accountStates[accountId]) {
-      this.accountStates[accountId] = { state: 'skipped', message: '已手动跳过' };
+      this.accountStates[accountId] = { state: 'skipped', message: reasonMsg };
     }
-    this.log(`⏭ 已跳过账号 #${accountId}`);
+    this.log(`⏭ 已跳过账号 ${email}（${reasonMsg}）`);
+    if (this.running && !this.paused && !this.alert) {
+      this.lastBatchLaunchAt = 0;
+      void this.tick();
+    }
+  }
+
+  /**
+   * 供悬浮窗 / 插件 / 账号池调用：一键跳过某浏览器账号，可选标记为「🚨异常账号」并从勾选列表中剔除（避免重跑时再次选到它）
+   */
+  async skipAndMarkAccount(
+    target: { accountId?: number; pid?: number; email?: string },
+    opts?: { markAbnormal?: boolean; uncheckFromPool?: boolean; reason?: string },
+  ): Promise<{ ok: boolean; email?: string; accountId?: number; abnormalCount?: number; unchecked?: boolean; message: string }> {
+    let accountId = target.accountId;
+    let email = String(target.email || '').trim().toLowerCase();
+    let pid = target.pid;
+
+    if (accountId == null && pid) {
+      for (const s of this.slots.values()) {
+        if (s.pid === pid) {
+          accountId = s.accountId;
+          email = s.email;
+          break;
+        }
+      }
+      if (accountId == null && !email) {
+        const hitEmail = [...emailToPidMap.entries()].find(([, p]) => p === pid)?.[0];
+        if (hitEmail) email = hitEmail.trim().toLowerCase();
+      }
+    }
+
+    if (accountId == null && email) {
+      for (const s of this.slots.values()) {
+        if (s.email.toLowerCase() === email) {
+          accountId = s.accountId;
+          if (!pid) pid = s.pid;
+          break;
+        }
+      }
+    }
+
+    if (accountId == null || !email) {
+      const all = await db.Account.getAllAccounts().catch(() => [] as any[]);
+      if (accountId != null) {
+        const hit = all.find((a: any) => a.id === accountId);
+        if (hit) email = String(hit.email || '').trim();
+      } else if (email) {
+        const hit = all.find((a: any) => String(a.email || '').trim().toLowerCase() === email);
+        if (hit) {
+          accountId = hit.id;
+          email = String(hit.email || '').trim();
+        }
+      }
+    }
+
+    const markAbn = opts?.markAbnormal !== false;
+    const uncheck = opts?.uncheckFromPool !== false && markAbn;
+    const reasonText = opts?.reason || (markAbn ? '🚫 标记异常并跳过（已从勾选队列剔除）' : '⏭ 从悬浮窗手动跳过换号');
+
+    let abnormalCount = 0;
+    let unchecked = false;
+
+    if (accountId != null) {
+      if (markAbn) {
+        this.markAbnormal(accountId, 'inc', 0);
+        const rec = this.record(accountId);
+        rec.lastError = reasonText;
+        abnormalCount = rec.abnormalCount || 1;
+      }
+      if (uncheck) {
+        const prevLen = this.data.settings.accountIds.length;
+        this.data.settings.accountIds = this.data.settings.accountIds.filter((id) => id !== accountId);
+        unchecked = this.data.settings.accountIds.length < prevLen;
+      }
+      if (this.slots.has(accountId)) {
+        await this.skipAccount(accountId, reasonText);
+      } else {
+        if (this.accountStates[accountId]) {
+          this.accountStates[accountId] = { state: 'skipped', message: reasonText };
+        }
+        if (pid && isPidAlive(pid)) {
+          try { await Promise.race([closeChromeProcess(pid), new Promise((r) => setTimeout(r, 10000))]); } catch { }
+          try { taskManager.unregisterExternalBrowser(accountId, pid); } catch { }
+          try { if (email && emailToPidMap.get(email) === pid) emailToPidMap.delete(email); } catch { }
+        }
+      }
+      this.save(true);
+      this.emit();
+      const msg = markAbn
+        ? `已将 ${email || `#${accountId}`} 标记为【🚨异常 ×${abnormalCount}】${unchecked ? '、从轮换勾选剔除' : ''}，并关闭浏览器换下一个号`
+        : `已跳过并关闭 ${email || `#${accountId}`}，换下一个号`;
+      this.log(`🚫 ${msg}`, markAbn ? 'warn' : 'info');
+      return { ok: true, email, accountId, abnormalCount, unchecked, message: msg };
+    }
+
+    // 兜底：没找到对应账号 ID，但有 pid 时直接关闭该浏览器
+    if (pid && isPidAlive(pid)) {
+      try { await Promise.race([closeChromeProcess(pid), new Promise((r) => setTimeout(r, 10000))]); } catch { }
+      return { ok: true, email, message: '已关闭该浏览器窗口' };
+    }
+    return { ok: false, message: '未找到该窗口对应的账号' };
   }
 
   /** 清除某个（或一批）账号记住的项目链接（下次会重新新建项目） */
@@ -937,6 +1048,14 @@ export class FlowPoolManager {
       const hit = all.find((a: any) => String(a.email || '').trim().toLowerCase() === email);
       if (hit) accountId = hit.id;
     }
+    if (msg?.skip_account) {
+      const shouldMark = msg?.manual_mark !== false;
+      await this.skipAndMarkAccount(
+        { accountId, email, pid: slot?.pid },
+        { markAbnormal: shouldMark, uncheckFromPool: shouldMark, reason: message },
+      );
+      return;
+    }
     if (accountId != null) {
       // 自动触发时 45 秒内防抖，避免同一次拦截重复 +1
       this.markAbnormal(accountId, 'inc', msg?.manual_mark ? 0 : 45_000);
@@ -944,10 +1063,6 @@ export class FlowPoolManager {
       this.log(`🚨 ${email || `#${accountId}`} ${message}（已累计标记为【🚨异常账号】×${cnt}）`, 'warn');
     }
     if (!slot) return;
-    if (msg?.skip_account) {
-      await this.skipAccount(slot.accountId);
-      return;
-    }
     slot.lastProgressAt = now() + 190_000;
     const cnt = this.record(slot.accountId).abnormalCount || 1;
     slot.message = `🚨 异常活动拦截（本号累计 ×${cnt}）：已暂停 3 分钟，倒计时后自动刷新重试…`;
@@ -1601,6 +1716,8 @@ export class FlowPoolManager {
       try {
         if (await this.launchAccount(id)) {
           this.lastLaunchedAccountId = id;
+          this.data.settings.lastLaunchedAccountId = id;
+          this.save();
           launched++;
         }
       } catch (e: any) {

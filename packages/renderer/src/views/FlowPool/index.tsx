@@ -888,14 +888,29 @@ export default function FlowPool() {
       },
     },
     {
-      title: '操作', width: 210,
+      title: '操作', width: 255,
       render: (_: any, a: AccountItem) => {
         const abn = state.accountRecords[a.id]?.abnormalCount || 0;
+        const isActiveOrQueued = !!slotOf(a.id) || state.accountStates[a.id]?.state === 'queued';
         return (
           <Space size={4}>
-            {slotOf(a.id) || state.accountStates[a.id]?.state === 'queued'
-              ? <Popconfirm title="跳过这个账号？（会关闭它的浏览器，未完成的任务退回队列）" onConfirm={() => IPC.send('flowPoolSkipAccount', a.id)}><Button size="small" danger>跳过</Button></Popconfirm>
-              : null}
+            {isActiveOrQueued ? (
+              <>
+                <Tooltip title="标记为【🚨异常账号】+ 从勾选队列剔除（重跑不再用）+ 关闭它的浏览器并换下一个号">
+                  <Button
+                    size="small"
+                    danger
+                    type="primary"
+                    onClick={() => IPC.send('flowPoolSkipAndMark', { accountId: a.id }, { markAbnormal: true, uncheckFromPool: true })}
+                  >
+                    🚫异常跳过
+                  </Button>
+                </Tooltip>
+                <Popconfirm title="仅跳过这个账号？（关闭它的浏览器，未完成的任务退回队列，保留勾选）" onConfirm={() => IPC.send('flowPoolSkipAccount', a.id)}>
+                  <Button size="small" danger>⏭跳过</Button>
+                </Popconfirm>
+              </>
+            ) : null}
             <Tooltip title={`手动记一次异常拦截 (+1 → ×${abn + 1})，并同步贴上「🚨异常账号」标签`}>
               <Button size="small" danger={abn > 0} onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'inc')}>+异常</Button>
             </Tooltip>
@@ -934,7 +949,32 @@ export default function FlowPool() {
           </Col>
           <Col>
             <Space>
-              {!running && <Button type="primary" loading={busy} onClick={() => run(() => IPC.send('flowPoolStart'))}>▶ 开始</Button>}
+              {!running && (() => {
+                const lastId = settings.lastLaunchedAccountId || 0;
+                const lastIdx = lastId ? selectedIds.indexOf(lastId) : -1;
+                if (lastIdx >= 0 && selectedIds.length > 1) {
+                  const nextIdx = (lastIdx + 1) % selectedIds.length;
+                  const lastEmail = accounts.find((a) => a.id === lastId)?.email || `#${lastId}`;
+                  const nextId = selectedIds[nextIdx];
+                  const nextEmail = accounts.find((a) => a.id === nextId)?.email || `#${nextId}`;
+                  const firstEmail = accounts.find((a) => a.id === selectedIds[0])?.email || `#${selectedIds[0]}`;
+                  return (
+                    <>
+                      <Tooltip title={`上次已用到第 ${lastIdx + 1}/${selectedIds.length} 个（${lastEmail}），点击将接着从第 ${nextIdx + 1} 个（${nextEmail}）往后选号`}>
+                        <Button type="primary" loading={busy} onClick={() => run(() => IPC.send('flowPoolStart', false))}>
+                          ▶ 接着上次开始 (第{nextIdx + 1}个)
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title={`重置选号进度，从已勾选的第 1 个邮箱（${firstEmail}）从头开始选号`}>
+                        <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolStart', true))}>
+                          ⏮ 从头开始
+                        </Button>
+                      </Tooltip>
+                    </>
+                  );
+                }
+                return <Button type="primary" loading={busy} onClick={() => run(() => IPC.send('flowPoolStart', true))}>▶ 开始</Button>;
+              })()}
               {running && !state.paused && <Button onClick={() => run(() => IPC.send('flowPoolPause'))}>⏸ 暂停</Button>}
               {running && state.paused && <Button type="primary" onClick={() => run(() => IPC.send('flowPoolResume'))}>▶ 继续</Button>}
               {running && <Popconfirm title="停止并关闭轮换池打开的所有浏览器？" onConfirm={() => run(() => IPC.send('flowPoolStop'))}><Button danger>⏹ 停止</Button></Popconfirm>}

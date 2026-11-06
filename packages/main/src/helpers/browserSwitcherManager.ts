@@ -553,6 +553,42 @@ ipcMain.handle('browsers:viewer-activate', async event => {
     if (!row) return { error: '这个浏览器已关闭。' };
     return activateRow(row.id);
 });
+ipcMain.handle('browsers:viewer-skip-flow', async (event, markAbnormal = true) => {
+    const viewer = viewerOf(event);
+    if (!viewer) return { error: '窗口参数无效。' };
+    const { flowPoolManager } = await import('../flowPool/manager');
+    const res = await flowPoolManager.skipAndMarkAccount(
+        { pid: viewer.pid, email: viewer.label?.includes('@') ? viewer.label : undefined },
+        { markAbnormal: Boolean(markAbnormal), uncheckFromPool: Boolean(markAbnormal), reason: markAbnormal ? '从大预览窗标记异常并跳过' : '从大预览窗手动跳过换号' },
+    );
+    if (res.ok && !viewer.window.isDestroyed()) viewer.window.close();
+    return res;
+});
+ipcMain.handle('browsers:skip-flow', async (event, payload: { rowId?: string; pid?: number; email?: string; markAbnormal?: boolean }) => {
+    if (!owns(event) || !payload || typeof payload !== 'object') return { error: '窗口参数无效。' };
+    let pid = payload.pid;
+    let email = payload.email;
+    let accountId: number | undefined;
+    if (typeof payload.rowId === 'string') {
+        const { row } = await findRow(payload.rowId, 3000);
+        if (row) {
+            if (!pid) pid = row.pid;
+            if (row.dedicatedProcess) {
+                const found = accountForRow(await cachedAccounts().catch(() => []), row);
+                if (found.account) {
+                    accountId = found.account.id;
+                    email = found.account.email;
+                }
+            }
+        }
+    }
+    const markAbn = payload.markAbnormal !== false;
+    const { flowPoolManager } = await import('../flowPool/manager');
+    return flowPoolManager.skipAndMarkAccount(
+        { accountId, pid, email },
+        { markAbnormal: markAbn, uncheckFromPool: markAbn, reason: markAbn ? '从浏览器悬浮工具标记异常并跳过' : '从浏览器悬浮工具手动跳过换号' },
+    );
+});
 
 // 原生右键菜单不需要展开悬浮栏，横竖布局均可直接操作。
 ipcMain.handle('browsers:context-menu', async (event, state) => {
@@ -606,6 +642,11 @@ ipcMain.handle('browsers:context-menu', async (event, state) => {
         const qualities: Array<[string, PreviewQuality]> = [['省流（约 1 帧/秒）', 'low'], ['标准（清晰，约 4 帧/秒）', 'std'], ['高清（约 8 帧/秒）', 'high']];
         const menu = Menu.buildFromTemplate([
             { label: header, enabled: false },
+            ...(rowId ? [
+                { label: '🚫 标记异常并跳过（剔除勾选 · 重跑不再用此号）', enabled: Boolean(rowId), click: action('skip-abnormal') },
+                { label: '⏭ 仅跳过此账号（关闭浏览器 · 换下一个号）', enabled: Boolean(rowId), click: action('skip-only') },
+                { type: 'separator' as const },
+            ] : []),
             // 忙碌状态在点击时由悬浮栏判断，避免菜单按右键瞬间的旧状态整体变灰。
             ...quickGroups.map(group => ({ label: `移到「${group}」`, enabled: rowId ? accountFound : state.selectedCount > 0, click: action(rowId ? 'group-one' : 'group', group) })),
             ...(quickGroups.length ? [{ type: 'separator' as const }] : []),

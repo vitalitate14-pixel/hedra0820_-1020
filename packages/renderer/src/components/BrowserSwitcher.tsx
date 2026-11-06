@@ -25,6 +25,7 @@ const api = {
     requestScreenPermission: () => invoke('browsers:screen-permission'),
     previewFrames: (items: any[]) => invoke('browsers:preview-frames', items),
     openViewer: (id: string) => invoke('browsers:open-viewer', id),
+    skipFlow: (payload: { rowId?: string; pid?: number; email?: string; markAbnormal?: boolean }) => invoke('browsers:skip-flow', payload),
 };
 /** 与主进程 QUALITY_PRESETS 保持一致：帧率 / JPEG 质量 / 相对“格子物理像素”（宽度 × 屏幕倍率）的倍数 */
 const QUALITY: Record<PreviewQuality, { fps: number; quality: number; scale: number; label: string }> = {
@@ -235,6 +236,20 @@ export default function BrowserSwitcher() {
     const openViewer = async (row: BrowserRow) => {
         try { const result = await api.openViewer(row.id); if (result?.error) setError(result.error); } catch (e) { setError(e.message); }
     };
+    const skipRow = async (row: BrowserRow, markAbnormal: boolean) => {
+        if (switching.current) return;
+        switching.current = true; setBusy(true); setError(''); setNotice('');
+        try {
+            const res = await api.skipFlow({ rowId: row.id, pid: row.pid, email: row.email, markAbnormal });
+            if (res?.error) setError(res.error);
+            else if (res?.ok === false) setError(res.message || '跳过失败');
+            else if (res?.message) setNotice(res.message);
+        } catch (e: any) {
+            setError(e?.message || String(e));
+        } finally {
+            switching.current = false; setBusy(false);
+        }
+    };
     const activate = async (row: BrowserRow) => {
         if (switching.current) return;
         switching.current = true; setBusy(true); setError('');
@@ -296,6 +311,8 @@ export default function BrowserSwitcher() {
             const needsIdle = ['close-one', 'close-completed', 'close-selected', 'group-one', 'group'].includes(result.action);
             if (needsIdle && switching.current) { setError('正在处理窗口操作，请稍后重试。'); return; }
             switch (result.action) {
+                case 'skip-abnormal': if (row) await skipRow(row, true); break;
+                case 'skip-only': if (row) await skipRow(row, false); break;
                 case 'mark': if (row) setMarks(current => ({ ...current, [row.id]: !current[row.id] })); break;
                 case 'close-one': if (row) await closeWindows([row]); break;
                 case 'close-completed': await closeWindows(completedRows); break;
@@ -425,8 +442,13 @@ export default function BrowserSwitcher() {
                         onDoubleClick={() => openViewer(row)}>
                         {renderPreviewBody(row)}
                         <button className="preview-expand" title="在大预览中操作" aria-label={`在大预览中操作 ${row.name}`} onClick={event => { event.stopPropagation(); openViewer(row); }}>⤢</button>
+                        <div className="preview-quick-actions" onClick={e => e.stopPropagation()}>
+                            <button className="preview-skip-only" title="仅跳过此账号（关闭浏览器换下一个号，保留勾选）" disabled={busy} onClick={() => skipRow(row, false)}>⏭跳过</button>
+                            <button className="preview-skip-abn" title="标记为【🚨异常账号】+ 从轮换池剔除勾选（重跑不再用）+ 关闭此浏览器换下一个号" disabled={busy} onClick={() => skipRow(row, true)}>🚫异常跳过</button>
+                        </div>
                     </div>}
                     <button className="switcher-mark" aria-label={`${marks[row.id] ? '取消完成' : '标记完成'}：${row.name} 窗口 ${index + 1}`} aria-pressed={Boolean(marks[row.id])} title={marks[row.id] ? '取消完成标记' : '标记完成'} onClick={() => setMarks(current => ({ ...current, [row.id]: !current[row.id] }))}>{marks[row.id] ? '✓' : '○'}</button>
+                    <button className="switcher-skip-icon" title="🚫 标记为异常账号 + 从勾选队列剔除（重跑不再用）+ 跳过并关闭此窗口换下一个号（按住 Option/Alt 点击则仅跳过不标异常）" disabled={busy} onClick={event => { event.stopPropagation(); skipRow(row, !event.altKey); }}>🚫</button>
                     {hasSelection && <button className="switcher-close-one" title="关闭这个浏览器窗口" aria-label={`关闭 ${row.name} 窗口 ${index + 1}`} disabled={busy} onClick={() => setClosing([row])}>×</button>}
                     <span className="dock-active-dot" />
                 </div>)}

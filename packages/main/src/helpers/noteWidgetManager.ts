@@ -667,6 +667,8 @@ const WIDGET_HTML = `
   <div class="header-row">
     <div class="header" id="email-header">加载中...</div>
     <div class="thumbs-container">
+      <button id="btn-skip-only" title="仅跳过此账号（关闭浏览器换下一个号，未完成任务退回队列，保留勾选）" style="padding: 2px 6px; font-size: 10px; font-weight: 600; background: #475569; color: #fff; border: none; border-radius: 4px; cursor: pointer;">⏭跳过</button>
+      <button id="btn-skip-abnormal" title="标记为【🚨异常账号】+ 从轮换池剔除勾选（重跑不再用）+ 关闭此浏览器换下一个号" style="padding: 2px 6px; font-size: 10px; font-weight: 600; background: #dc2626; color: #fff; border: none; border-radius: 4px; cursor: pointer;">🚫异常跳过</button>
       <div class="thumbs-list" id="thumbs-list"></div>
       <button class="add-thumb-btn" id="btn-add-thumb" title="添加缩略图">+</button>
       <input type="file" id="file-input" accept="image/*" multiple style="display: none;" />
@@ -1155,6 +1157,16 @@ const WIDGET_HTML = `
     };
 
     document.getElementById('btn-bold').addEventListener('click', () => exec('bold'));
+    document.getElementById('btn-skip-only')?.addEventListener('click', async () => {
+      if (!email) return;
+      showStatus('正在跳过并换号...', '#3b82f6');
+      await ipcRenderer.invoke('widget-skip-flow', { email, markAbnormal: false });
+    });
+    document.getElementById('btn-skip-abnormal')?.addEventListener('click', async () => {
+      if (!email) return;
+      showStatus('已标记异常并剔除，正在换号...', '#ef4444');
+      await ipcRenderer.invoke('widget-skip-flow', { email, markAbnormal: true });
+    });
     document.getElementById('btn-italic').addEventListener('click', () => exec('italic'));
     document.getElementById('btn-underline').addEventListener('click', () => exec('underline'));
     document.getElementById('btn-list-bullet').addEventListener('click', () => exec('insertUnorderedList'));
@@ -1847,5 +1859,19 @@ export function initNoteWidgetIPCHandlers() {
       console.error('[NoteWidget IPC] delete-widget-thumbnail error:', e);
     }
     return false;
+  });
+
+  ipcMain.handle('widget-skip-flow', async (_event, { email, markAbnormal }) => {
+    try {
+      const { flowPoolManager } = await import('../flowPool/manager');
+      const markAbn = markAbnormal !== false;
+      return await flowPoolManager.skipAndMarkAccount(
+        { email },
+        { markAbnormal: markAbn, uncheckFromPool: markAbn, reason: markAbn ? '从备注悬浮窗标记异常并跳过' : '从备注悬浮窗手动跳过换号' },
+      );
+    } catch (e: any) {
+      console.error('[NoteWidget IPC] widget-skip-flow error:', e);
+      return { ok: false, message: e?.message || String(e) };
+    }
   });
 }

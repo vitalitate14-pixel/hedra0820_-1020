@@ -7,6 +7,7 @@ import getPort from 'get-port';
 import { IPC } from '@main/IPC';
 import { db } from '@main/db/DBServer';
 import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
+import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
 import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
@@ -133,6 +134,7 @@ export class FlowPoolManager {
   private tickTimer: NodeJS.Timeout | null = null;
   private ticking = false;
   private lastBatchLaunchAt = 0;
+  private lastLaunchedAccountId = 0;
   private emitTimer: NodeJS.Timeout | null = null;
   private clientAccount = new Map<string, number>();
   private resolving = new Set<string>();
@@ -163,7 +165,7 @@ export class FlowPoolManager {
     this.server.on('update', (c: FlowPluginClient) => this.onClient(c));
     this.server.on('disconnect', (c: FlowPluginClient) => this.onClientGone(c));
     this.server.on('hosted', (c: FlowPluginClient, type: string, msg: any) => this.onHosted(c, type, msg));
-    this.server.on('alarm', (c: FlowPluginClient, message: string) => this.onAlarm(c, message));
+    this.server.on('alarm', (c: FlowPluginClient, message: string, msg?: any) => this.onAlarm(c, message, msg));
   }
 
   // ───────────────────────────── 状态 / 持久化 / 推送
@@ -557,6 +559,40 @@ export class FlowPoolManager {
     this.emit();
   }
 
+  /** 标记（或清除）账号的「异常账号」累计次数，并同步到全局账号标签 */
+  markAbnormal(accountId: number | number[], mode: 'inc' | 'clear' = 'inc', debounceMs = 0): { count: number } {
+    const ids = Array.isArray(accountId) ? accountId : [accountId];
+    let updated = 0;
+    const metaMap = getAccountMeta(ids.map(Number));
+    for (const rawId of ids) {
+      const numId = Number(rawId);
+      if (!Number.isFinite(numId)) continue;
+      const rec = this.record(numId);
+      if (mode === 'inc') {
+        if (debounceMs > 0 && rec.lastAbnormalAt && now() - rec.lastAbnormalAt < debounceMs) continue;
+        rec.abnormalCount = (rec.abnormalCount || 0) + 1;
+        rec.lastAbnormalAt = now();
+      } else {
+        rec.abnormalCount = 0;
+        rec.lastAbnormalAt = undefined;
+      }
+      updated++;
+      // 同步全局标签「🚨异常账号」到 metaStore，方便在账号管理和池内标签中直接筛选/排除
+      try {
+        const curTags = Array.isArray(metaMap[numId]?.tags) ? metaMap[numId].tags : [];
+        const cleaned = curTags.filter((t) => t !== '异常账号' && t !== '🚨异常账号' && !/^🚨异常×\d+$/.test(t));
+        if ((rec.abnormalCount || 0) > 0) {
+          cleaned.push('🚨异常账号');
+        }
+        setAccountMeta(numId, { tags: cleaned });
+        try { IPC.send('accountMetaChange', numId); } catch { }
+      } catch { }
+    }
+    this.save();
+    this.emit();
+    return { count: updated };
+  }
+
   // ───────────────────────────── 行状态
 
   private dispatchable() {
@@ -892,12 +928,29 @@ export class FlowPoolManager {
     this.emit();
   }
 
-  private async onAlarm(c: FlowPluginClient, message: string) {
+  private async onAlarm(c: FlowPluginClient, message: string, msg?: any) {
     const slot = this.slotOfClient(c);
+    let accountId = slot?.accountId;
+    let email = slot?.email || c.email || String(msg?.email || '').trim().toLowerCase();
+    if (accountId == null && email) {
+      const all = await db.Account.getAllAccounts().catch(() => [] as any[]);
+      const hit = all.find((a: any) => String(a.email || '').trim().toLowerCase() === email);
+      if (hit) accountId = hit.id;
+    }
+    if (accountId != null) {
+      // 自动触发时 45 秒内防抖，避免同一次拦截重复 +1
+      this.markAbnormal(accountId, 'inc', msg?.manual_mark ? 0 : 45_000);
+      const cnt = this.record(accountId).abnormalCount || 1;
+      this.log(`🚨 ${email || `#${accountId}`} ${message}（已累计标记为【🚨异常账号】×${cnt}）`, 'warn');
+    }
     if (!slot) return;
+    if (msg?.skip_account) {
+      await this.skipAccount(slot.accountId);
+      return;
+    }
     slot.lastProgressAt = now() + 190_000;
-    slot.message = '🚨 异常活动拦截：已暂停 3 分钟，倒计时后自动刷新重试…';
-    this.log(`🚨 ${slot.email} ${message}`, 'warn');
+    const cnt = this.record(slot.accountId).abnormalCount || 1;
+    slot.message = `🚨 异常活动拦截（本号累计 ×${cnt}）：已暂停 3 分钟，倒计时后自动刷新重试…`;
     this.syncSlotProgress(slot);
     this.emit();
   }
@@ -1528,14 +1581,28 @@ export class FlowPoolManager {
     const want = Math.min(Math.max(1, s.batchSize), capacity, needed);
     if (want <= 0) return;
 
-    const queue = s.accountIds.filter((id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id));
-    if (!queue.length) return;
+    const rawQueue = s.accountIds.filter((id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id));
+    if (!rawQueue.length) return;
+    // 如果上一轮/刚才已经轮换到了某个账号，接着上次的位置往后选，到底部后再折返开头
+    let queue = rawQueue;
+    if (this.lastLaunchedAccountId) {
+      const lastIdxInAll = s.accountIds.indexOf(this.lastLaunchedAccountId);
+      if (lastIdxInAll >= 0) {
+        const afterIds = new Set(s.accountIds.slice(lastIdxInAll + 1));
+        const after = rawQueue.filter((id) => afterIds.has(id));
+        const before = rawQueue.filter((id) => !afterIds.has(id));
+        queue = [...after, ...before];
+      }
+    }
     this.lastBatchLaunchAt = now();
     let launched = 0;
     for (const id of queue) {
       if (launched >= want || !this.running) break;
       try {
-        if (await this.launchAccount(id)) launched++;
+        if (await this.launchAccount(id)) {
+          this.lastLaunchedAccountId = id;
+          launched++;
+        }
       } catch (e: any) {
         this.log(`❌ 启动账号 #${id} 失败：${e?.message || e}`, 'error');
       }

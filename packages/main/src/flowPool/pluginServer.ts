@@ -200,7 +200,7 @@ export class FlowPluginServer extends EventEmitter {
     }
 
     if (type === 'alarm_detected') {
-      this.emit('alarm', client, String(msg?.message || '检测到 Google 安全限制（异常活动）'));
+      this.emit('alarm', client, String(msg?.message || '检测到 Google 安全限制（异常活动）'), msg);
       return;
     }
   }

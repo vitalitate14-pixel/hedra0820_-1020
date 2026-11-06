@@ -49,6 +49,7 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolAckAlert', async () => flowPoolManager.ackAlert());
   IPC.on('flowPoolClearAccountProject', async (id) => flowPoolManager.clearAccountProject(Array.isArray(id) ? id.map(Number) : Number(id)));
   IPC.on('flowPoolClearCooldown', async (id) => flowPoolManager.clearCooldown(Array.isArray(id) ? id.map(Number) : Number(id)));
+  IPC.on('flowPoolMarkAbnormal', async (id, mode) => flowPoolManager.markAbnormal(Array.isArray(id) ? id.map(Number) : Number(id), mode === 'clear' ? 'clear' : 'inc'));
   IPC.on('flowPoolOpenPath', async (p) => {
     if (p && existsSync(p)) shell.showItemInFolder(p);
   });

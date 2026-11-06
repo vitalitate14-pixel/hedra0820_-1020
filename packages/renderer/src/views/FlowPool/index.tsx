@@ -115,6 +115,7 @@ export default function FlowPool() {
   const [timeBasis, setTimeBasis] = useState<'pool' | 'any'>(() => (localStorage.getItem('flowPool_timeBasis') === 'any' ? 'any' : 'pool'));
   const [pointsFilter, setPointsFilter] = useState<string>('all');
   const [outputFilter, setOutputFilter] = useState<string>('all');
+  const [abnormalFilter, setAbnormalFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<string>('default');
   const [rowFilter, setRowFilter] = useState<string>('all');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
@@ -384,7 +385,7 @@ export default function FlowPool() {
     return { entries, noSubTag, hideSet };
   }, [groupFilteredAccounts, enabledGroups]);
 
-  // 统计时间 / 积分 / 产出各筛选项在当前参与池中的实时数量
+  // 统计时间 / 积分 / 产出 / 异常各筛选项在当前参与池中的实时数量
   const filterCounts = useMemo(() => {
     const now = Date.now();
     const H = 3600 * 1000;
@@ -394,6 +395,7 @@ export default function FlowPool() {
       in_6h: 0, in_12h: 0, in_24h: 0,
       ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
       today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
+      abn_0: 0, abn_1: 0, abn_2: 0, abn_3: 0,
     };
     for (const a of groupFilteredAccounts) {
       const ts = getAccountLastTime(a);
@@ -426,6 +428,12 @@ export default function FlowPool() {
       if (td >= maxV) c.today_full++;
       if (tot === 0) c.total_0++;
       else c.total_gt_0++;
+
+      const abn = rec?.abnormalCount || 0;
+      if (abn === 0) c.abn_0++;
+      if (abn >= 1) c.abn_1++;
+      if (abn >= 2) c.abn_2++;
+      if (abn >= 3) c.abn_3++;
     }
     return c;
   }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount]);
@@ -436,15 +444,16 @@ export default function FlowPool() {
       if (selectedIdSet.has(a.id)) selected++;
       const slot = state?.slots.find((s) => s.accountId === a.id);
       const st = state?.accountStates?.[a.id];
+      const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
       if (slot || st?.state === 'active') active++;
       if (!isUsedToday(a.id)) unusedToday++;
       if (st?.state === 'finished') finished++;
-      if (st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0) problem++;
+      if (abn > 0 || st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0) problem++;
     }
     return { total: groupFilteredAccounts.length, selected, active, unusedToday, finished, problem };
-  }, [groupFilteredAccounts, selectedIdSet, state?.slots, state?.accountStates, isUsedToday]);
+  }, [groupFilteredAccounts, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, isUsedToday]);
 
-  // 2) 再按子标签、时间、积分、产出、顶部快捷视图 + 搜索词过滤，并支持快捷排序 & 运行中账号置顶
+  // 2) 再按子标签、时间、积分、产出、异常次数、顶部快捷视图 + 搜索词过滤，并支持快捷排序 & 运行中账号置顶
   const shownAccounts = useMemo(() => {
     const q = search.trim().toLowerCase();
     const now = Date.now();
@@ -512,14 +521,26 @@ export default function FlowPool() {
         }
       }
 
+      // 异常拦截次数过滤
+      if (abnormalFilter !== 'all') {
+        const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
+        switch (abnormalFilter) {
+          case 'abn_0': if (abn > 0) return false; break;
+          case 'abn_1': if (abn < 1) return false; break;
+          case 'abn_2': if (abn < 2) return false; break;
+          case 'abn_3': if (abn < 3) return false; break;
+        }
+      }
+
       const slot = state?.slots.find((s) => s.accountId === a.id);
       const st = state?.accountStates?.[a.id];
+      const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
       switch (accountView) {
         case 'selected': return selectedIdSet.has(a.id);
         case 'active': return !!slot || st?.state === 'active' || st?.state === 'queued';
         case 'unused': return !isUsedToday(a.id);
         case 'finished': return st?.state === 'finished';
-        case 'problem': return st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
+        case 'problem': return abn > 0 || st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
         default: return true;
       }
     });
@@ -539,6 +560,7 @@ export default function FlowPool() {
           case 'points_asc': return (getAccountPoints(a) ?? 999999) - (getAccountPoints(b) ?? 999999);
           case 'today_asc': return getAccountTodayCount(a) - getAccountTodayCount(b) || getAccountLastTime(a) - getAccountLastTime(b);
           case 'total_desc': return getAccountTotalCount(b) - getAccountTotalCount(a);
+          case 'abnormal_desc': return (state?.accountRecords?.[b.id]?.abnormalCount || 0) - (state?.accountRecords?.[a.id]?.abnormalCount || 0);
           case 'reset_time_asc': {
             const ra = state?.accountRecords?.[a.id]?.pointsResetTime || '99:99';
             const rb = state?.accountRecords?.[b.id]?.pointsResetTime || '99:99';
@@ -549,15 +571,16 @@ export default function FlowPool() {
       });
     }
     return list;
-  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus]);
+  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, abnormalFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus]);
 
-  const hasExtraFilter = subTagsInclude.length > 0 || subTagsExclude.length > 0 || timeFilter !== 'all' || pointsFilter !== 'all' || outputFilter !== 'all' || sortBy !== 'default' || accountView !== 'all' || !!search.trim();
+  const hasExtraFilter = subTagsInclude.length > 0 || subTagsExclude.length > 0 || timeFilter !== 'all' || pointsFilter !== 'all' || outputFilter !== 'all' || abnormalFilter !== 'all' || sortBy !== 'default' || accountView !== 'all' || !!search.trim();
   const resetExtraFilters = () => {
     setSubTagsInclude([]);
     setSubTagsExclude([]);
     setTimeFilter('all');
     setPointsFilter('all');
     setOutputFilter('all');
+    setAbnormalFilter('all');
     setSortBy('default');
     setAccountView('all');
     setSearch('');
@@ -697,26 +720,45 @@ export default function FlowPool() {
 
   const accountColumns = [
     {
-      title: '邮箱 / 分组（点标签可筛选）', dataIndex: 'email', width: 290, ellipsis: true,
-      render: (v: string, a: AccountItem) => (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-          <Tooltip title={a.note ? `${v}\n备注：${a.note}` : v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
-          {a.tags.map((t) => {
-            const active = subTagsInclude.includes(t);
-            return (
-              <Tooltip key={t} title={active ? `点击取消「${t}」筛选` : `点击只看包含「${t}」的账号`}>
+      title: '邮箱 / 分组（点标签可筛选）', dataIndex: 'email', width: 310, ellipsis: true,
+      render: (v: string, a: AccountItem) => {
+        const rec = state.accountRecords[a.id];
+        const abn = rec?.abnormalCount || 0;
+        const lastAbnStr = rec?.lastAbnormalAt ? new Date(rec.lastAbnormalAt).toLocaleString() : '';
+        return (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+            <Tooltip title={a.note ? `${v}\n备注：${a.note}` : v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
+            {abn > 0 ? (
+              <Tooltip title={`累计触发安全限制（异常活动）${abn} 次${lastAbnStr ? `\n最近一次：${lastAbnStr}` : ''}\n点击筛选异常账号`}>
                 <Tag
-                  color={active ? 'blue' : undefined}
-                  style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
-                  onClick={() => toggleSubTagInclude(t)}
+                  color="error"
+                  style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
+                  onClick={() => {
+                    setAbnormalFilter((prev) => (prev === 'abn_1' ? 'all' : 'abn_1'));
+                    setAccountPage(1);
+                  }}
                 >
-                  {t}
+                  🚨 异常 ×{abn}
                 </Tag>
               </Tooltip>
-            );
-          })}
-        </div>
-      ),
+            ) : null}
+            {a.tags.filter((t) => !(abn > 0 && t === '🚨异常账号')).map((t) => {
+              const active = subTagsInclude.includes(t);
+              return (
+                <Tooltip key={t} title={active ? `点击取消「${t}」筛选` : `点击只看包含「${t}」的账号`}>
+                  <Tag
+                    color={active ? 'blue' : (t === '🚨异常账号' ? 'error' : undefined)}
+                    style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
+                    onClick={() => toggleSubTagInclude(t)}
+                  >
+                    {t}
+                  </Tag>
+                </Tooltip>
+              );
+            })}
+          </div>
+        );
+      },
     },
     {
       title: '轮换状态（单行紧凑 · 悬停看完整）', width: 340, ellipsis: true,
@@ -846,17 +888,28 @@ export default function FlowPool() {
       },
     },
     {
-      title: '操作', width: 150,
-      render: (_: any, a: AccountItem) => (
-        <Space size={4}>
-          {slotOf(a.id) || state.accountStates[a.id]?.state === 'queued'
-            ? <Popconfirm title="跳过这个账号？（会关闭它的浏览器，未完成的任务退回队列）" onConfirm={() => IPC.send('flowPoolSkipAccount', a.id)}><Button size="small" danger>跳过</Button></Popconfirm>
-            : null}
-          {state.accountRecords[a.id]?.exhaustedAt
-            ? <Tooltip title="清除「积分用完」记录，下次可立即使用"><Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', a.id)}>清冷却</Button></Tooltip>
-            : null}
-        </Space>
-      ),
+      title: '操作', width: 210,
+      render: (_: any, a: AccountItem) => {
+        const abn = state.accountRecords[a.id]?.abnormalCount || 0;
+        return (
+          <Space size={4}>
+            {slotOf(a.id) || state.accountStates[a.id]?.state === 'queued'
+              ? <Popconfirm title="跳过这个账号？（会关闭它的浏览器，未完成的任务退回队列）" onConfirm={() => IPC.send('flowPoolSkipAccount', a.id)}><Button size="small" danger>跳过</Button></Popconfirm>
+              : null}
+            <Tooltip title={`手动记一次异常拦截 (+1 → ×${abn + 1})，并同步贴上「🚨异常账号」标签`}>
+              <Button size="small" danger={abn > 0} onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'inc')}>+异常</Button>
+            </Tooltip>
+            {abn > 0 ? (
+              <Tooltip title={`清零异常次数 (×${abn} → 0) 并移除「🚨异常账号」标签`}>
+                <Button size="small" onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'clear')}>清异常</Button>
+              </Tooltip>
+            ) : null}
+            {state.accountRecords[a.id]?.exhaustedAt
+              ? <Tooltip title="清除「积分用完」记录，下次可立即使用"><Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', a.id)}>清冷却</Button></Tooltip>
+              : null}
+          </Space>
+        );
+      },
     },
   ];
 
@@ -1191,6 +1244,19 @@ export default function FlowPool() {
                       />
                       <Select
                         size="small"
+                        style={{ width: 205 }}
+                        value={abnormalFilter}
+                        onChange={(v) => { setAbnormalFilter(v); setAccountPage(1); }}
+                        options={[
+                          { value: 'all', label: `🛡️ 全部异常状态 (${groupFilteredAccounts.length})` },
+                          { value: 'abn_1', label: `🚨 异常 ≥ 1 次 (${filterCounts.abn_1})` },
+                          { value: 'abn_2', label: `🚨 异常 ≥ 2 次 (${filterCounts.abn_2})` },
+                          { value: 'abn_3', label: `💀 异常 ≥ 3 次·建议取缔 (${filterCounts.abn_3})` },
+                          { value: 'abn_0', label: `✅ 无异常记录 (${filterCounts.abn_0})` },
+                        ]}
+                      />
+                      <Select
+                        size="small"
                         style={{ width: 185 }}
                         value={sortBy}
                         onChange={(v) => { setSortBy(v); setAccountPage(1); }}
@@ -1202,6 +1268,7 @@ export default function FlowPool() {
                           { value: 'points_asc', label: '💎 剩余积分：低 → 高' },
                           { value: 'today_asc', label: '🌱 今日产出：少 → 多' },
                           { value: 'total_desc', label: '🎬 累计产出：高 → 低' },
+                          { value: 'abnormal_desc', label: '🚨 异常次数：多 → 少' },
                           { value: 'reset_time_asc', label: '🕒 每日更新时间：早 → 晚' },
                         ]}
                       />
@@ -1238,6 +1305,30 @@ export default function FlowPool() {
                       </Tooltip>
                       <Button size="small" onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.filter((a) => !isUsedToday(a.id)).map((a) => a.id)])}>勾选今日未用</Button>
                       <Button size="small" onClick={() => setAccountSelection(selectedIds.filter((id) => !shownAccounts.some((a) => a.id === id)))}>取消当前列表</Button>
+                      {filterCounts.abn_1 > 0 ? (
+                        <Tooltip title="一键把所有带「🚨异常」记录的账号从已勾选队列中剔除（不参与轮换）">
+                          <Button
+                            size="small"
+                            danger
+                            onClick={() => {
+                              const next = selectedIds.filter((id) => !(state.accountRecords[id]?.abnormalCount));
+                              const removed = selectedIds.length - next.length;
+                              setAccountSelection(next);
+                              message.success(removed > 0 ? `已从勾选队列中剔除 ${removed} 个异常账号` : '当前已勾选里没有异常账号');
+                            }}
+                          >
+                            🚫 剔除异常号 ({filterCounts.abn_1})
+                          </Button>
+                        </Tooltip>
+                      ) : null}
+                      {shownAccounts.some((a) => (state.accountRecords[a.id]?.abnormalCount || 0) > 0) ? (
+                        <Popconfirm
+                          title="清零当前列表中所有异常账号的累计异常次数，并移除「🚨异常账号」标签？"
+                          onConfirm={() => IPC.send('flowPoolMarkAbnormal', shownAccounts.map((a) => a.id), 'clear')}
+                        >
+                          <Button size="small">批量清异常</Button>
+                        </Popconfirm>
+                      ) : null}
                       <Popconfirm title={`清除当前列表 ${shownAccounts.length} 个账号上次记住的项目链接（下次运行时自动新建项目）？`} onConfirm={() => IPC.send('flowPoolClearAccountProject', shownAccounts.map((a) => a.id))}>
                         <Button size="small">批量清项目链接</Button>
                       </Popconfirm>

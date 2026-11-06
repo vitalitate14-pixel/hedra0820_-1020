@@ -330,6 +330,7 @@ export type RenderMessage = {
   flowPoolAckAlert(): Promise<void>;
   flowPoolClearAccountProject(accountId: number | number[]): Promise<void>;
   flowPoolClearCooldown(accountId: number | number[]): Promise<void>;
+  flowPoolMarkAbnormal(accountId: number | number[], mode: 'inc' | 'clear'): Promise<{ count: number }>;
   flowPoolOpenPath(path: string): Promise<void>;
   flowPoolReadClipboard(): Promise<{ html: string; text: string }>;
 };

@@ -21,6 +21,7 @@ function toChineseBatchName(idx1Based: number): string {
 }
 
 const MODEL_OPTIONS = [
+  { value: 'omni_1_2_flash', label: 'Omni 1.2 Flash' },
   { value: 'omni_1_1_flash', label: 'Omni 1.1 Flash（默认）' },
   { value: 'veo_3_1_lite', label: 'Veo 3.1 - Lite' },
   { value: 'veo_3_1_fast', label: 'Veo 3.1 - Fast' },

@@ -23,7 +23,7 @@ export function registerMediaProtocol() {
       const u = new URL(request.url);
       const p = decodeURIComponent(u.pathname.replace(/^\/+/, '/'));
       if (VIDEO_RE.test(p) && existsSync(p) && statSync(p).isFile()) {
-        callback({ path: p });
+        callback({ path: p, headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' } });
         return;
       }
     } catch { }

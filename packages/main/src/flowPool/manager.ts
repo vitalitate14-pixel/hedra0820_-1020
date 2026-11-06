@@ -12,7 +12,7 @@ import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAliv
 import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, dismissFlowOnboardingExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, refreshExistingImages, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -149,11 +149,12 @@ export class FlowPoolManager {
         r.status = 'pending';
         r.message = '已标记重新生成（会替换已有视频）';
       }
-      if (!r.uploadName && r.imagePath && existsSync(r.imagePath)) {
+      if (r.imagePath && existsSync(r.imagePath)) {
         try { r.uploadName = r.flippedPath && existsSync(r.flippedPath) ? basename(r.flippedPath) : uploadNameFor(r.imagePath); } catch { }
       }
     }
-    if (this.data.rows.some((r) => !r.imagePath || !existsSync(r.imagePath))) {
+    refreshExistingImages(this.data.rows);
+    if (this.settings.materialDir && this.data.rows.some((r) => !r.imagePath || !existsSync(r.imagePath))) {
       findAssets(this.data.rows, this.settings.materialDir);
       this.save(true);
     }
@@ -304,10 +305,21 @@ export class FlowPoolManager {
   }
 
   findAssets() {
-    const res = findAssets(this.data.rows, this.settings.materialDir);
+    const dir = this.settings.materialDir?.trim() || '';
+    const res = findAssets(this.data.rows, dir);
     this.save();
-    this.log(`🔍 查找素材（不限文件夹）：共扫描 ${res.indexed} 张图片，匹配成功 ${res.found} 行，未找到 ${res.missing} 行`, res.missing ? 'warn' : 'success');
-    return res;
+    this.log(`🔍 查找素材（${dir || '仅刷新已匹配图片'}）：共扫描 ${res.indexed} 张图片，匹配成功 ${res.found} 行，未找到 ${res.missing} 行`, res.missing ? 'warn' : 'success');
+    this.emit();
+    return { ...res, dir };
+  }
+
+  refreshImages() {
+    const updated = refreshExistingImages(this.data.rows);
+    if (updated > 0) {
+      this.save();
+      this.emit();
+    }
+    return { updated };
   }
 
   private refreshGenerated(rows = this.data.rows) {
@@ -427,8 +439,9 @@ export class FlowPoolManager {
     const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
     if (!chrome) throw new Error('没有找到 Chrome，请在「设置」里配置浏览器路径');
 
+    refreshExistingImages(this.data.rows);
     const missingRows = this.data.rows.filter((r) => !r.imagePath || !existsSync(r.imagePath));
-    if (missingRows.length) findAssets(missingRows, s.materialDir);
+    if (missingRows.length && s.materialDir) findAssets(missingRows, s.materialDir);
     for (const r of this.data.rows) if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
     this.refreshGenerated();
     for (const r of this.data.rows) {

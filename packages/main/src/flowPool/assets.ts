@@ -53,30 +53,14 @@ function parseGroupName(g: string): { prefix: string; seg: number | null } {
   return { prefix: s, seg: null };
 }
 
-/** 收集默认搜索根目录：优先用户指定的素材文件夹，其次自动覆盖下载、桌面、文稿、图片及所有外接磁盘（不限制文件夹） */
+/** 仅在用户选定的素材文件夹（及其子文件夹）内搜索图片，不再默认全盘扫描 */
 export function getSearchRoots(preferredDir?: string): string[] {
-  const home = homedir();
   const roots: string[] = [];
-  const add = (p?: string) => {
-    if (!p) return;
-    const trimmed = p.trim();
-    if (trimmed && !roots.includes(trimmed) && existsSync(trimmed)) roots.push(trimmed);
-  };
-  add(preferredDir);
-  add(join(home, 'Downloads'));
-  add(join(home, 'Desktop'));
-  add(join(home, 'Documents'));
-  add(join(home, 'Pictures'));
-  try {
-    for (const ent of readdirSync('/Volumes', { withFileTypes: true })) {
-      if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name) || ent.name === 'Macintosh HD') continue;
-      const full = join('/Volumes', ent.name);
-      try {
-        if (lstatSync(full).isSymbolicLink()) continue;
-        if (statSync(full).isDirectory()) add(full);
-      } catch { }
-    }
-  } catch { }
+  if (!preferredDir) return roots;
+  const trimmed = preferredDir.trim();
+  if (trimmed && existsSync(trimmed)) {
+    roots.push(trimmed);
+  }
   return roots;
 }
 
@@ -157,7 +141,13 @@ export function resolveImage(imageName: string, groupName: string, filesOrPool: 
     return [...arr].sort((a, b) => {
       const diff = score(b) - score(a);
       if (diff !== 0) return diff;
-      try { return statSync(b).mtimeMs - statSync(a).mtimeMs; } catch { return 0; }
+      try {
+        const sb = statSync(b);
+        const sa = statSync(a);
+        return Math.max(sb.mtimeMs, sb.ctimeMs) - Math.max(sa.mtimeMs, sa.ctimeMs);
+      } catch {
+        return 0;
+      }
     })[0];
   };
 
@@ -193,22 +183,57 @@ export function resolveImage(imageName: string, groupName: string, filesOrPool: 
   return null;
 }
 
+/** 校验单行图片元数据：若原图在磁盘上被同名替换/修改，自动清理过期的翻转缓存并更新 uploadName 与 updatedAt */
+export function refreshRowImageMeta(r: FlowRow, forceTimestamp = false): boolean {
+  if (!r.imagePath || !existsSync(r.imagePath)) return false;
+  const expectedFlippedName = uploadNameFor(r.imagePath, 'F');
+  if (r.flippedPath) {
+    if (!existsSync(r.flippedPath) || basename(r.flippedPath) !== expectedFlippedName) {
+      r.flippedPath = undefined;
+    }
+  }
+  const nextUpload = r.flippedPath ? basename(r.flippedPath) : uploadNameFor(r.imagePath);
+  const changed = r.uploadName !== nextUpload;
+  if (changed || forceTimestamp) {
+    r.uploadName = nextUpload;
+    r.updatedAt = Date.now();
+  }
+  return changed;
+}
+
+/** 批量检查已匹配图片是否在磁盘上被同名替换，若有更新则刷新 uploadName 和 updatedAt */
+export function refreshExistingImages(rows: FlowRow[]): number {
+  let updated = 0;
+  for (const r of rows) {
+    if (refreshRowImageMeta(r, false)) updated++;
+  }
+  return updated;
+}
+
 export function findAssets(rows: FlowRow[], materialDir?: string) {
   const files = indexImages(materialDir);
   const pool = buildImagePool(files, materialDir);
   let found = 0;
   let missing = 0;
+  const stamp = Date.now();
   for (const r of rows) {
     const p = resolveImage(r.imageName, r.groupName, pool);
     if (p) {
+      if (r.imagePath !== p) {
+        r.flippedPath = undefined;
+      }
       r.imagePath = p;
-      r.uploadName = r.flippedPath && existsSync(r.flippedPath) ? basename(r.flippedPath) : uploadNameFor(p);
+      refreshRowImageMeta(r, true);
+      r.updatedAt = stamp;
       found++;
     } else if (r.imagePath && existsSync(r.imagePath)) {
-      // 保留之前已经匹配成功的路径，不因切换文件夹而清空
+      // 保留之前已经匹配成功的路径，但重新校验磁盘文件变化并强制刷新缩略图版本
+      refreshRowImageMeta(r, true);
+      r.updatedAt = stamp;
       found++;
     } else {
       r.imagePath = undefined;
+      r.flippedPath = undefined;
       missing++;
     }
   }
@@ -487,10 +512,13 @@ export function moveToOutput(src: string, outputDir: string, groupName: string, 
  * Flow 的资源面板会把长名字截断显示，短名字不会被截断，而且同一张图永远是同一个名字、不同图绝不重名。
  * suffix 用来区分翻转图（F）。
  */
-/** 计算某张原图对应的上传短名字（不复制文件） */
+/** 计算某张原图对应的上传短名字（不复制文件），包含文件大小、修改时间、状态变更时间及 inode，确保同名替换后必然生成新名字 */
 export function uploadNameFor(src: string, suffix = ''): string {
   let key = src;
-  try { const st = statSync(src); key = `${src}|${st.size}|${st.mtimeMs}`; } catch { }
+  try {
+    const st = statSync(src);
+    key = `${src}|${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.ino}`;
+  } catch { }
   const hash = createHash('sha1').update(key).digest('hex').slice(0, 8);
   const ext = (extname(src) || '.jpg').toLowerCase();
   return `HF${hash}${suffix}${ext}`;

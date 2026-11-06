@@ -318,7 +318,8 @@ export type RenderMessage = {
   flowPoolSetReplaceOld(ids: string[], value: boolean): Promise<void>;
   flowPoolSetRows(rows: Array<{ imageName: string; groupName: string; prompt: string }>, mode: 'replace' | 'append'): Promise<{ added: number; total: number }>;
   flowPoolDeleteRows(ids: string[]): Promise<void>;
-  flowPoolFindAssets(): Promise<{ found: number; missing: number; indexed: number }>;
+  flowPoolFindAssets(pickFolder?: boolean): Promise<{ found: number; missing: number; indexed: number; canceled?: boolean; dir?: string }>;
+  flowPoolRefreshImages(): Promise<{ updated: number }>;
   flowPoolCheckGenerated(): Promise<{ generated: number }>;
   flowPoolResetRows(ids: string[] | null, onlyFailed: boolean): Promise<{ reset: number }>;
   flowPoolFlipRows(ids: string[], flip: boolean, rerun: boolean): Promise<{ count: number }>;

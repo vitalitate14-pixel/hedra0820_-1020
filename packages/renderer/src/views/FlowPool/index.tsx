@@ -178,10 +178,24 @@ export default function FlowPool() {
   useEffect(() => {
     refresh();
     loadAccounts();
-    const off1 = IPC.on('flowPoolStateChange', (s) => setState(s));
+    const off1 = IPC.on('flowPoolStateChange', (s) => {
+      setState(s);
+      if (s?.settings?.materialDir) {
+        setLocalSettings((prev) => (prev ? { ...prev, materialDir: s.settings.materialDir } : prev));
+      }
+    });
     const off2 = IPC.on('accountDataChange', () => loadAccounts());
     const off3 = IPC.on('accountMetaChange', () => loadAccounts());
-    return () => { off1(); off2(); off3(); };
+    const onWinFocus = () => {
+      IPC.send('flowPoolRefreshImages').catch(() => { });
+    };
+    window.addEventListener('focus', onWinFocus);
+    return () => {
+      off1();
+      off2();
+      off3();
+      window.removeEventListener('focus', onWinFocus);
+    };
   }, [refresh, loadAccounts]);
 
   useAlarmSound(!!state?.alert);
@@ -231,7 +245,8 @@ export default function FlowPool() {
     try {
       await flushSettings();
       const r = await fn();
-      if (okMsg) message.success(typeof okMsg === 'function' ? okMsg(r) : okMsg);
+      const msg = typeof okMsg === 'function' ? okMsg(r) : okMsg;
+      if (msg) message.success(msg);
       return r;
     } catch {
       return null;
@@ -1005,7 +1020,7 @@ export default function FlowPool() {
       title: '图片名字', dataIndex: 'imageName', width: 290,
       render: (v: string, r: FlowRow) => (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        {r.imagePath ? <ImageThumb path={r.flippedPath || r.imagePath} /> : <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />}
+        {r.imagePath ? <ImageThumb key={`${r.flippedPath || r.imagePath}|${r.uploadName || ''}|${r.updatedAt || 0}`} path={r.flippedPath || r.imagePath} version={`${r.uploadName || ''}_${r.updatedAt || 0}`} /> : <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />}
         <div style={{ minWidth: 0 }}>
         <Space size={4}>
           {r.imagePath
@@ -1391,8 +1406,8 @@ export default function FlowPool() {
         <Row gutter={[12, 8]}>
           <Col span={12}>
             <Space.Compact style={{ width: '100%' }}>
-              <Input addonBefore="素材文件夹" value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="可选（默认不限文件夹，自动全盘查找下载/桌面/外接硬盘）" />
-              <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) patchSettings({ materialDir: p }); }}>选择</Button>
+              <Input addonBefore="素材文件夹" value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="请选择素材所在的文件夹（仅在该文件夹及其子文件夹内查找，不再默认全盘扫描）" />
+              <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) setLocalSettings((prev) => ({ ...(prev || state!.settings), materialDir: p })); }}>选择</Button>
               <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>📂 打开</Button>
             </Space.Compact>
           </Col>
@@ -1491,7 +1506,10 @@ export default function FlowPool() {
                     <Button type="primary" onClick={pasteFromClipboard}>📋 粘贴表格</Button>
                     <Text type="secondary">（也可以直接在本页按 ⌘V；格式和 AI 创作工具包「图＋词交付表格」一样）</Text>
                     <Divider type="vertical" />
-                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets'), (r) => `查找完成：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>🔍 查找素材</Button>
+                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', true), (r) => r.canceled ? '' : `查找完成（${r.dir || '选定目录'}）：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>🔍 选择文件夹查找素材</Button>
+                    <Tooltip title={settings.materialDir ? `重新扫描「${settings.materialDir}」并刷新全部图片缩略图（同名替换图片后点此立即更新）` : '尚未选择素材文件夹，点击将弹出文件夹选择'}>
+                      <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', false), (r) => r.canceled ? '' : `刷新完成：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>🔄 刷新素材/缩略图</Button>
+                    </Tooltip>
                     <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'), (r) => `检测完成：已存在 ${r.generated} 个成片`)}>📁 检测已生成</Button>
                     <Button onClick={() => run(() => IPC.send('flowPoolResetRows', null, true), (r) => `已把 ${r.reset} 行失败任务重新加入队列`)}>🔁 只重跑失败</Button>
                     <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false), (r) => `已标记 ${r.reset} 行重新生成`)}>重跑选中</Button>

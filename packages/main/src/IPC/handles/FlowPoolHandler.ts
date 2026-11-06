@@ -6,12 +6,17 @@ import { flowPoolManager } from '@main/flowPool/manager';
 
 /** Flow 批量（浏览器轮换池）IPC —— 只新增，不改动原有任何消息 */
 export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
-  IPC.on('flowPoolGetState', async () => flowPoolManager.getState());
+  IPC.on('flowPoolGetState', async () => {
+    flowPoolManager.refreshImages();
+    return flowPoolManager.getState();
+  });
   IPC.on('flowPoolUpdateSettings', async (patch) => flowPoolManager.updateSettings(patch || {}));
   IPC.on('flowPoolPickFolder', async (kind) => {
+    const curDir = kind === 'material' ? flowPoolManager.getState().settings.materialDir : flowPoolManager.getState().settings.outputDir;
     const res = await dialog.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
-      title: kind === 'material' ? '选择素材文件夹（会搜索全部子文件夹）' : '选择视频保存文件夹',
+      defaultPath: curDir && existsSync(curDir) ? curDir : undefined,
+      title: kind === 'material' ? '选择素材文件夹（会搜索该文件夹及其全部子文件夹）' : '选择视频保存文件夹',
     });
     if (res.canceled || !res.filePaths.length) return null;
     const p = res.filePaths[0];
@@ -37,7 +42,23 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolSetReplaceOld', async (ids, value) => flowPoolManager.setReplaceOld(Array.isArray(ids) ? ids : [], value !== false));
   IPC.on('flowPoolSetRows', async (rows, mode) => flowPoolManager.setRows(Array.isArray(rows) ? rows : [], mode === 'append' ? 'append' : 'replace'));
   IPC.on('flowPoolDeleteRows', async (ids) => flowPoolManager.deleteRows(Array.isArray(ids) ? ids : []));
-  IPC.on('flowPoolFindAssets', async () => flowPoolManager.findAssets());
+  IPC.on('flowPoolFindAssets', async (pickFolder) => {
+    const curDir = flowPoolManager.getState().settings.materialDir?.trim() || '';
+    if (pickFolder || !curDir || !existsSync(curDir)) {
+      const res = await dialog.showOpenDialog({
+        properties: ['openDirectory', 'createDirectory'],
+        defaultPath: curDir && existsSync(curDir) ? curDir : undefined,
+        title: '选择素材文件夹（仅在该文件夹及其子文件夹内查找）',
+      });
+      if (res.canceled || !res.filePaths.length) {
+        return { found: 0, missing: 0, indexed: 0, canceled: true, dir: curDir };
+      }
+      const p = res.filePaths[0];
+      flowPoolManager.updateSettings({ materialDir: p });
+    }
+    return flowPoolManager.findAssets();
+  });
+  IPC.on('flowPoolRefreshImages', async () => flowPoolManager.refreshImages());
   IPC.on('flowPoolCheckGenerated', async () => flowPoolManager.checkGenerated());
   IPC.on('flowPoolResetRows', async (ids, onlyFailed) => flowPoolManager.resetRows(ids, !!onlyFailed));
   IPC.on('flowPoolFlipRows', async (ids, flip, rerun) => flowPoolManager.flipRows(Array.isArray(ids) ? ids : [], flip !== false, !!rerun));

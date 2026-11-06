@@ -2,10 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Dropdown, Popover, message } from 'antd';
 import { IPC } from '@renderer/IPC';
 
-/** 本地视频 → hedra-media:// 地址（主进程 mediaProtocol 提供） */
-export function mediaUrl(p: string, mtime?: number) {
+/** 本地视频/图片 → hedra-media:// 地址（主进程 mediaProtocol 提供，支持 version/mtime 破除浏览器缓存） */
+export function mediaUrl(p: string, mtime?: number | string) {
   const enc = p.split('/').map(encodeURIComponent).join('/');
-  return `hedra-media://local${enc.startsWith('/') ? '' : '/'}${enc}${mtime ? `?v=${mtime}` : ''}`;
+  return `hedra-media://local${enc.startsWith('/') ? '' : '/'}${enc}${mtime !== undefined && mtime !== '' ? `?v=${encodeURIComponent(String(mtime))}` : ''}`;
 }
 
 function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; size: 'large' | 'original'; sound: boolean }) {
@@ -112,9 +112,9 @@ export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: st
   );
 }
 
-/** 原始素材图缩略图，鼠标悬浮显示大图 */
-export function ImageThumb({ path }: { path: string }) {
-  const src = mediaUrl(path);
+/** 原始素材图缩略图，鼠标悬浮显示大图（带 version 防止同名替换图片后使用旧缓存） */
+export function ImageThumb({ path, version }: { path: string; version?: string | number }) {
+  const src = mediaUrl(path, version);
   const h = Math.floor(window.innerHeight * 0.78);
   const w = Math.round(h * (9 / 16));
   return (

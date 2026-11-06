@@ -515,23 +515,46 @@ export default function FlowPool() {
     return c;
   }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, settings?.costPerTask, todayStr]);
 
+  const getAccountViewFlags = useCallback((a: AccountItem) => {
+    const isSelected = selectedIdSet.has(a.id);
+    const slot = state?.slots.find((s) => s.accountId === a.id);
+    const st = state?.accountStates?.[a.id];
+    const rec = state?.accountRecords?.[a.id];
+    const pts = getAccountPoints(a);
+    const cost = Math.max(10, settings?.costPerTask || 12);
+    const abn = rec?.abnormalRelieved ? 0 : (rec?.abnormalCount || 0);
+    const { refreshedSinceUse, inCooldown } = getResetStatus(a);
+
+    const isRunningNow = !!slot || st?.state === 'active';
+    const isExhaustedNow = !refreshedSinceUse && (
+      st?.state === 'exhausted' ||
+      (pts != null && pts < cost) ||
+      (inCooldown && abn === 0)
+    );
+    const isProblemNow = abn > 0 || st?.state === 'error' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
+    const isWaitingNow = !isRunningNow && !isExhaustedNow && !isProblemNow && (!st || st.state === 'queued');
+
+    return {
+      isSelected,
+      isRunningNow: (isSelected || !!slot) && isRunningNow,
+      isWaitingNow: isSelected && isWaitingNow,
+      isExhaustedNow: isSelected && isExhaustedNow,
+      isProblemNow: isSelected && isProblemNow,
+    };
+  }, [selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, getAccountPoints, settings?.costPerTask, getResetStatus]);
+
   const accountStats = useMemo(() => {
-    let selected = 0, active = 0, unusedToday = 0, finished = 0, problem = 0;
+    let selected = 0, waiting = 0, active = 0, exhausted = 0, problem = 0;
     for (const a of groupFilteredAccounts) {
-      if (selectedIdSet.has(a.id)) selected++;
-      const slot = state?.slots.find((s) => s.accountId === a.id);
-      const st = state?.accountStates?.[a.id];
-      const rec = state?.accountRecords?.[a.id];
-      const abn = rec?.abnormalRelieved ? 0 : (rec?.abnormalCount || 0);
-      const { refreshedSinceUse, inCooldown } = getResetStatus(a);
-      if (slot || st?.state === 'active') active++;
-      if (!isUsedToday(a.id)) unusedToday++;
-      if (st?.state === 'finished') finished++;
-      const stillExhaustedOrCooldown = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted');
-      if (abn > 0 || st?.state === 'error' || stillExhaustedOrCooldown || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0) problem++;
+      const f = getAccountViewFlags(a);
+      if (f.isSelected) selected++;
+      if (f.isWaitingNow) waiting++;
+      if (f.isRunningNow) active++;
+      if (f.isExhaustedNow) exhausted++;
+      if (f.isProblemNow) problem++;
     }
-    return { total: groupFilteredAccounts.length, selected, active, unusedToday, finished, problem };
-  }, [groupFilteredAccounts, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, isUsedToday, getResetStatus]);
+    return { total: groupFilteredAccounts.length, selected, waiting, active, exhausted, problem };
+  }, [groupFilteredAccounts, getAccountViewFlags]);
 
   // 2) 再按子标签、时间、积分、产出、异常次数、顶部快捷视图 + 搜索词过滤，并支持快捷排序 & 运行中账号置顶
   const shownAccounts = useMemo(() => {
@@ -624,18 +647,13 @@ export default function FlowPool() {
         }
       }
 
-      const slot = state?.slots.find((s) => s.accountId === a.id);
-      const st = state?.accountStates?.[a.id];
-      const rec = state?.accountRecords?.[a.id];
-      const abn = rec?.abnormalRelieved ? 0 : (rec?.abnormalCount || 0);
-      const { refreshedSinceUse, inCooldown } = getResetStatus(a);
-      const stillExhaustedOrCooldown = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted');
+      const vf = getAccountViewFlags(a);
       switch (accountView) {
-        case 'selected': return selectedIdSet.has(a.id);
-        case 'active': return !!slot || st?.state === 'active' || st?.state === 'queued';
-        case 'unused': return !isUsedToday(a.id);
-        case 'finished': return st?.state === 'finished';
-        case 'problem': return abn > 0 || st?.state === 'error' || stillExhaustedOrCooldown || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
+        case 'selected': return vf.isSelected;
+        case 'waiting': return vf.isWaitingNow;
+        case 'active': return vf.isRunningNow;
+        case 'exhausted': return vf.isExhaustedNow;
+        case 'problem': return vf.isProblemNow;
         default: return true;
       }
     });
@@ -666,7 +684,7 @@ export default function FlowPool() {
       });
     }
     return list;
-  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, abnormalFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus]);
+  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, abnormalFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, getAccountViewFlags]);
 
   const hasExtraFilter = subTagsInclude.length > 0 || subTagsExclude.length > 0 || timeFilter !== 'all' || pointsFilter !== 'all' || outputFilter !== 'all' || abnormalFilter !== 'all' || sortBy !== 'default' || accountView !== 'all' || !!search.trim();
   const resetExtraFilters = () => {
@@ -1504,12 +1522,12 @@ export default function FlowPool() {
                         value={accountView}
                         onChange={(v) => { setAccountView(String(v)); setAccountPage(1); }}
                         options={[
-                          { label: `全部参与 ${accountStats.total}`, value: 'all' },
-                          { label: `已勾选 ${accountStats.selected}`, value: 'selected' },
-                          { label: `运行/排队 ${accountStats.active}`, value: 'active' },
-                          { label: `今日未用 ${accountStats.unusedToday}`, value: 'unused' },
-                          { label: `已完成 ${accountStats.finished}`, value: 'finished' },
-                          { label: `异常/耗尽 ${accountStats.problem}`, value: 'problem' },
+                          { label: `所选组全部 ${accountStats.total}`, value: 'all' },
+                          { label: `本批勾选所有 ${accountStats.selected}`, value: 'selected' },
+                          { label: `本批勾选等待中 ${accountStats.waiting}`, value: 'waiting' },
+                          { label: `本批勾选进行中 ${accountStats.active}`, value: 'active' },
+                          { label: `本批勾选已耗尽 ${accountStats.exhausted}`, value: 'exhausted' },
+                          { label: `本批勾选有问题 ${accountStats.problem}`, value: 'problem' },
                         ]}
                       />
                       <Input.Search allowClear placeholder="搜索邮箱/标签/备注" style={{ width: 190 }} value={search} onSearch={(v) => { setSearch(v); setAccountPage(1); }} onChange={(e) => { setSearch(e.target.value); setAccountPage(1); }} />

@@ -58,7 +58,7 @@ export function parseHtmlTable(html: string): string[][] {
       if (sv) {
         try {
           const parsed = JSON.parse(sv);
-          if (parsed && parsed['2'] != null) { cells.push(String(parsed['2']).replace(/\r\n?/g, '\n')); return; }
+          if (parsed && parsed['2'] != null) { cells.push(String(parsed['2']).replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim()); return; }
         } catch { }
       }
       const formula = td.getAttribute('data-sheets-formula');
@@ -82,7 +82,7 @@ export function clipboardToGrid(html: string, text: string): string[][] {
 }
 
 function cleanImageName(raw: string) {
-  const v = String(raw || '').trim();
+  const v = String(raw || '').replace(/[\r\n]+/g, '').trim();
   if (!v || IMAGE_FORMULA_RE.test(v)) return '';
   return v.replace(/\\/g, '/').split('/').pop()!.trim();
 }
@@ -195,7 +195,10 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
     }
 
     imageName = cleanImageName(imageName || imageCol);
+    groupName = groupName.replace(/[\r\n]+/g, '').trim();
     if (!prompt && segment) prompt = segment;
+    prompt = prompt.replace(/\r\n?/g, '\n').replace(/^[\s\n]+|[\s\n]+$/g, '');
+    if (!imageName && !groupName && !prompt) continue;
     out.push({ imageName, groupName, prompt });
   }
 

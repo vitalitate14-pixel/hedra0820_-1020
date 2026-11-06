@@ -670,24 +670,37 @@ export class FlowPoolManager {
     this.emit();
   }
 
-  /** 标记（或清除）账号的「异常账号」累计次数，并同步到全局账号标签 */
-  markAbnormal(accountId: number | number[], mode: 'inc' | 'clear' = 'inc', debounceMs = 0): { count: number } {
+  /** 标记（或清除）账号的「异常账号」累计次数（同一自然日内不论触发或标记多少次只记 1 次），并同步到全局账号标签 */
+  markAbnormal(accountId: number | number[], mode: 'inc' | 'clear' = 'inc', _debounceMs = 0): { count: number; alreadyToday?: boolean } {
     const ids = Array.isArray(accountId) ? accountId : [accountId];
     let updated = 0;
+    let anyAlreadyToday = false;
+    const tk = todayKey();
     const metaMap = getAccountMeta(ids.map(Number));
     for (const rawId of ids) {
       const numId = Number(rawId);
       if (!Number.isFinite(numId)) continue;
       const rec = this.record(numId);
       if (mode === 'inc') {
-        if (debounceMs > 0 && rec.lastAbnormalAt && now() - rec.lastAbnormalAt < debounceMs) continue;
-        rec.abnormalCount = (rec.abnormalCount || 0) + 1;
-        rec.lastAbnormalAt = now();
+        const sameDay =
+          (rec.lastAbnormalDay === tk || (rec.lastAbnormalAt != null && todayKey(rec.lastAbnormalAt) === tk)) &&
+          (rec.abnormalCount || 0) > 0;
+        if (sameDay) {
+          anyAlreadyToday = true;
+          rec.lastAbnormalAt = now();
+          rec.lastAbnormalDay = tk;
+        } else {
+          rec.abnormalCount = (rec.abnormalCount || 0) + 1;
+          rec.lastAbnormalAt = now();
+          rec.lastAbnormalDay = tk;
+          updated++;
+        }
       } else {
         rec.abnormalCount = 0;
         rec.lastAbnormalAt = undefined;
+        rec.lastAbnormalDay = undefined;
+        updated++;
       }
-      updated++;
       // 同步全局标签「🚨异常账号」到 metaStore，方便在账号管理和池内标签中直接筛选/排除
       try {
         const curTags = Array.isArray(metaMap[numId]?.tags) ? metaMap[numId].tags : [];
@@ -701,7 +714,7 @@ export class FlowPoolManager {
     }
     this.save();
     this.emit();
-    return { count: updated };
+    return { count: updated, alreadyToday: anyAlreadyToday };
   }
 
   // ───────────────────────────── 行状态
@@ -1057,10 +1070,11 @@ export class FlowPoolManager {
       return;
     }
     if (accountId != null) {
-      // 自动触发时 45 秒内防抖，避免同一次拦截重复 +1
-      this.markAbnormal(accountId, 'inc', msg?.manual_mark ? 0 : 45_000);
+      // 同一自然日内不论报多少次都只记录 1 次
+      const res = this.markAbnormal(accountId, 'inc');
       const cnt = this.record(accountId).abnormalCount || 1;
-      this.log(`🚨 ${email || `#${accountId}`} ${message}（已累计标记为【🚨异常账号】×${cnt}）`, 'warn');
+      const note = res.alreadyToday ? `今日已记过 1 次，本号累计 ×${cnt}` : `今日首次记录，本号累计 ×${cnt}`;
+      this.log(`🚨 ${email || `#${accountId}`} ${message}（【🚨异常账号】${note}）`, 'warn');
     }
     if (!slot) return;
     slot.lastProgressAt = now() + 190_000;

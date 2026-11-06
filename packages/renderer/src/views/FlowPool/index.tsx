@@ -729,7 +729,7 @@ export default function FlowPool() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
             <Tooltip title={a.note ? `${v}\n备注：${a.note}` : v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
             {abn > 0 ? (
-              <Tooltip title={`累计触发安全限制（异常活动）${abn} 次${lastAbnStr ? `\n最近一次：${lastAbnStr}` : ''}\n点击筛选异常账号`}>
+              <Tooltip title={`累计触发安全限制（异常活动）${abn} 次（当天无论报多少次只记 1 次，跨天累计）${lastAbnStr ? `\n最近一次：${lastAbnStr}` : ''}\n点击筛选异常账号`}>
                 <Tag
                   color="error"
                   style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
@@ -911,7 +911,7 @@ export default function FlowPool() {
                 </Popconfirm>
               </>
             ) : null}
-            <Tooltip title={`手动记一次异常拦截 (+1 → ×${abn + 1})，并同步贴上「🚨异常账号」标签`}>
+            <Tooltip title="记一次今日异常（当天无论触发或标记多少次只记 1 次，跨天累计），并同步贴上「🚨异常账号」标签">
               <Button size="small" danger={abn > 0} onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'inc')}>+异常</Button>
             </Tooltip>
             {abn > 0 ? (

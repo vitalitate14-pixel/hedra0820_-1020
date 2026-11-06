@@ -122,10 +122,12 @@ export interface FlowAccountRecord {
   lastUsedAt?: number;
   /** 每日更新点数的时间（24h 制 HH:mm，如 "16:25"） */
   pointsResetTime?: string;
-  /** 累计触发「异常活动」安全拦截的次数 */
+  /** 累计触发「异常活动」安全拦截的次数（同一自然日内不论报多少次只记 1 次） */
   abnormalCount?: number;
   /** 最近一次触发「异常活动」安全拦截的时间 */
   lastAbnormalAt?: number;
+  /** 最近一次计入异常次数的日期（YYYY-MM-DD，用于当天去重只记 1 次） */
+  lastAbnormalDay?: string;
 }
 
 export type FlowSlotPhase =

@@ -97,15 +97,15 @@ export function toChineseFlowUrl(url?: string): string {
   return 'https://flow.google.com/?hl=zh-CN';
 }
 
-/** 自动关闭 Flow 页面上的更新宣传/欢迎引导弹窗（如「Introducing Omni 1.2!」的「开始使用 / Get started」按钮） */
+/** 自动关闭 Flow 页面上的更新宣传/欢迎引导弹窗及图片使用权确认框（如「Introducing Omni 1.2!」的「开始使用 / Get started」或「此图片的使用权」的「我同意 / I agree」按钮） */
 export const dismissFlowOnboardingExpression = `(() => {
   const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')).filter(visible);
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .mat-mdc-dialog-container, .cdk-overlay-pane')).filter(visible);
   for (const dlg of dialogs) {
     const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(visible);
     const btn = btns.find(b => {
-      const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();
-      return /^(开始使用|開始使用|立即体验|立即體驗|知道了|我明白了|继续|繼續|Get started|Got it|Try it out|Dismiss)$/i.test(t);
+      const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      return /^(我同意|同意|我接受|接受|开始使用|開始使用|立即体验|立即體驗|知道了|我明白了|继续|繼續|I\\s*agree|Agree|Accept|Get started|Got it|Try it out|Dismiss)$/i.test(t);
     });
     if (btn) { btn.click(); return 'dismissed'; }
   }

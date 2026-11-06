@@ -390,11 +390,12 @@ export default function FlowPool() {
     const now = Date.now();
     const H = 3600 * 1000;
     const maxV = settings?.maxPerAccount || 4;
+    const cost = Math.max(10, settings?.costPerTask || 12);
     const c = {
       out_6h: 0, out_12h: 0, out_24h: 0, out_48h: 0, never: 0,
       in_6h: 0, in_12h: 0, in_24h: 0,
       gt_50: 0, ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
-      today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
+      usable_now: 0, today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
       abn_0: 0, abn_1: 0, abn_2: 0, abn_3: 0,
     };
     for (const a of groupFilteredAccounts) {
@@ -424,6 +425,8 @@ export default function FlowPool() {
 
       const td = getAccountTodayCount(a);
       const tot = getAccountTotalCount(a);
+      const canUseNow = refreshedSinceUse || (pts != null ? pts >= cost : (!isExh && td < maxV));
+      if (canUseNow) c.usable_now++;
       if (td === 0) c.today_0++;
       else if (td < maxV) c.today_partial++;
       if (td >= maxV) c.today_full++;
@@ -437,7 +440,7 @@ export default function FlowPool() {
       if (abn >= 3) c.abn_3++;
     }
     return c;
-  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount]);
+  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, settings?.costPerTask]);
 
   const accountStats = useMemo(() => {
     let selected = 0, active = 0, unusedToday = 0, finished = 0, problem = 0;
@@ -514,7 +517,15 @@ export default function FlowPool() {
       if (outputFilter !== 'all') {
         const td = getAccountTodayCount(a);
         const tot = getAccountTotalCount(a);
+        const pts = getAccountPoints(a);
+        const st = state?.accountStates?.[a.id];
+        const rec = state?.accountRecords?.[a.id];
+        const { refreshedSinceUse } = getResetStatus(a);
+        const cost = Math.max(10, settings?.costPerTask || 12);
+        const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
+        const canUseNow = refreshedSinceUse || (pts != null ? pts >= cost : (!isExh && td < maxV));
         switch (outputFilter) {
+          case 'usable_now': if (!canUseNow) return false; break;
           case 'today_0': if (td !== 0) return false; break;
           case 'today_partial': if (td <= 0 || td >= maxV) return false; break;
           case 'today_full': if (td < maxV) return false; break;
@@ -1294,11 +1305,12 @@ export default function FlowPool() {
                       />
                       <Select
                         size="small"
-                        style={{ width: 205 }}
+                        style={{ width: 215 }}
                         value={outputFilter}
                         onChange={(v) => { setOutputFilter(v); setAccountPage(1); }}
                         options={[
                           { value: 'all', label: `🎬 全部产出状态 (${groupFilteredAccounts.length})` },
+                          { value: 'usable_now', label: `✅ 当前可继续使用 (${filterCounts.usable_now})` },
                           { value: 'today_0', label: `🌱 今日 0 产 (${filterCounts.today_0})` },
                           { value: 'today_partial', label: `⏳ 今日已产未满 (${filterCounts.today_partial})` },
                           { value: 'today_full', label: `🏁 今日已满上限 (${filterCounts.today_full})` },

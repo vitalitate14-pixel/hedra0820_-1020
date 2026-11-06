@@ -393,7 +393,7 @@ export default function FlowPool() {
     const c = {
       out_6h: 0, out_12h: 0, out_24h: 0, out_48h: 0, never: 0,
       in_6h: 0, in_12h: 0, in_24h: 0,
-      ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
+      gt_50: 0, ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
       today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
       abn_0: 0, abn_1: 0, abn_2: 0, abn_3: 0,
     };
@@ -416,6 +416,7 @@ export default function FlowPool() {
       const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
       if (refreshedSinceUse) c.reset_ready++;
       if (pts == null && !isExh) c.unknown++;
+      if (pts != null && pts > 50) c.gt_50++;
       if (pts != null && pts >= 50) c.ge_50++;
       if (pts != null && pts >= 20) c.ge_20++;
       if (pts != null && pts > 0) c.gt_0++;
@@ -500,6 +501,7 @@ export default function FlowPool() {
         const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
         switch (pointsFilter) {
           case 'reset_ready': if (!refreshedSinceUse) return false; break;
+          case 'gt_50': if (pts == null || pts <= 50) return false; break;
           case 'ge_50': if (pts == null || pts < 50) return false; break;
           case 'ge_20': if (pts == null || pts < 20) return false; break;
           case 'gt_0': if (pts == null || pts <= 0) return false; break;
@@ -808,16 +810,28 @@ export default function FlowPool() {
       },
     },
     {
-      title: '积分', width: 70,
+      title: '积分', width: 115,
       render: (_: any, a: AccountItem) => {
         const slot = slotOf(a.id);
         const st = state.accountStates[a.id];
         const v = slot ? slot.points : (st?.points ?? state.accountRecords[a.id]?.lastPoints);
-        return v == null ? <Text type="secondary">-</Text> : v;
+        const { resetTime, refreshedSinceUse } = getResetStatus(a);
+        if (v == null) return <Text type="secondary">-</Text>;
+        if (refreshedSinceUse && v < 50) {
+          return (
+            <Tooltip title={`上次用完剩余 ${v} 分，但已跨过 ${resetTime} 更新时间，积分已重置刷新！`}>
+              <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新 (原{v})</Tag>
+            </Tooltip>
+          );
+        }
+        if (v > 50) {
+          return <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>💎 {v}</Tag>;
+        }
+        return v;
       },
     },
     {
-      title: '每日更新点数时间', width: 150,
+      title: '每日更新点数时间', width: 155,
       render: (_: any, a: AccountItem) => {
         const { resetTime, refreshedSinceUse } = getResetStatus(a);
         if (!resetTime) {
@@ -830,7 +844,7 @@ export default function FlowPool() {
         return (
           <Tooltip title={refreshedSinceUse ? `每天 ${resetTime} 更新点数；自上次使用后已跨过更新时间，点数已刷新！` : `每天 ${resetTime}（24小时制）自动更新点数`}>
             {refreshedSinceUse
-              ? <Tag color="green" style={{ margin: 0 }}>{resetTime} · 已刷新</Tag>
+              ? <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 {resetTime} · 已刷新</Tag>
               : <Tag style={{ margin: 0 }}>{resetTime}</Tag>}
           </Tooltip>
         );
@@ -1270,6 +1284,7 @@ export default function FlowPool() {
                         options={[
                           { value: 'all', label: `💎 全部剩余积分 (${groupFilteredAccounts.length})` },
                           { value: 'reset_ready', label: `🔄 已过更新时间·已刷新 (${filterCounts.reset_ready})` },
+                          { value: 'gt_50', label: `🌟 > 50 分高额号 (${filterCounts.gt_50})` },
                           { value: 'ge_50', label: `💎 ≥ 50 分 (${filterCounts.ge_50})` },
                           { value: 'ge_20', label: `💎 ≥ 20 分充足 (${filterCounts.ge_20})` },
                           { value: 'gt_0', label: `✅ > 0 分可用 (${filterCounts.gt_0})` },

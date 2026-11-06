@@ -672,6 +672,27 @@ export class FlowPoolManager {
     this.emit();
   }
 
+  /** 将账号当前的异常状态同步到全局账号标签（🚨异常账号 / 🟢异常暂时缓解） */
+  private syncAbnormalMetaTag(numId: number, rec: FlowAccountRecord, baseTags?: string[]) {
+    try {
+      const curTags = Array.isArray(baseTags)
+        ? baseTags
+        : (Array.isArray(getAccountMeta([numId])[numId]?.tags) ? getAccountMeta([numId])[numId].tags : []);
+      const cleaned = curTags.filter(
+        (t) => t !== '异常账号' && t !== '🚨异常账号' && t !== '🟢异常暂时缓解' && !/^🚨异常×\d+$/.test(t),
+      );
+      if ((rec.abnormalCount || 0) > 0) {
+        if (rec.abnormalRelieved) {
+          cleaned.push('🟢异常暂时缓解');
+        } else {
+          cleaned.push('🚨异常账号');
+        }
+      }
+      setAccountMeta(numId, { tags: cleaned });
+      try { IPC.send('accountMetaChange', numId); } catch { }
+    } catch { }
+  }
+
   /** 标记（或清除）账号的「异常账号」累计次数（同一自然日内不论触发或标记多少次只记 1 次），并同步到全局账号标签 */
   markAbnormal(accountId: number | number[], mode: 'inc' | 'clear' = 'inc', _debounceMs = 0): { count: number; alreadyToday?: boolean } {
     const ids = Array.isArray(accountId) ? accountId : [accountId];
@@ -687,6 +708,8 @@ export class FlowPoolManager {
         const sameDay =
           (rec.lastAbnormalDay === tk || (rec.lastAbnormalAt != null && todayKey(rec.lastAbnormalAt) === tk)) &&
           (rec.abnormalCount || 0) > 0;
+        rec.abnormalRelieved = false;
+        rec.abnormalRelievedAt = undefined;
         if (sameDay) {
           anyAlreadyToday = true;
           rec.lastAbnormalAt = now();
@@ -701,18 +724,11 @@ export class FlowPoolManager {
         rec.abnormalCount = 0;
         rec.lastAbnormalAt = undefined;
         rec.lastAbnormalDay = undefined;
+        rec.abnormalRelieved = undefined;
+        rec.abnormalRelievedAt = undefined;
         updated++;
       }
-      // 同步全局标签「🚨异常账号」到 metaStore，方便在账号管理和池内标签中直接筛选/排除
-      try {
-        const curTags = Array.isArray(metaMap[numId]?.tags) ? metaMap[numId].tags : [];
-        const cleaned = curTags.filter((t) => t !== '异常账号' && t !== '🚨异常账号' && !/^🚨异常×\d+$/.test(t));
-        if ((rec.abnormalCount || 0) > 0) {
-          cleaned.push('🚨异常账号');
-        }
-        setAccountMeta(numId, { tags: cleaned });
-        try { IPC.send('accountMetaChange', numId); } catch { }
-      } catch { }
+      this.syncAbnormalMetaTag(numId, rec, metaMap[numId]?.tags);
     }
     this.save();
     this.emit();
@@ -1040,6 +1056,14 @@ export class FlowPoolManager {
       if (rec.dayKey !== tk) { rec.dayKey = tk; rec.dayGenerated = 0; }
       rec.dayGenerated = (rec.dayGenerated || 0) + 1;
       rec.lastUsedAt = now();
+      // 如果该账号之前有异常记录（非今天触发），且今天正常生成了视频而未触发异常，则自动转为「🟢异常暂时缓解」
+      const isAbnToday = rec.lastAbnormalDay === tk || (rec.lastAbnormalAt != null && todayKey(rec.lastAbnormalAt) === tk);
+      if ((rec.abnormalCount || 0) > 0 && !rec.abnormalRelieved && !isAbnToday) {
+        rec.abnormalRelieved = true;
+        rec.abnormalRelievedAt = now();
+        this.syncAbnormalMetaTag(slot.accountId, rec);
+        this.log(`🟢 ${slot.email} 跨日运行正常且未再发现异常，已自动转为「🟢异常暂时缓解」（历史曾异常 ×${rec.abnormalCount}）`, 'success');
+      }
       this.consecutiveFailures = 0;
       this.syncSlotProgress(slot);
       this.log(`🎬 ${outputFileName(row.groupName)} 已保存（${slot.email}，已完成 ${slot.doneCount}/${slot.assignedTotal || slot.doneCount}）`, 'success');
@@ -1541,9 +1565,12 @@ export class FlowPoolManager {
       r.message = this.settings.autoFlipOnReject
         ? '图片上传被拒（已自动水平翻转重传，仍然失败）'
         : '图片上传被拒（默认不自动翻转，可点「翻转重跑」手动翻转后再试）';
-      slot.assignedTotal++;
       slot.chunkFail++;
       slot.failCount++;
+      // 图片上传阶段被拒并未消耗账号积分，不计入 assignedTotal 额度（除非连续失败过多防死循环），让该号可继续领下一张图
+      if (slot.failCount >= Math.max(8, cap * 2)) {
+        slot.assignedTotal++;
+      }
       this.addSlotFailReason(slot, `${r.groupName}：图片上传被拒`);
     }
     slot.chunkRowIds = okRows.map((r) => r.id);
@@ -1740,6 +1767,24 @@ export class FlowPoolManager {
   } {
     const rec = this.record(id);
     const nowTs = now();
+    const tk = todayKey(nowTs);
+    // 0) 如果今天被标记了异常（且尚未手动清除），当天不再继续使用该账号，次日自动恢复复测
+    const isAbnormalToday =
+      (rec.abnormalCount || 0) > 0 &&
+      !rec.abnormalRelieved &&
+      (rec.lastAbnormalDay === tk || (rec.lastAbnormalAt != null && todayKey(rec.lastAbnormalAt) === tk));
+    if (isAbnormalToday) {
+      const d = new Date(nowTs);
+      const tomorrowTs = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime();
+      return {
+        inCooldown: true,
+        untilTs: tomorrowTs,
+        leftMs: Math.max(0, tomorrowTs - nowTs),
+        refreshedSinceExhausted: false,
+        message: `🚨 今日触发异常限制，当天暂停使用（次日自动复测）`,
+      };
+    }
+
     const rt = normalizeResetTime24h(rec.pointsResetTime);
     const baseExhaustTs = rec.exhaustedAt || 0;
     const cost = Math.max(1, this.settings.costPerTask || 12);

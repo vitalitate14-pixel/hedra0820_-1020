@@ -350,6 +350,21 @@ export default function FlowPool() {
     const cost = Math.max(10, settings?.costPerTask || 12);
     const pts = getAccountPoints(a);
 
+    // 0) 如果今天被标记了异常（且尚未清除或缓解），当天不再继续使用，次日自动恢复复测
+    const isAbnormalToday =
+      (rec?.abnormalCount || 0) > 0 &&
+      !rec?.abnormalRelieved &&
+      (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === now.toDateString()));
+    if (isAbnormalToday) {
+      return {
+        resetTime: rt,
+        refreshedSinceUse: false,
+        latestResetTs: 0,
+        inCooldown: true,
+        cooldownMessage: '🚨 今日触发异常限制，当天暂停使用（次日自动复测）',
+      };
+    }
+
     // 1) 主要根据「每日更新点数时间 (pointsResetTime)」计算
     if (m) {
       const h = parseInt(m[1], 10);
@@ -400,7 +415,7 @@ export default function FlowPool() {
       }
     }
     return { resetTime: '', refreshedSinceUse: false, latestResetTs: 0, inCooldown: false, cooldownMessage: '' };
-  }, [state?.accountRecords, settings?.costPerTask, settings?.exhaustedCooldownHours, getAccountPoints]);
+  }, [state?.accountRecords, settings?.costPerTask, settings?.exhaustedCooldownHours, getAccountPoints, todayStr]);
 
   const isUsedToday = useCallback((id: number) => {
     const rec = state?.accountRecords?.[id];
@@ -450,7 +465,7 @@ export default function FlowPool() {
       in_6h: 0, in_12h: 0, in_24h: 0,
       gt_50: 0, ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
       usable_now: 0, today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
-      abn_0: 0, abn_1: 0, abn_2: 0, abn_3: 0,
+      abn_0: 0, abn_today: 0, abn_relieved: 0, abn_1: 0, abn_2: 0, abn_3: 0,
     };
     for (const a of groupFilteredAccounts) {
       const ts = getAccountLastTime(a);
@@ -488,13 +503,17 @@ export default function FlowPool() {
       else c.total_gt_0++;
 
       const abn = rec?.abnormalCount || 0;
-      if (abn === 0) c.abn_0++;
-      if (abn >= 1) c.abn_1++;
-      if (abn >= 2) c.abn_2++;
-      if (abn >= 3) c.abn_3++;
+      const relieved = !!rec?.abnormalRelieved;
+      const isAbnToday = abn > 0 && !relieved && (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === new Date(now).toDateString()));
+      if (abn === 0 || relieved) c.abn_0++;
+      if (abn > 0 && relieved) c.abn_relieved++;
+      if (isAbnToday) c.abn_today++;
+      if (abn >= 1 && !relieved) c.abn_1++;
+      if (abn >= 2 && !relieved) c.abn_2++;
+      if (abn >= 3 && !relieved) c.abn_3++;
     }
     return c;
-  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, settings?.costPerTask]);
+  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, settings?.costPerTask, todayStr]);
 
   const accountStats = useMemo(() => {
     let selected = 0, active = 0, unusedToday = 0, finished = 0, problem = 0;
@@ -502,7 +521,8 @@ export default function FlowPool() {
       if (selectedIdSet.has(a.id)) selected++;
       const slot = state?.slots.find((s) => s.accountId === a.id);
       const st = state?.accountStates?.[a.id];
-      const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
+      const rec = state?.accountRecords?.[a.id];
+      const abn = rec?.abnormalRelieved ? 0 : (rec?.abnormalCount || 0);
       const { refreshedSinceUse, inCooldown } = getResetStatus(a);
       if (slot || st?.state === 'active') active++;
       if (!isUsedToday(a.id)) unusedToday++;
@@ -590,18 +610,24 @@ export default function FlowPool() {
 
       // 异常拦截次数过滤
       if (abnormalFilter !== 'all') {
-        const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
+        const rec = state?.accountRecords?.[a.id];
+        const abn = rec?.abnormalCount || 0;
+        const relieved = !!rec?.abnormalRelieved;
+        const isAbnToday = abn > 0 && !relieved && (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === new Date(now).toDateString()));
         switch (abnormalFilter) {
-          case 'abn_0': if (abn > 0) return false; break;
-          case 'abn_1': if (abn < 1) return false; break;
-          case 'abn_2': if (abn < 2) return false; break;
-          case 'abn_3': if (abn < 3) return false; break;
+          case 'abn_0': if (abn > 0 && !relieved) return false; break;
+          case 'abn_today': if (!isAbnToday) return false; break;
+          case 'abn_relieved': if (!(abn > 0 && relieved)) return false; break;
+          case 'abn_1': if (abn < 1 || relieved) return false; break;
+          case 'abn_2': if (abn < 2 || relieved) return false; break;
+          case 'abn_3': if (abn < 3 || relieved) return false; break;
         }
       }
 
       const slot = state?.slots.find((s) => s.accountId === a.id);
       const st = state?.accountStates?.[a.id];
-      const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
+      const rec = state?.accountRecords?.[a.id];
+      const abn = rec?.abnormalRelieved ? 0 : (rec?.abnormalCount || 0);
       const { refreshedSinceUse, inCooldown } = getResetStatus(a);
       const stillExhaustedOrCooldown = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted');
       switch (accountView) {
@@ -793,25 +819,43 @@ export default function FlowPool() {
       render: (v: string, a: AccountItem) => {
         const rec = state.accountRecords[a.id];
         const abn = rec?.abnormalCount || 0;
+        const relieved = !!rec?.abnormalRelieved;
+        const isAbnToday = abn > 0 && !relieved && (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === new Date().toDateString()));
         const lastAbnStr = rec?.lastAbnormalAt ? new Date(rec.lastAbnormalAt).toLocaleString() : '';
+        const relievedStr = rec?.abnormalRelievedAt ? new Date(rec.abnormalRelievedAt).toLocaleString() : '';
         return (
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
             <Tooltip title={a.note ? `${v}\n备注：${a.note}` : v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
             {abn > 0 ? (
-              <Tooltip title={`累计触发安全限制（异常活动）${abn} 次（当天无论报多少次只记 1 次，跨天累计）${lastAbnStr ? `\n最近一次：${lastAbnStr}` : ''}\n点击筛选异常账号`}>
-                <Tag
-                  color="error"
-                  style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
-                  onClick={() => {
-                    setAbnormalFilter((prev) => (prev === 'abn_1' ? 'all' : 'abn_1'));
-                    setAccountPage(1);
-                  }}
-                >
-                  🚨 异常 ×{abn}
-                </Tag>
-              </Tooltip>
+              relieved ? (
+                <Tooltip title={`曾触发异常 ${abn} 次，跨日再次运行正常且未再发现异常，已自动标记为「异常暂时缓解」${relievedStr ? `\n缓解时间：${relievedStr}` : ''}\n点击筛选「异常暂时缓解」账号`}>
+                  <Tag
+                    color="cyan"
+                    style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
+                    onClick={() => {
+                      setAbnormalFilter((prev) => (prev === 'abn_relieved' ? 'all' : 'abn_relieved'));
+                      setAccountPage(1);
+                    }}
+                  >
+                    🟢 异常暂时缓解 (曾×{abn})
+                  </Tag>
+                </Tooltip>
+              ) : (
+                <Tooltip title={`累计触发安全限制（异常活动）${abn} 次（当天只记 1 次，当天暂停再用，次日自动恢复复测）${lastAbnStr ? `\n最近一次：${lastAbnStr}` : ''}\n点击筛选异常账号`}>
+                  <Tag
+                    color="error"
+                    style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
+                    onClick={() => {
+                      setAbnormalFilter((prev) => (prev === 'abn_1' ? 'all' : 'abn_1'));
+                      setAccountPage(1);
+                    }}
+                  >
+                    {isAbnToday ? `🚨 今日异常 ×${abn}` : `🚨 异常 ×${abn}`}
+                  </Tag>
+                </Tooltip>
+              )
             ) : null}
-            {a.tags.filter((t) => !(abn > 0 && t === '🚨异常账号')).map((t) => {
+            {a.tags.filter((t) => !(abn > 0 && (t === '🚨异常账号' || t === '🟢异常暂时缓解'))).map((t) => {
               const active = subTagsInclude.includes(t);
               return (
                 <Tooltip key={t} title={active ? `点击取消「${t}」筛选` : `点击只看包含「${t}」的账号`}>
@@ -1417,15 +1461,17 @@ export default function FlowPool() {
                       />
                       <Select
                         size="small"
-                        style={{ width: 205 }}
+                        style={{ width: 215 }}
                         value={abnormalFilter}
                         onChange={(v) => { setAbnormalFilter(v); setAccountPage(1); }}
                         options={[
                           { value: 'all', label: `🛡️ 全部异常状态 (${groupFilteredAccounts.length})` },
+                          { value: 'abn_today', label: `🚨 今日异常·当天暂停 (${filterCounts.abn_today})` },
+                          { value: 'abn_relieved', label: `🟢 异常暂时缓解 (${filterCounts.abn_relieved})` },
                           { value: 'abn_1', label: `🚨 异常 ≥ 1 次 (${filterCounts.abn_1})` },
                           { value: 'abn_2', label: `🚨 异常 ≥ 2 次 (${filterCounts.abn_2})` },
                           { value: 'abn_3', label: `💀 异常 ≥ 3 次·建议取缔 (${filterCounts.abn_3})` },
-                          { value: 'abn_0', label: `✅ 无异常记录 (${filterCounts.abn_0})` },
+                          { value: 'abn_0', label: `✅ 无异常/已缓解 (${filterCounts.abn_0})` },
                         ]}
                       />
                       <Select

@@ -134,6 +134,10 @@ export interface FlowAccountRecord {
   lastAbnormalAt?: number;
   /** 最近一次计入异常次数的日期（YYYY-MM-DD，用于当天去重只记 1 次） */
   lastAbnormalDay?: string;
+  /** 若前一天异常，第二天（或跨日后）运行正常且未再发现异常，自动标记为「异常暂时缓解」 */
+  abnormalRelieved?: boolean;
+  /** 最近一次标记为「异常暂时缓解」的时间 */
+  abnormalRelievedAt?: number;
 }
 
 export type FlowSlotPhase =

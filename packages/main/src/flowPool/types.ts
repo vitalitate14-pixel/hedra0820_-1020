@@ -91,6 +91,12 @@ export interface FlowPoolSettings {
   newProjectEvery: number;
   /** 图片上传被拒时是否自动水平翻转重传（默认 false：不自动翻转，需手动点翻转） */
   autoFlipOnReject?: boolean;
+  /** 首次打开（无已保存项目链接时）是否自动点击「新建项目」（默认 false：停在首页等手动点完进入项目页后再自动继续） */
+  autoCreateFirstProject?: boolean;
+  /** 是否自动放行 Chrome 本地网络访问权限弹窗并自动点击「开始使用」等更新公告弹窗（默认 false） */
+  autoDismissPopups?: boolean;
+  /** 新开浏览器是否后台静默启动，不置顶/不抢焦点（默认 false） */
+  backgroundLaunch?: boolean;
   /** 账号池参与轮换的分组（记住选择，非空时只显示这些分组的账号） */
   enabledGroups?: string[];
   /** 账号池排除不参与的分组（记住选择，带这些标签的账号不显示也不参与） */

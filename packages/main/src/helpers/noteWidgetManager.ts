@@ -1424,7 +1424,7 @@ function startActiveProcessMonitoring() {
 /**
  * Creates and displays a native Electron Note widget for a Chrome window
  */
-export function createNoteWidget(pid: number, identifier: { email?: string; systemDir?: string }) {
+export function createNoteWidget(pid: number, identifier: { email?: string; systemDir?: string }, opts?: { noFocus?: boolean }) {
   const key = identifier.email || `sys:${identifier.systemDir}`;
   if (!key) return;
 
@@ -1446,6 +1446,7 @@ export function createNoteWidget(pid: number, identifier: { email?: string; syst
       minHeight: 320,
       x: x,
       y: y,
+      show: !opts?.noFocus,
       alwaysOnTop: true,
       title: '备注',
       frame: true,
@@ -1460,6 +1461,7 @@ export function createNoteWidget(pid: number, identifier: { email?: string; syst
 
     unifiedNoteWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(WIDGET_HTML)}`).then(() => {
       if (unifiedNoteWindow && !unifiedNoteWindow.isDestroyed()) {
+        if (opts?.noFocus && !unifiedNoteWindow.isVisible()) unifiedNoteWindow.showInactive();
         unifiedNoteWindow.webContents.send('init-data', identifier);
       }
     });
@@ -1477,7 +1479,9 @@ export function createNoteWidget(pid: number, identifier: { email?: string; syst
     if (unifiedNoteWindow.isMinimized()) {
       unifiedNoteWindow.restore();
     }
-    unifiedNoteWindow.focus();
+    if (!opts?.noFocus) {
+      unifiedNoteWindow.focus();
+    }
   }
 
   currentActiveIdentifier = identifier;

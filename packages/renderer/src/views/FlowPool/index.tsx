@@ -1024,6 +1024,15 @@ export default function FlowPool() {
               <Tooltip title="默认关闭：图片上传被拒时不自动水平翻转；需要翻转时可在表格行上手动点「翻转重跑」">
                 <span>上传被拒自动翻转 <Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></span>
               </Tooltip>
+              <Tooltip title="默认关闭：首次打开（无历史项目链接）的账号停在首页等您手动点击进入项目页后再继续；开启后将自动点击「+ 新建项目」直接开跑">
+                <span>首次自动建项目 <Switch size="small" checked={settings.autoCreateFirstProject === true} onChange={(v) => patchSettings({ autoCreateFirstProject: v })} /></span>
+              </Tooltip>
+              <Tooltip title="默认关闭：开启后自动放行 Chrome「访问此设备上的其他应用和服务」权限询问，并自动点击「Introducing Omni 1.2! / 开始使用」等更新宣传弹窗">
+                <span>自动过权限/公告弹窗 <Switch size="small" checked={settings.autoDismissPopups === true} onChange={(v) => patchSettings({ autoDismissPopups: v })} /></span>
+              </Tooltip>
+              <Tooltip title="默认关闭：开启后轮换池新打开的 Chrome 浏览器在后台静默启动，不置顶、不抢占您当前正在操作的窗口焦点">
+                <span>后台启动不置顶 <Switch size="small" checked={settings.backgroundLaunch === true} onChange={(v) => patchSettings({ backgroundLaunch: v })} /></span>
+              </Tooltip>
               <span>预览倍速</span>
               <Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })}
                 options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} />

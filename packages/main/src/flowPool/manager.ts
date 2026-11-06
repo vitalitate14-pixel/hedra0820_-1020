@@ -11,7 +11,7 @@ import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
 import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
-import { clickNewProjectExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
+import { clickNewProjectExpression, dismissFlowOnboardingExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
 import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
@@ -1137,7 +1137,9 @@ export class FlowPoolManager {
     const rec = this.record(accountId);
     const url = toChineseFlowUrl(rec.lastProjectUrl);
     const port = await getPort();
-    ensureSilentDownloadPrefs(profileRoot);
+    const autoPopups = Boolean(this.settings.autoDismissPopups);
+    const bgLaunch = Boolean(this.settings.backgroundLaunch);
+    ensureSilentDownloadPrefs(profileRoot, autoPopups);
     const slot: Slot = {
       accountId, email, phase: 'launching', port, profileRoot,
       downloadDir: getProfileDownloadDir(profileRoot),
@@ -1148,16 +1150,28 @@ export class FlowPoolManager {
     this.slots.set(accountId, slot);
     this.accountStates[accountId] = { state: 'active', assignedCount: 0, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [] };
     rec.lastRunAt = now();
-    this.log(`🌐 启动 ${email}${rec.lastProjectUrl ? '（打开上次的项目）' : '（首次运行，将自动新建项目）'}`);
+    this.log(`🌐 启动 ${email}${rec.lastProjectUrl ? '（打开上次的项目）' : (this.settings.autoCreateFirstProject ? '（首次运行，将自动新建项目）' : '（首次运行，等待手动进入项目）')}${bgLaunch ? ' [后台静默]' : ''}`);
+
+    const disabledFeatures = [
+      'CalculateNativeWinOcclusion',
+      'IntensiveWakeUpThrottling',
+      ...(autoPopups ? [
+        'LocalNetworkAccessChecks',
+        'PrivateNetworkAccessRespectPreflightResults',
+        'BlockInsecurePrivateNetworkRequests',
+        'PrivateNetworkAccessSendPreflights',
+      ] : []),
+    ];
 
     const pid = await launchChromeWithExtensions(chrome, profileRoot, url, 'Default', port, undefined, {
+      background: bgLaunch,
       extraArgs: [
         '--lang=zh-CN',
         // 多个窗口互相遮挡时也要保持运行，否则插件的定时器与 Angular 渲染会被降速导致卡住
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
-        '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling',
+        `--disable-features=${disabledFeatures.join(',')}`,
       ],
     });
     if (!pid) {
@@ -1170,7 +1184,7 @@ export class FlowPoolManager {
     try { taskManager.registerExternalBrowser(acc, pid); } catch { }
     try { emailToPidMap.set(email, pid); } catch { }
     if (settings?.enableNoteWidget !== false) {
-      import('@main/helpers/noteWidgetManager').then((m) => m.createNoteWidget(pid, { email })).catch(() => { });
+      import('@main/helpers/noteWidgetManager').then((m) => m.createNoteWidget(pid, { email }, { noFocus: bgLaunch })).catch(() => { });
     }
     if (this.settings.showSwitcher !== false) {
       import('@main/helpers/browserSwitcherManager').then((m) => m.openBrowserSwitcher()).catch(() => { });
@@ -1305,6 +1319,9 @@ export class FlowPoolManager {
       const flow = pages.find((p) => extractProjectId(p.url)) || pages.find((p) => isFlowUrl(p.url)) || pages[0];
       slot.currentUrl = flow.url;
       slot.pageWsUrl = flow.webSocketDebuggerUrl;
+      if (this.settings.autoDismissPopups && slot.pageWsUrl && isFlowUrl(flow.url)) {
+        await evaluate(slot.pageWsUrl, dismissFlowOnboardingExpression, 3000).catch(() => { });
+      }
       const pid = extractProjectId(flow.url);
       if (pid) {
         const rec = this.record(slot.accountId);
@@ -1659,6 +1676,12 @@ export class FlowPoolManager {
       slot.triedLastUrl = true;
       slot.message = '打开上次的项目…';
       await navigate(slot.pageWsUrl, toChineseFlowUrl(rec.lastProjectUrl)).catch(() => { });
+      return;
+    }
+    // 首次打开（没有记住的项目链接，且本次还未开始工作过）时，如果关闭了「首次自动建项目」开关，则停在首页等用户手动点
+    if (!this.settings.autoCreateFirstProject && !rec.lastProjectUrl && !slot.worked) {
+      slot.phase = 'need_project';
+      slot.message = '首次打开：请手动在浏览器里点击并进入项目页（或开启「首次自动建项目」开关），进入后会自动继续';
       return;
     }
     if (slot.newProjectTries < 3) {

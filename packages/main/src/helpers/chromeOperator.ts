@@ -79,7 +79,7 @@ export async function launchChromeWithExtensions(
   profileDirectory = 'Default',
   port?: number,
   windowSnapshot?: Set<string> | null,
-  options?: { maximize?: boolean; previewPort?: boolean; extraArgs?: string[] },
+  options?: { maximize?: boolean; previewPort?: boolean; background?: boolean; extraArgs?: string[] },
 ): Promise<number | null> {
   try {
     mkdirSync(userDataDir, { recursive: true });
@@ -108,15 +108,36 @@ export async function launchChromeWithExtensions(
     }
     console.log('[ChromeOperator] launch args:', args);
     const beforeWindows = windowSnapshot === undefined ? await captureBrowserWindowsBeforeLaunch() : windowSnapshot;
-    const child = spawn(chromePath, args, { detached: true, stdio: 'ignore' });
-    child.unref();
-    let chromePid = child.pid;
-    // Chrome 可能复用已运行的配置目录，启动命令的短暂进程不是窗口进程。
-    try {
-      const lock = readlinkSync(`${userDataDir}/SingletonLock`);
-      const existingPid = Number(lock.slice(lock.lastIndexOf('-') + 1));
-      if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) chromePid = existingPid;
-    } catch {}
+    const readLockPid = (): number | undefined => {
+      try {
+        const lock = readlinkSync(`${userDataDir}/SingletonLock`);
+        const p = Number(lock.slice(lock.lastIndexOf('-') + 1));
+        if (Number.isInteger(p) && p > 0 && isPidAlive(p)) return p;
+      } catch {}
+      return undefined;
+    };
+
+    let chromePid: number | undefined;
+    const appBundle = (platform === 'darwin' && options?.background && /\.app\/Contents\/MacOS\//.test(chromePath))
+      ? chromePath.replace(/\/Contents\/MacOS\/.*$/, '')
+      : '';
+
+    if (appBundle && existsSync('/usr/bin/open')) {
+      // macOS open -g (--background)：不把新启动的 Chrome 激活到最前端，不抢当前窗口焦点
+      const openChild = spawn('/usr/bin/open', ['-g', '-n', '-a', appBundle, '--args', ...args], { detached: true, stdio: 'ignore' });
+      openChild.unref();
+      const deadline = Date.now() + 4500;
+      while (Date.now() < deadline && !chromePid) {
+        chromePid = readLockPid();
+        if (!chromePid) await new Promise((r) => setTimeout(r, 80));
+      }
+    }
+
+    if (!chromePid) {
+      const child = spawn(chromePath, args, { detached: true, stdio: 'ignore' });
+      child.unref();
+      chromePid = readLockPid() || child.pid;
+    }
     if (chromePid) recordNewHedraBrowserWindows(beforeWindows, chromePid, userDataDir, profileDirectory === 'Default' ? pathLabel(userDataDir) : `系统 Chrome · ${profileDirectory}`);
     if (isInternalPage && debugPort) {
       // 先返回并登记打开状态，扩展按钮和目录确认在后台执行。

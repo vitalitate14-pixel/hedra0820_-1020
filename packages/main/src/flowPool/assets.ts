@@ -250,11 +250,12 @@ export function isGenerated(outputDir: string, groupName: string) {
 }
 
 /**
- * 启动浏览器前修正 Profile 的下载设置：
+ * 启动浏览器前修正 Profile 的下载与权限设置：
  * 1. 关闭「下载前询问每个文件的保存位置」(prompt_for_download = false)，避免弹窗卡住
  * 2. 若原自定义下载目录已不存在，自动清理回退到系统默认下载目录
+ * 3. 可选（autoAllowLocalNetwork=true）：预先放行 flow.google.com 的本地网络访问权限，避免弹出「访问此设备上的其他应用和服务」询问框
  */
-export function ensureSilentDownloadPrefs(profileRoot: string) {
+export function ensureSilentDownloadPrefs(profileRoot: string, autoAllowLocalNetwork = false) {
   try {
     const prefPath = join(profileRoot, 'Default', 'Preferences');
     if (!existsSync(prefPath)) return;
@@ -276,6 +277,34 @@ export function ensureSilentDownloadPrefs(profileRoot: string) {
     if (curDir && typeof curDir === 'string' && !existsSync(curDir)) {
       delete pref.download.default_directory;
       changed = true;
+    }
+    if (autoAllowLocalNetwork) {
+      if (!pref.profile || typeof pref.profile !== 'object') pref.profile = {};
+      if (!pref.profile.default_content_setting_values || typeof pref.profile.default_content_setting_values !== 'object') {
+        pref.profile.default_content_setting_values = {};
+      }
+      if (pref.profile.default_content_setting_values.local_network_access !== 1) {
+        pref.profile.default_content_setting_values.local_network_access = 1;
+        changed = true;
+      }
+      if (!pref.profile.content_settings || typeof pref.profile.content_settings !== 'object') {
+        pref.profile.content_settings = {};
+      }
+      if (!pref.profile.content_settings.exceptions || typeof pref.profile.content_settings.exceptions !== 'object') {
+        pref.profile.content_settings.exceptions = {};
+      }
+      for (const permKey of ['local_network_access', 'local_network']) {
+        if (!pref.profile.content_settings.exceptions[permKey] || typeof pref.profile.content_settings.exceptions[permKey] !== 'object') {
+          pref.profile.content_settings.exceptions[permKey] = {};
+        }
+        const map = pref.profile.content_settings.exceptions[permKey];
+        for (const origin of ['https://flow.google.com:443,*', 'https://[*.]google.com:443,*', 'https://labs.google:443,*']) {
+          if (!map[origin] || map[origin].setting !== 1) {
+            map[origin] = { expiration: '0', last_modified: String(Date.now() * 1000), model: 0, setting: 1 };
+            changed = true;
+          }
+        }
+      }
     }
     if (changed) {
       writeFileSync(prefPath, JSON.stringify(pref));

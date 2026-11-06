@@ -97,11 +97,32 @@ export function toChineseFlowUrl(url?: string): string {
   return 'https://flow.google.com/?hl=zh-CN';
 }
 
-/** 自动点击 Flow 首页的「新建项目」按钮（优先认 add 图标，其次认文字） */
+/** 自动关闭 Flow 页面上的更新宣传/欢迎引导弹窗（如「Introducing Omni 1.2!」的「开始使用 / Get started」按钮） */
+export const dismissFlowOnboardingExpression = `(() => {
+  const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')).filter(visible);
+  for (const dlg of dialogs) {
+    const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(visible);
+    const btn = btns.find(b => {
+      const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();
+      return /^(开始使用|開始使用|立即体验|立即體驗|知道了|我明白了|继续|繼續|Get started|Got it|Try it out|Dismiss)$/i.test(t);
+    });
+    if (btn) { btn.click(); return 'dismissed'; }
+  }
+  return 'none';
+})()`;
+
+/** 自动点击 Flow 首页的「新建项目」按钮（优先认 add 图标，其次认文字；若有宣传弹窗先顺手关掉） */
 export const clickNewProjectExpression = `(async () => {
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   for (let i = 0; i < 40; i++) {
     if (location.pathname.includes('/project/')) return 'already';
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')).filter(visible);
+    for (const dlg of dialogs) {
+      const dBtns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(visible);
+      const dBtn = dBtns.find(b => /^(开始使用|開始使用|立即体验|立即體驗|知道了|Get started|Got it|Try it out)$/i.test((b.innerText || b.textContent || '').trim()));
+      if (dBtn) { dBtn.click(); await new Promise(r => setTimeout(r, 400)); }
+    }
     const cands = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(visible);
     let btn = cands.find(b => /新建项目|新建專案|新增專案|new project/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
     if (!btn) {

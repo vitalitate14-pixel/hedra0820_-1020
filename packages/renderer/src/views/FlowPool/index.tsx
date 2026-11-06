@@ -6,10 +6,19 @@ import {
 import { ImageThumb, VideoThumb } from './VideoPreview';
 import { IPC } from '@renderer/IPC';
 import { stripOrdTags, getOrderFromMeta } from '@renderer/utils/tags';
-import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState } from '@mainTypes';
+import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState, FlowAccountBatchPreset } from '@mainTypes';
 import { clipboardToGrid, parseToolkitGrid } from './toolkitParser';
 
 const { Text } = Typography;
+
+const ZH_NUMS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+function toChineseBatchName(idx1Based: number): string {
+  if (idx1Based <= 10) return `第${ZH_NUMS[idx1Based]}批账号`;
+  if (idx1Based < 20) return `第十${ZH_NUMS[idx1Based - 10]}批账号`;
+  if (idx1Based % 10 === 0 && idx1Based < 100) return `第${ZH_NUMS[Math.floor(idx1Based / 10)]}十批账号`;
+  if (idx1Based < 100) return `第${ZH_NUMS[Math.floor(idx1Based / 10)]}十${ZH_NUMS[idx1Based % 10]}批账号`;
+  return `第${idx1Based}批账号`;
+}
 
 const MODEL_OPTIONS = [
   { value: 'omni_1_1_flash', label: 'Omni 1.1 Flash（默认）' },
@@ -300,11 +309,34 @@ export default function FlowPool() {
   }, [accounts]);
 
   const allTags = useMemo(() => Array.from(tagCounts.map.keys()).sort(), [tagCounts]);
-  const enabledGroups = settings?.enabledGroups || [];
   const excludedGroups = settings?.excludedGroups || [];
   const selectedIds = settings?.accountIds || [];
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const slotOf = (id: number) => state?.slots.find((s) => s.accountId === id);
+
+  const accountBatches: FlowAccountBatchPreset[] = useMemo(() => {
+    if (Array.isArray(settings?.accountBatches) && settings!.accountBatches.length > 0) {
+      return settings!.accountBatches;
+    }
+    return [
+      { id: 'batch_1', name: '第一批账号', groups: settings?.enabledGroups || [], accountIds: selectedIds },
+      { id: 'batch_2', name: '第二批账号', groups: [], accountIds: [] },
+    ];
+  }, [settings?.accountBatches, settings?.enabledGroups, selectedIds]);
+
+  const activeBatchId = useMemo(() => {
+    if (settings?.activeBatchId && accountBatches.some((b) => b.id === settings.activeBatchId)) {
+      return settings.activeBatchId;
+    }
+    return accountBatches[0]?.id || 'batch_1';
+  }, [settings?.activeBatchId, accountBatches]);
+
+  const activeBatchIndex = useMemo(
+    () => Math.max(0, accountBatches.findIndex((b) => b.id === activeBatchId)),
+    [accountBatches, activeBatchId],
+  );
+  const activeBatch = accountBatches[activeBatchIndex] || accountBatches[0];
+  const enabledGroups = activeBatch?.groups || settings?.enabledGroups || [];
 
   const todayStr = useMemo(() => {
     const d = new Date();
@@ -424,21 +456,86 @@ export default function FlowPool() {
     return new Date(ts).toDateString() === new Date().toDateString() || rec?.dayKey === todayStr;
   }, [state?.accountRecords, todayStr]);
 
-  // 1) 按「参与分组」和「排除分组」过滤后的账号池基础集合（不参与的组直接隐藏）
-  const groupFilteredAccounts = useMemo(() => {
-    return accounts.filter((a) => {
+  // 1) 按「账号批次预设（后面批次重复分组的账号，以第一批/前序批次为准自动去重）」和「排除分组」计算每个批次的账号池
+  const batchBuckets = useMemo(() => {
+    const baseAccounts = accounts.filter((a) => {
       if (excludedGroups.length) {
         if (excludedGroups.includes(UNTAGGED_KEY) && a.tags.length === 0) return false;
         if (a.tags.some((t) => excludedGroups.includes(t))) return false;
       }
-      if (enabledGroups.length) {
-        const matchUntagged = enabledGroups.includes(UNTAGGED_KEY) && a.tags.length === 0;
-        const matchTag = a.tags.some((t) => enabledGroups.includes(t));
-        if (!matchUntagged && !matchTag) return false;
-      }
       return true;
     });
-  }, [accounts, enabledGroups, excludedGroups]);
+
+    const claimedByEarlier = new Set<number>();
+    const claimedByBatchName = new Map<number, string>();
+    const anyBatchHasGroups = accountBatches.some((x) => Array.isArray(x.groups) && x.groups.length > 0);
+
+    const buckets = accountBatches.map((b, idx) => {
+      const gList = Array.isArray(b.groups) ? b.groups : [];
+      let raw: AccountItem[];
+      if (gList.length === 0) {
+        raw = idx === 0 && !anyBatchHasGroups ? baseAccounts : [];
+      } else {
+        raw = baseAccounts.filter((a) => {
+          const matchUntagged = gList.includes(UNTAGGED_KEY) && a.tags.length === 0;
+          const matchTag = a.tags.some((t) => gList.includes(t));
+          return matchUntagged || matchTag;
+        });
+      }
+      const earlierClaimedIds = new Set(claimedByEarlier);
+      const deduped = raw.filter((a) => !earlierClaimedIds.has(a.id));
+      const duplicateCount = raw.length - deduped.length;
+      for (const a of deduped) {
+        claimedByEarlier.add(a.id);
+        if (!claimedByBatchName.has(a.id)) claimedByBatchName.set(a.id, b.name);
+      }
+      return {
+        batch: b,
+        idx,
+        rawAccounts: raw,
+        dedupedAccounts: deduped,
+        duplicateCount,
+        earlierClaimedIds,
+      };
+    });
+
+    return { baseAccounts, buckets, claimedByBatchName };
+  }, [accounts, excludedGroups, accountBatches]);
+
+  const activeBucket = batchBuckets.buckets[activeBatchIndex] || batchBuckets.buckets[0];
+  const groupFilteredAccounts = useMemo(() => activeBucket?.dedupedAccounts || [], [activeBucket]);
+
+  // 为当前批次的「参与分组」下拉框计算每个分组的总数与去重后可用数（后面批次以第一批为准）
+  const groupSelectOptions = useMemo(() => {
+    const earlierIds = activeBucket?.earlierClaimedIds || new Set<number>();
+    const earlierBatches = accountBatches.slice(0, activeBatchIndex);
+    const opts = allTags.map((t) => {
+      const matching = batchBuckets.baseAccounts.filter((a) => a.tags.includes(t));
+      const totalCnt = matching.length;
+      if (activeBatchIndex === 0) {
+        return { value: t, label: `${t} (${totalCnt})` };
+      }
+      const availCnt = matching.filter((a) => !earlierIds.has(a.id)).length;
+      const usedIn = earlierBatches.filter((eb) => (eb.groups || []).includes(t)).map((eb) => eb.name.replace(/账号$/, ''));
+      if (usedIn.length > 0) {
+        return { value: t, label: `${t} (可用${availCnt}/${totalCnt} · 已在${usedIn.join('/')})` };
+      }
+      if (availCnt < totalCnt) {
+        return { value: t, label: `${t} (去重后${availCnt} / 共${totalCnt})` };
+      }
+      return { value: t, label: `${t} (${totalCnt})` };
+    });
+    if (tagCounts.untagged > 0) {
+      const untaggedList = batchBuckets.baseAccounts.filter((a) => a.tags.length === 0);
+      const totalU = untaggedList.length;
+      const availU = activeBatchIndex === 0 ? totalU : untaggedList.filter((a) => !earlierIds.has(a.id)).length;
+      opts.push({
+        value: UNTAGGED_KEY,
+        label: activeBatchIndex > 0 && availU < totalU ? `无分组标签 (去重后${availU}/共${totalU})` : `无分组标签 (${totalU})`,
+      });
+    }
+    return opts;
+  }, [allTags, tagCounts.untagged, batchBuckets.baseAccounts, activeBucket, accountBatches, activeBatchIndex]);
 
   // 统计当前参与账号池（groupFilteredAccounts）内部的「子标签」分布
   const poolSubTags = useMemo(() => {
@@ -705,7 +802,7 @@ export default function FlowPool() {
   };
 
   const setAccountSelection = (ids: number[]) => {
-    // 保持账号管理里的顺序，并自动剔除已被「排除分组」排除的账号
+    // 保持账号管理里的顺序，并自动剔除已被「排除分组」排除的账号，同时记住在当前批次中
     const order = new Map(accounts.map((a, i) => [a.id, i]));
     const excludedAccountIds = new Set(
       accounts
@@ -713,32 +810,148 @@ export default function FlowPool() {
         .map((a) => a.id),
     );
     const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
-    const cleaned = Array.from(new Set([...ids, ...activeSlotIds])).filter((id) => !excludedAccountIds.has(id));
-    patchSettings({ accountIds: cleaned.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)) });
+    const cleaned = Array.from(new Set([...ids, ...activeSlotIds]))
+      .filter((id) => !excludedAccountIds.has(id))
+      .sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    const nextBatches = accountBatches.map((b) => (b.id === activeBatchId ? { ...b, accountIds: cleaned } : b));
+    patchSettings({ accountIds: cleaned, accountBatches: nextBatches, activeBatchId });
+  };
+
+  // 计算某个批次列表下的各批次去重后账号集合
+  const computeBatchesDeduped = (batches: FlowAccountBatchPreset[], nextExcluded: string[]) => {
+    const base = accounts.filter((a) => {
+      if (nextExcluded.length) {
+        if (nextExcluded.includes(UNTAGGED_KEY) && a.tags.length === 0) return false;
+        if (a.tags.some((t) => nextExcluded.includes(t))) return false;
+      }
+      return true;
+    });
+    const anyHasGroups = batches.some((x) => Array.isArray(x.groups) && x.groups.length > 0);
+    const seen = new Set<number>();
+    return batches.map((b, idx) => {
+      const gList = Array.isArray(b.groups) ? b.groups : [];
+      const raw = gList.length === 0
+        ? (idx === 0 && !anyHasGroups ? base : [])
+        : base.filter((a) => (gList.includes(UNTAGGED_KEY) && a.tags.length === 0) || a.tags.some((t) => gList.includes(t)));
+      const deduped = raw.filter((a) => !seen.has(a.id));
+      for (const a of deduped) seen.add(a.id);
+      return { batch: b, deduped };
+    });
   };
 
   const updateGroupFilter = (nextEnabled: string[], nextExcluded: string[]) => {
-    // 更改分组时自动记住，并把属于「排除分组」或不在「参与分组」内的未运行账号从已勾选里清理掉
-    const allowedSet = new Set(
-      accounts
-        .filter((a) => {
-          if (nextExcluded.length) {
-            if (nextExcluded.includes(UNTAGGED_KEY) && a.tags.length === 0) return false;
-            if (a.tags.some((t) => nextExcluded.includes(t))) return false;
-          }
-          if (nextEnabled.length) {
-            const matchUntagged = nextEnabled.includes(UNTAGGED_KEY) && a.tags.length === 0;
-            const matchTag = a.tags.some((t) => nextEnabled.includes(t));
-            if (!matchUntagged && !matchTag) return false;
-          }
-          return true;
-        })
-        .map((a) => a.id),
-    );
+    // 更改当前批次的分组时自动记住，并把以前批次已占用的重复账号自动剔除（以第一批为准）
+    const order = new Map(accounts.map((a, i) => [a.id, i]));
+    const prevGroups = new Set(enabledGroups);
+    const addedGroups = nextEnabled.filter((g) => !prevGroups.has(g));
+    const nextBatchesRaw = accountBatches.map((b) => (b.id === activeBatchId ? { ...b, groups: nextEnabled } : b));
+    const computed = computeBatchesDeduped(nextBatchesRaw, nextExcluded);
+    const curComputed = computed.find((x) => x.batch.id === activeBatchId) || computed[0];
+    const allowedSet = new Set((curComputed?.deduped || []).map((a) => a.id));
     const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
-    const nextAccountIds = selectedIds.filter((id) => allowedSet.has(id) || activeSlotIds.has(id));
+
+    // 如果刚往当前批次新加了分组，自动把新加分组里（去重后）的账号也勾上，省去再手动点全选
+    const newlyAddedAccountIds = addedGroups.length
+      ? (curComputed?.deduped || [])
+          .filter((a) => (addedGroups.includes(UNTAGGED_KEY) && a.tags.length === 0) || a.tags.some((t) => addedGroups.includes(t)))
+          .map((a) => a.id)
+      : [];
+    const mergedSelected = Array.from(new Set([...selectedIds, ...newlyAddedAccountIds]));
+    const nextAccountIds = mergedSelected
+      .filter((id) => allowedSet.has(id) || activeSlotIds.has(id))
+      .sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+
+    const nextBatches = nextBatchesRaw.map((b) => (b.id === activeBatchId ? { ...b, accountIds: nextAccountIds } : b));
     setAccountPage(1);
-    patchSettings({ enabledGroups: nextEnabled, excludedGroups: nextExcluded, accountIds: nextAccountIds });
+    patchSettings({
+      enabledGroups: nextEnabled,
+      excludedGroups: nextExcluded,
+      accountIds: nextAccountIds,
+      accountBatches: nextBatches,
+      activeBatchId,
+    });
+  };
+
+  const switchAccountBatch = (targetBatchId: string) => {
+    if (targetBatchId === activeBatchId) return;
+    const order = new Map(accounts.map((a, i) => [a.id, i]));
+    // 先把当前批次的勾选保存好
+    const savedBatches = accountBatches.map((b) => (b.id === activeBatchId ? { ...b, accountIds: selectedIds } : b));
+    const computed = computeBatchesDeduped(savedBatches, excludedGroups);
+    const targetEntry = computed.find((x) => x.batch.id === targetBatchId);
+    if (!targetEntry) return;
+    const allowedSet = new Set(targetEntry.deduped.map((a) => a.id));
+    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const savedTargetIds = (targetEntry.batch.accountIds || []).filter((id) => allowedSet.has(id));
+    // 如果目标批次已经有保存过的勾选，恢复它的勾选；如果还没有勾选过但已选了分组，默认全选该批次去重后的账号
+    const restoredIds = savedTargetIds.length > 0
+      ? savedTargetIds
+      : targetEntry.deduped.map((a) => a.id);
+    const nextAccountIds = Array.from(new Set([...restoredIds, ...activeSlotIds]))
+      .sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    const finalBatches = savedBatches.map((b) => (b.id === targetBatchId ? { ...b, accountIds: nextAccountIds } : b));
+    setAccountPage(1);
+    setSubTagsInclude([]);
+    setSubTagsExclude([]);
+    patchSettings({
+      activeBatchId: targetBatchId,
+      enabledGroups: targetEntry.batch.groups || [],
+      accountIds: nextAccountIds,
+      accountBatches: finalBatches,
+    });
+  };
+
+  const addAccountBatch = () => {
+    const nextIdx = accountBatches.length + 1;
+    const newBatch: FlowAccountBatchPreset = {
+      id: `batch_${Date.now()}`,
+      name: toChineseBatchName(nextIdx),
+      groups: [],
+      accountIds: [],
+    };
+    const savedBatches = accountBatches.map((b) => (b.id === activeBatchId ? { ...b, accountIds: selectedIds } : b));
+    const nextBatches = [...savedBatches, newBatch];
+    const activeSlotIds = Array.from(new Set((state?.slots || []).map((s) => s.accountId)));
+    setAccountPage(1);
+    setSubTagsInclude([]);
+    setSubTagsExclude([]);
+    patchSettings({
+      accountBatches: nextBatches,
+      activeBatchId: newBatch.id,
+      enabledGroups: [],
+      accountIds: activeSlotIds,
+    });
+    message.success(`已新增「${newBatch.name}」，请在下方选择该批次要包含的分组`);
+  };
+
+  const removeAccountBatch = (batchId: string) => {
+    if (accountBatches.length <= 1) {
+      message.warning('至少保留一个账号批次');
+      return;
+    }
+    const remaining = accountBatches
+      .filter((b) => b.id !== batchId)
+      .map((b, idx) => ({
+        ...b,
+        name: /^第.+批账号$/.test(b.name) ? toChineseBatchName(idx + 1) : b.name,
+      }));
+    const nextActiveId = batchId === activeBatchId ? remaining[0].id : activeBatchId;
+    const computed = computeBatchesDeduped(remaining, excludedGroups);
+    const targetEntry = computed.find((x) => x.batch.id === nextActiveId) || computed[0];
+    const allowedSet = new Set(targetEntry.deduped.map((a) => a.id));
+    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const restoredIds = (targetEntry.batch.accountIds || []).filter((id) => allowedSet.has(id));
+    const nextAccountIds = Array.from(new Set([
+      ...(restoredIds.length ? restoredIds : targetEntry.deduped.map((a) => a.id)),
+      ...activeSlotIds,
+    ]));
+    setAccountPage(1);
+    patchSettings({
+      accountBatches: remaining,
+      activeBatchId: nextActiveId,
+      enabledGroups: targetEntry.batch.groups || [],
+      accountIds: nextAccountIds,
+    });
   };
 
   const [promptView, setPromptView] = useState<{ title: string; text: string } | null>(null);
@@ -1333,20 +1546,70 @@ export default function FlowPool() {
               children: (
                 <>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', paddingBottom: 6, borderBottom: '1px dashed #cbd5e1' }}>
+                      <Tooltip title="可添加多批账号预设（第一批、第二批、第三批…），每批单独记住参与分组与勾选。后面批次若有与第一批（前序批次）重复的账号，自动以第一批为准去重！">
+                        <Text strong>账号批次预设：</Text>
+                      </Tooltip>
+                      {batchBuckets.buckets.map((bk) => {
+                        const isAct = bk.batch.id === activeBatchId;
+                        const cnt = bk.dedupedAccounts.length;
+                        const dup = bk.duplicateCount;
+                        const gLen = (bk.batch.groups || []).length;
+                        const tipLines = [
+                          `【${bk.batch.name}】`,
+                          gLen ? `包含分组（${gLen}个）：${bk.batch.groups.join('、')}` : '尚未选择分组（点此切换后在下方选择分组）',
+                          `当前批次可用账号：${cnt} 个`,
+                          dup > 0 ? `已自动去重：${dup} 个（与第一批/前序批次重叠的账号以第一批为准自动剔除）` : '',
+                        ].filter(Boolean).join('\n');
+                        return (
+                          <Tooltip key={bk.batch.id} title={<div style={{ whiteSpace: 'pre-wrap' }}>{tipLines}</div>}>
+                            <Tag
+                              color={isAct ? '#1677ff' : 'default'}
+                              closable={accountBatches.length > 1}
+                              onClose={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                removeAccountBatch(bk.batch.id);
+                              }}
+                              onClick={() => switchAccountBatch(bk.batch.id)}
+                              style={{
+                                margin: 0,
+                                padding: '2px 10px',
+                                cursor: 'pointer',
+                                userSelect: 'none',
+                                fontWeight: isAct ? 600 : 400,
+                                fontSize: 13,
+                                border: isAct ? '1px solid #1677ff' : '1px solid #cbd5e1',
+                              }}
+                            >
+                              📦 {bk.batch.name}{' '}
+                              {gLen === 0 && bk.idx > 0
+                                ? '(待选分组)'
+                                : `(${cnt}${dup > 0 ? ` · 已去重${dup}` : ''})`}
+                            </Tag>
+                          </Tooltip>
+                        );
+                      })}
+                      <Button size="small" type="dashed" onClick={addAccountBatch}>
+                        + 新增第{ZH_NUMS[accountBatches.length + 1] || accountBatches.length + 1}批账号
+                      </Button>
+                      {activeBucket && activeBucket.duplicateCount > 0 ? (
+                        <Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
+                          （已自动剔除与前序批次重复的 {activeBucket.duplicateCount} 个账号，以第一批为准）
+                        </Text>
+                      ) : null}
+                    </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                      <Text strong>参与分组（自动记住）：</Text>
+                      <Text strong>{activeBatch?.name || '当前批次'}参与分组（自动记住）：</Text>
                       <Select
                         mode="multiple"
                         allowClear
                         maxTagCount="responsive"
-                        placeholder="默认包含全部分组（点此只选需要参与轮换的分组）"
+                        placeholder={activeBatchIndex === 0 ? '默认包含全部分组（点此只选第一批要参与轮换的分组）' : `点此选择「${activeBatch?.name}」包含的分组（与第一批重叠的账号会自动去重）`}
                         style={{ minWidth: 300, flex: 1 }}
                         value={enabledGroups}
                         onChange={(vals) => updateGroupFilter(vals, excludedGroups)}
-                        options={[
-                          ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
-                          ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
-                        ]}
+                        options={groupSelectOptions}
                       />
                       <Text strong style={{ marginLeft: 8 }}>排除不参与的组：</Text>
                       <Select

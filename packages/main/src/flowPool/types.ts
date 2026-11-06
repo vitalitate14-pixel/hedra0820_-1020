@@ -43,6 +43,17 @@ export interface FlowRow {
   forceRegenerate?: boolean;
 }
 
+export interface FlowAccountBatchPreset {
+  /** 批次唯一 ID（如 batch_1, batch_2...） */
+  id: string;
+  /** 批次名称（如 "第一批账号", "第二批账号", "第三批账号"...） */
+  name: string;
+  /** 该批次选择的参与分组标签列表 */
+  groups: string[];
+  /** 该批次记住的已勾选账号 ID 列表 */
+  accountIds?: number[];
+}
+
 export interface FlowPoolSettings {
   /** 素材文件夹（查找素材时会搜索全部子文件夹） */
   materialDir: string;
@@ -101,6 +112,10 @@ export interface FlowPoolSettings {
   enabledGroups?: string[];
   /** 账号池排除不参与的分组（记住选择，带这些标签的账号不显示也不参与） */
   excludedGroups?: string[];
+  /** 账号批次预设列表（第一批账号、第二批账号…，后面批次重复的账号以第一批/前序批次为准自动去重） */
+  accountBatches?: FlowAccountBatchPreset[];
+  /** 当前选中的账号批次 ID */
+  activeBatchId?: string;
   /** 点「开始」时的默认选号起点：continue=接着上次进度往后选，from_start=每次从头第1个开始 */
   startOrderMode?: 'continue' | 'from_start';
   /** 上一次最后启动的账号 ID（用于「接着上次进度」续跑） */

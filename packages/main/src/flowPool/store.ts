@@ -40,6 +40,11 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   backgroundLaunch: false,
   enabledGroups: [],
   excludedGroups: [],
+  accountBatches: [
+    { id: 'batch_1', name: '第一批账号', groups: [], accountIds: [] },
+    { id: 'batch_2', name: '第二批账号', groups: [], accountIds: [] },
+  ],
+  activeBatchId: 'batch_1',
   startOrderMode: 'continue',
   lastLaunchedAccountId: 0,
   accountIds: [],
@@ -80,6 +85,18 @@ export function loadFlowPoolState(): FlowPoolPersisted {
     if ((raw?.defaultsVersion || 0) < 3) {
       // v3：读不到积分时也按 4 条
       settings.fallbackChunk = 4;
+    }
+    // 自动迁移老的 enabledGroups 到「第一批账号」，并默认准备好「第二批账号」
+    if (!Array.isArray(raw?.settings?.accountBatches) || raw.settings.accountBatches.length === 0) {
+      const initGroups = Array.isArray(settings.enabledGroups) ? [...settings.enabledGroups] : [];
+      const initIds = Array.isArray(settings.accountIds) ? [...settings.accountIds] : [];
+      settings.accountBatches = [
+        { id: 'batch_1', name: '第一批账号', groups: initGroups, accountIds: initIds },
+        { id: 'batch_2', name: '第二批账号', groups: [], accountIds: [] },
+      ];
+      settings.activeBatchId = 'batch_1';
+    } else if (!settings.activeBatchId || !settings.accountBatches?.some((b) => b.id === settings.activeBatchId)) {
+      settings.activeBatchId = settings.accountBatches![0].id;
     }
     return {
       settings,

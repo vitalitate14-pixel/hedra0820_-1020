@@ -332,21 +332,75 @@ export default function FlowPool() {
     return state?.accountRecords?.[a.id]?.totalGenerated ?? 0;
   }, [state?.accountRecords]);
 
-  // 判断该账号上次使用后，是否已经跨过了它的「每日更新点数时间」（24h制 HH:mm）
-  const getResetStatus = useCallback((a: AccountItem): { resetTime: string; refreshedSinceUse: boolean; latestResetTs: number } => {
+  // 判断该账号上次使用后，是否已经跨过了它的「每日更新点数时间」（24h制 HH:mm），并综合两个时间计算实时冷却状态
+  const getResetStatus = useCallback((a: AccountItem): {
+    resetTime: string;
+    refreshedSinceUse: boolean;
+    latestResetTs: number;
+    inCooldown: boolean;
+    cooldownMessage: string;
+  } => {
     const rec = state?.accountRecords?.[a.id];
     const rt = rec?.pointsResetTime || '';
     const m = rt.match(/^(\d{2}):(\d{2})$/);
-    if (!m) return { resetTime: '', refreshedSinceUse: false, latestResetTs: 0 };
-    const h = parseInt(m[1], 10);
-    const min = parseInt(m[2], 10);
     const now = new Date();
-    const todayReset = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, min, 0, 0).getTime();
-    const latestResetTs = now.getTime() >= todayReset ? todayReset : todayReset - 24 * 3600 * 1000;
-    const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
-    const refreshedSinceUse = poolTs > 0 && poolTs < latestResetTs;
-    return { resetTime: rt, refreshedSinceUse, latestResetTs };
-  }, [state?.accountRecords]);
+    const nowTs = now.getTime();
+    const baseExhaustTs = rec?.exhaustedAt || 0;
+    const poolTs = Math.max(baseExhaustTs, rec?.lastUsedAt || 0) || rec?.lastRunAt || 0;
+    const cost = Math.max(10, settings?.costPerTask || 12);
+    const pts = getAccountPoints(a);
+
+    // 1) 主要根据「每日更新点数时间 (pointsResetTime)」计算
+    if (m) {
+      const h = parseInt(m[1], 10);
+      const min = parseInt(m[2], 10);
+      const todayReset = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, min, 0, 0).getTime();
+      const latestResetTs = nowTs >= todayReset ? todayReset : todayReset - 24 * 3600 * 1000;
+      const nextResetTs = nowTs >= todayReset ? todayReset + 24 * 3600 * 1000 : todayReset;
+      const refreshedSinceUse = poolTs > 0 && poolTs < latestResetTs;
+      if (refreshedSinceUse) {
+        return { resetTime: rt, refreshedSinceUse: true, latestResetTs, inCooldown: false, cooldownMessage: `已于 ${rt} 刷新积分` };
+      }
+      const isKnownExhausted = baseExhaustTs > 0 || (pts != null && pts < cost);
+      if (isKnownExhausted && nextResetTs > nowTs) {
+        const leftMs = nextResetTs - nowTs;
+        const leftH = Math.floor(leftMs / 3600000);
+        const leftM = Math.max(1, Math.ceil((leftMs % 3600000) / 60000));
+        const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后` : `约 ${leftM} 分钟后`;
+        return {
+          resetTime: rt,
+          refreshedSinceUse: false,
+          latestResetTs,
+          inCooldown: true,
+          cooldownMessage: `积分已用完，${rt} 刷新（${timeDesc}）`,
+        };
+      }
+      return { resetTime: rt, refreshedSinceUse: false, latestResetTs, inCooldown: false, cooldownMessage: '' };
+    }
+
+    // 2) 次要根据「最近使用时间 (lastUsedAt) / 耗尽时间 (exhaustedAt) + 冷却时长」兜底计算
+    const cooldownMs = Math.max(0, settings?.exhaustedCooldownHours ?? 24) * 3600 * 1000;
+    const isKnownExhausted = baseExhaustTs > 0 || (pts != null && pts < cost);
+    if (isKnownExhausted && cooldownMs > 0) {
+      const startTs = (rec?.lastUsedAt && (!baseExhaustTs || rec.lastUsedAt <= baseExhaustTs))
+        ? rec.lastUsedAt
+        : (baseExhaustTs || poolTs);
+      if (startTs > 0 && nowTs - startTs < cooldownMs) {
+        const leftMs = cooldownMs - (nowTs - startTs);
+        const leftH = Math.floor(leftMs / 3600000);
+        const leftM = Math.max(1, Math.ceil((leftMs % 3600000) / 60000));
+        const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后再用` : `约 ${leftM} 分钟后再用`;
+        return {
+          resetTime: '',
+          refreshedSinceUse: false,
+          latestResetTs: 0,
+          inCooldown: true,
+          cooldownMessage: `积分已用完，${timeDesc}`,
+        };
+      }
+    }
+    return { resetTime: '', refreshedSinceUse: false, latestResetTs: 0, inCooldown: false, cooldownMessage: '' };
+  }, [state?.accountRecords, settings?.costPerTask, settings?.exhaustedCooldownHours, getAccountPoints]);
 
   const isUsedToday = useCallback((id: number) => {
     const rec = state?.accountRecords?.[id];
@@ -413,8 +467,8 @@ export default function FlowPool() {
       const pts = getAccountPoints(a);
       const st = state?.accountStates?.[a.id];
       const rec = state?.accountRecords?.[a.id];
-      const { refreshedSinceUse } = getResetStatus(a);
-      const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
+      const { refreshedSinceUse, inCooldown } = getResetStatus(a);
+      const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
       if (refreshedSinceUse) c.reset_ready++;
       if (pts == null && !isExh) c.unknown++;
       if (pts != null && pts > 50) c.gt_50++;
@@ -425,7 +479,7 @@ export default function FlowPool() {
 
       const td = getAccountTodayCount(a);
       const tot = getAccountTotalCount(a);
-      const canUseNow = refreshedSinceUse || (pts != null ? pts >= cost : (!isExh && td < maxV));
+      const canUseNow = refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && td < maxV)));
       if (canUseNow) c.usable_now++;
       if (td === 0) c.today_0++;
       else if (td < maxV) c.today_partial++;
@@ -449,13 +503,15 @@ export default function FlowPool() {
       const slot = state?.slots.find((s) => s.accountId === a.id);
       const st = state?.accountStates?.[a.id];
       const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
+      const { refreshedSinceUse, inCooldown } = getResetStatus(a);
       if (slot || st?.state === 'active') active++;
       if (!isUsedToday(a.id)) unusedToday++;
       if (st?.state === 'finished') finished++;
-      if (abn > 0 || st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0) problem++;
+      const stillExhaustedOrCooldown = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted');
+      if (abn > 0 || st?.state === 'error' || stillExhaustedOrCooldown || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0) problem++;
     }
     return { total: groupFilteredAccounts.length, selected, active, unusedToday, finished, problem };
-  }, [groupFilteredAccounts, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, isUsedToday]);
+  }, [groupFilteredAccounts, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, isUsedToday, getResetStatus]);
 
   // 2) 再按子标签、时间、积分、产出、异常次数、顶部快捷视图 + 搜索词过滤，并支持快捷排序 & 运行中账号置顶
   const shownAccounts = useMemo(() => {
@@ -499,9 +555,8 @@ export default function FlowPool() {
       if (pointsFilter !== 'all') {
         const pts = getAccountPoints(a);
         const st = state?.accountStates?.[a.id];
-        const rec = state?.accountRecords?.[a.id];
-        const { refreshedSinceUse } = getResetStatus(a);
-        const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
+        const { refreshedSinceUse, inCooldown } = getResetStatus(a);
+        const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
         switch (pointsFilter) {
           case 'reset_ready': if (!refreshedSinceUse) return false; break;
           case 'gt_50': if (pts == null || pts <= 50) return false; break;
@@ -519,11 +574,10 @@ export default function FlowPool() {
         const tot = getAccountTotalCount(a);
         const pts = getAccountPoints(a);
         const st = state?.accountStates?.[a.id];
-        const rec = state?.accountRecords?.[a.id];
-        const { refreshedSinceUse } = getResetStatus(a);
+        const { refreshedSinceUse, inCooldown } = getResetStatus(a);
         const cost = Math.max(10, settings?.costPerTask || 12);
-        const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
-        const canUseNow = refreshedSinceUse || (pts != null ? pts >= cost : (!isExh && td < maxV));
+        const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
+        const canUseNow = refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && td < maxV)));
         switch (outputFilter) {
           case 'usable_now': if (!canUseNow) return false; break;
           case 'today_0': if (td !== 0) return false; break;
@@ -548,12 +602,14 @@ export default function FlowPool() {
       const slot = state?.slots.find((s) => s.accountId === a.id);
       const st = state?.accountStates?.[a.id];
       const abn = state?.accountRecords?.[a.id]?.abnormalCount || 0;
+      const { refreshedSinceUse, inCooldown } = getResetStatus(a);
+      const stillExhaustedOrCooldown = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted');
       switch (accountView) {
         case 'selected': return selectedIdSet.has(a.id);
         case 'active': return !!slot || st?.state === 'active' || st?.state === 'queued';
         case 'unused': return !isUsedToday(a.id);
         case 'finished': return st?.state === 'finished';
-        case 'problem': return abn > 0 || st?.state === 'error' || st?.state === 'exhausted' || st?.state === 'cooldown' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
+        case 'problem': return abn > 0 || st?.state === 'error' || stillExhaustedOrCooldown || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
         default: return true;
       }
     });
@@ -797,8 +853,49 @@ export default function FlowPool() {
             </Tooltip>
           );
         }
-        if (!st) return selectedIdSet.has(a.id) ? <Tag style={{ margin: 0 }}>待运行</Tag> : <Text type="secondary">-</Text>;
-        const hasCounts = (st.assignedCount || 0) > 0 || (st.doneCount || 0) > 0 || (st.failCount || 0) > 0;
+        const { resetTime, refreshedSinceUse, inCooldown, cooldownMessage } = getResetStatus(a);
+        if (!st) {
+          if (refreshedSinceUse) {
+            return (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新</Tag>
+                <Text type="secondary" style={{ fontSize: 12 }}>已过 {resetTime} 更新时间，可继续使用</Text>
+              </div>
+            );
+          }
+          if (inCooldown) {
+            return (
+              <Tooltip title={cooldownMessage}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                  <Tag color="purple" style={{ margin: 0, flex: 'none' }}>冷却中</Tag>
+                  <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{cooldownMessage}</Text>
+                </div>
+              </Tooltip>
+            );
+          }
+          return selectedIdSet.has(a.id) ? <Tag style={{ margin: 0 }}>待运行</Tag> : <Text type="secondary">-</Text>;
+        }
+        // 若之前记录为 cooldown / exhausted，但当前已经跨过了每日更新时间（或已过冷却期），实时显示为已刷新/待运行
+        if ((st.state === 'cooldown' || st.state === 'exhausted') && refreshedSinceUse) {
+          return (
+            <Tooltip title={`每天 ${resetTime} 更新点数，当前已跨过更新时间，积分已刷新可直接使用`}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                <Tag color="#722ed1" style={{ margin: 0, flex: 'none', fontWeight: 600 }}>🔄 已刷新</Tag>
+                <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>已过 {resetTime} 更新时间，可继续使用</Text>
+              </div>
+            </Tooltip>
+          );
+        }
+        if (st.state === 'cooldown' && !inCooldown) {
+          return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Tag style={{ margin: 0 }}>待运行</Tag>
+              <Text type="secondary" style={{ fontSize: 12 }}>冷却已满，可继续使用</Text>
+            </div>
+          );
+        }
+        const effectiveMsg = (st.state === 'cooldown' || st.state === 'exhausted') && cooldownMessage ? cooldownMessage : st.message;
+        const hasCounts = st.state !== 'cooldown' && ((st.assignedCount || 0) > 0 || (st.doneCount || 0) > 0 || (st.failCount || 0) > 0);
         const ptsText = st.points != null ? `剩 ${st.points} 分` : '';
         const countBrief = hasCounts
           ? [
@@ -807,8 +904,8 @@ export default function FlowPool() {
               st.returnedCount ? `退 ${st.returnedCount}` : '',
               ptsText,
             ].filter(Boolean).join(' · ')
-          : [st.message?.replace(/\s*·\s*已关闭浏览器$/, ''), ptsText].filter(Boolean).join(' · ');
-        const fullTip = [ACCOUNT_STATE[st.state].text, st.message, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
+          : [effectiveMsg?.replace(/\s*·\s*已关闭浏览器$/, ''), ptsText].filter(Boolean).join(' · ');
+        const fullTip = [ACCOUNT_STATE[st.state].text, effectiveMsg, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
         return (
           <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{fullTip}</div>}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>

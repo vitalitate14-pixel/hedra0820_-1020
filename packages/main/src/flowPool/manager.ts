@@ -249,13 +249,14 @@ export class FlowPoolManager {
     }
     if (this.running && Array.isArray(patch.accountIds)) {
       const nextSet = new Set(this.settings.accountIds);
-      const cooldownMs = Math.max(0, this.settings.exhaustedCooldownHours) * 3600_000;
       for (const id of this.settings.accountIds) {
         if (!this.accountStates[id]) {
-          const rec = this.record(id);
-          if (rec.exhaustedAt && cooldownMs && now() - rec.exhaustedAt < cooldownMs) {
-            const left = Math.ceil((cooldownMs - (now() - rec.exhaustedAt)) / 3600_000);
-            this.accountStates[id] = { state: 'cooldown', message: `积分已用完，约 ${left} 小时后再用` };
+          const cd = this.getAccountCooldownStatus(id);
+          if (cd.refreshedSinceExhausted) {
+            this.record(id).exhaustedAt = undefined;
+          }
+          if (cd.inCooldown) {
+            this.accountStates[id] = { state: 'cooldown', message: cd.message };
           } else {
             this.accountStates[id] = { state: 'queued' };
           }
@@ -465,12 +466,13 @@ export class FlowPoolManager {
     }
 
     this.accountStates = {};
-    const cooldownMs = Math.max(0, s.exhaustedCooldownHours) * 3600_000;
     for (const id of s.accountIds) {
-      const rec = this.record(id);
-      if (rec.exhaustedAt && cooldownMs && now() - rec.exhaustedAt < cooldownMs) {
-        const left = Math.ceil((cooldownMs - (now() - rec.exhaustedAt)) / 3600_000);
-        this.accountStates[id] = { state: 'cooldown', message: `积分已用完，约 ${left} 小时后再用` };
+      const cd = this.getAccountCooldownStatus(id);
+      if (cd.refreshedSinceExhausted) {
+        this.record(id).exhaustedAt = undefined;
+      }
+      if (cd.inCooldown) {
+        this.accountStates[id] = { state: 'cooldown', message: cd.message };
       } else {
         this.accountStates[id] = { state: 'queued' };
       }
@@ -1224,6 +1226,7 @@ export class FlowPoolManager {
           slot.points = finalPts;
           rec.lastPoints = finalPts;
           if (finalPts < Math.max(1, this.settings.costPerTask)) rec.exhaustedAt = now();
+          else rec.exhaustedAt = undefined;
           this.log(`🔢 ${slot.email} 关闭前最终积分：${finalPts}${rt ? `（每日 ${rt} 更新）` : ''}`);
         }
       } catch (e: any) {
@@ -1451,6 +1454,9 @@ export class FlowPoolManager {
       this.save();
       await this.closeSlot(slot, 'exhausted', `积分不足（剩 ${points}）`);
       return;
+    }
+    if (points != null && points >= cost) {
+      rec.exhaustedAt = undefined;
     }
     const want = Math.min(
       points != null
@@ -1716,8 +1722,126 @@ export class FlowPoolManager {
     return [...this.slots.values()].some((s) => s.chunkRowIds.length > 0);
   }
 
+  /**
+   * 综合两个时间计算账号冷却状态：
+   * 1. 主要根据「每日更新点数时间 (pointsResetTime)」：
+   *    - 若上次耗尽/使用后已经跨过最近一次重置时间点，则视为积分已刷新（自动解除冷却）；
+   *    - 若尚未到下一次重置时间点，则冷却至下一次重置时间（如「积分已用完，20:07 刷新（约 2小时15分后）」）。
+   * 2. 次要根据「最近使用时间 (lastUsedAt) / 耗尽时间 (exhaustedAt) + 冷却小时数 (exhaustedCooldownHours)」兜底：
+   *    - 当账号尚未记录到 pointsResetTime 时，按实际最后一次使用/耗尽时间 + 冷却小时数计算剩余冷却时间。
+   */
+  private getAccountCooldownStatus(id: number): {
+    inCooldown: boolean;
+    untilTs: number;
+    leftMs: number;
+    resetTime?: string;
+    refreshedSinceExhausted: boolean;
+    message: string;
+  } {
+    const rec = this.record(id);
+    const nowTs = now();
+    const rt = normalizeResetTime24h(rec.pointsResetTime);
+    const baseExhaustTs = rec.exhaustedAt || 0;
+    const cost = Math.max(1, this.settings.costPerTask || 12);
+
+    if (rt) {
+      const m = rt.match(/^(\d{2}):(\d{2})$/);
+      if (m) {
+        const h = parseInt(m[1], 10);
+        const min = parseInt(m[2], 10);
+        const d = new Date(nowTs);
+        const todayResetTs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, min, 0, 0).getTime();
+        const latestResetTs = nowTs >= todayResetTs ? todayResetTs : todayResetTs - 24 * 3600_000;
+        const nextResetTs = nowTs >= todayResetTs ? todayResetTs + 24 * 3600_000 : todayResetTs;
+
+        const compareTs = Math.max(baseExhaustTs, rec.lastUsedAt || 0) || rec.lastRunAt || 0;
+        if (compareTs > 0 && compareTs < latestResetTs) {
+          return {
+            inCooldown: false,
+            untilTs: 0,
+            leftMs: 0,
+            resetTime: rt,
+            refreshedSinceExhausted: true,
+            message: `已于 ${rt} 刷新积分`,
+          };
+        }
+
+        const isKnownExhausted = baseExhaustTs > 0 || (rec.lastPoints != null && rec.lastPoints < cost);
+        if (isKnownExhausted && nextResetTs > nowTs) {
+          const leftMs = nextResetTs - nowTs;
+          const leftH = Math.floor(leftMs / 3600_000);
+          const leftM = Math.max(1, Math.ceil((leftMs % 3600_000) / 60_000));
+          const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后` : `约 ${leftM} 分钟后`;
+          return {
+            inCooldown: true,
+            untilTs: nextResetTs,
+            leftMs,
+            resetTime: rt,
+            refreshedSinceExhausted: false,
+            message: `积分已用完，${rt} 刷新（${timeDesc}）`,
+          };
+        }
+
+        return {
+          inCooldown: false,
+          untilTs: 0,
+          leftMs: 0,
+          resetTime: rt,
+          refreshedSinceExhausted: false,
+          message: '',
+        };
+      }
+    }
+
+    const cooldownMs = Math.max(0, this.settings.exhaustedCooldownHours) * 3600_000;
+    const isKnownExhausted = baseExhaustTs > 0 || (rec.lastPoints != null && rec.lastPoints < cost);
+    if (isKnownExhausted && cooldownMs > 0) {
+      const startTs = (rec.lastUsedAt && (!baseExhaustTs || rec.lastUsedAt <= baseExhaustTs))
+        ? rec.lastUsedAt
+        : (baseExhaustTs || rec.lastRunAt || 0);
+      if (startTs > 0 && nowTs - startTs < cooldownMs) {
+        const untilTs = startTs + cooldownMs;
+        const leftMs = untilTs - nowTs;
+        const leftH = Math.floor(leftMs / 3600_000);
+        const leftM = Math.max(1, Math.ceil((leftMs % 3600_000) / 60_000));
+        const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后再用` : `约 ${leftM} 分钟后再用`;
+        return {
+          inCooldown: true,
+          untilTs,
+          leftMs,
+          refreshedSinceExhausted: false,
+          message: `积分已用完，${timeDesc}`,
+        };
+      }
+    }
+
+    return {
+      inCooldown: false,
+      untilTs: 0,
+      leftMs: 0,
+      refreshedSinceExhausted: false,
+      message: '',
+    };
+  }
+
+  /** 运行过程中实时检查冷却中的账号是否已跨过每日更新时间或冷却到期，自动转回 queued */
+  private refreshCooldownAccounts() {
+    for (const id of this.settings.accountIds) {
+      if (this.accountStates[id]?.state === 'cooldown') {
+        const cd = this.getAccountCooldownStatus(id);
+        if (!cd.inCooldown) {
+          if (cd.refreshedSinceExhausted) this.record(id).exhaustedAt = undefined;
+          this.accountStates[id] = { state: 'queued', message: cd.message || undefined };
+        } else {
+          this.accountStates[id].message = cd.message;
+        }
+      }
+    }
+  }
+
   private async maybeLaunch() {
     if (!this.running || this.paused || this.alert) return;
+    this.refreshCooldownAccounts();
     const s = this.settings;
     const pendingCount = this.dispatchable().length;
     if (!pendingCount) return;

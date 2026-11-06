@@ -532,15 +532,15 @@ export class FlowPoolManager {
     this.log('⏹ 已停止', 'warn');
   }
 
-  async skipAccount(accountId: number, reasonMsg = '已手动跳过') {
+  async skipAccount(accountId: number, reasonMsg = '已手动跳过', finalState: FlowAccountRunState = 'skipped') {
     const slot = this.slots.get(accountId);
     const email = slot?.email || `#${accountId}`;
     if (slot) {
       if (slot.clientId) this.server.notify(slot.clientId, 'stop_tasks', {});
-      this.releaseChunk(slot, '账号被手动跳过，任务退回队列', false);
-      await this.closeSlot(slot, 'skipped', reasonMsg);
+      this.releaseChunk(slot, '账号被跳过，未完成任务已退回队列', false);
+      await this.closeSlot(slot, finalState, reasonMsg);
     } else if (this.accountStates[accountId]) {
-      this.accountStates[accountId] = { state: 'skipped', message: reasonMsg };
+      this.accountStates[accountId] = { state: finalState, message: reasonMsg };
     }
     this.log(`⏭ 已跳过账号 ${email}（${reasonMsg}）`);
     if (this.running && !this.paused && !this.alert) {
@@ -550,7 +550,7 @@ export class FlowPoolManager {
   }
 
   /**
-   * 供悬浮窗 / 插件 / 账号池调用：一键跳过某浏览器账号，可选标记为「🚨异常账号」并从勾选列表中剔除（避免重跑时再次选到它）
+   * 供悬浮窗 / 插件 / 账号池调用：一键跳过某浏览器账号，标记为「🚨异常账号」并关闭当前账号（当天不再被打开使用，次日自动恢复复测）
    */
   async skipAndMarkAccount(
     target: { accountId?: number; pid?: number; email?: string },
@@ -599,8 +599,8 @@ export class FlowPoolManager {
     }
 
     const markAbn = opts?.markAbnormal !== false;
-    const uncheck = opts?.uncheckFromPool !== false && markAbn;
-    const reasonText = opts?.reason || (markAbn ? '🚫 标记异常并跳过（已从勾选队列剔除）' : '⏭ 从悬浮窗手动跳过换号');
+    const uncheck = opts?.uncheckFromPool === true;
+    const reasonText = opts?.reason || (markAbn ? '🚨 触发异常限制，已关闭（今日不再打开使用）' : '⏭ 从悬浮窗手动跳过换号');
 
     let abnormalCount = 0;
     let unchecked = false;
@@ -617,12 +617,11 @@ export class FlowPoolManager {
         this.data.settings.accountIds = this.data.settings.accountIds.filter((id) => id !== accountId);
         unchecked = this.data.settings.accountIds.length < prevLen;
       }
+      const targetState: FlowAccountRunState = markAbn ? 'cooldown' : 'skipped';
       if (this.slots.has(accountId)) {
-        await this.skipAccount(accountId, reasonText);
+        await this.skipAccount(accountId, reasonText, targetState);
       } else {
-        if (this.accountStates[accountId]) {
-          this.accountStates[accountId] = { state: 'skipped', message: reasonText };
-        }
+        this.accountStates[accountId] = { state: targetState, message: reasonText };
         if (pid && isPidAlive(pid)) {
           try { await Promise.race([closeChromeProcess(pid), new Promise((r) => setTimeout(r, 10000))]); } catch { }
           try { taskManager.unregisterExternalBrowser(accountId, pid); } catch { }
@@ -632,7 +631,7 @@ export class FlowPoolManager {
       this.save(true);
       this.emit();
       const msg = markAbn
-        ? `已将 ${email || `#${accountId}`} 标记为【🚨异常 ×${abnormalCount}】${unchecked ? '、从轮换勾选剔除' : ''}，并关闭浏览器换下一个号`
+        ? `已将 ${email || `#${accountId}`} 标记为【🚨异常 ×${abnormalCount}】，已直接关闭浏览器换下一个号（今日不再打开使用）`
         : `已跳过并关闭 ${email || `#${accountId}`}，换下一个号`;
       this.log(`🚫 ${msg}`, markAbn ? 'warn' : 'info');
       return { ok: true, email, accountId, abnormalCount, unchecked, message: msg };
@@ -664,8 +663,11 @@ export class FlowPoolManager {
       const numId = Number(id);
       const rec = this.record(numId);
       rec.exhaustedAt = undefined;
+      const cd = this.getAccountCooldownStatus(numId);
       if (this.accountStates[numId]?.state === 'cooldown' || this.accountStates[numId]?.state === 'exhausted') {
-        this.accountStates[numId] = { state: 'queued' };
+        this.accountStates[numId] = cd.inCooldown
+          ? { state: 'cooldown', message: cd.message }
+          : { state: 'queued' };
       }
     }
     this.save();
@@ -1093,27 +1095,16 @@ export class FlowPoolManager {
       const hit = all.find((a: any) => String(a.email || '').trim().toLowerCase() === email);
       if (hit) accountId = hit.id;
     }
-    if (msg?.skip_account) {
-      const shouldMark = msg?.manual_mark !== false;
-      await this.skipAndMarkAccount(
-        { accountId, email, pid: slot?.pid },
-        { markAbnormal: shouldMark, uncheckFromPool: shouldMark, reason: message },
-      );
-      return;
-    }
-    if (accountId != null) {
-      // 同一自然日内不论报多少次都只记录 1 次
-      const res = this.markAbnormal(accountId, 'inc');
-      const cnt = this.record(accountId).abnormalCount || 1;
-      const note = res.alreadyToday ? `今日已记过 1 次，本号累计 ×${cnt}` : `今日首次记录，本号累计 ×${cnt}`;
-      this.log(`🚨 ${email || `#${accountId}`} ${message}（【🚨异常账号】${note}）`, 'warn');
-    }
-    if (!slot) return;
-    slot.lastProgressAt = now() + 190_000;
-    const cnt = this.record(slot.accountId).abnormalCount || 1;
-    slot.message = `🚨 异常活动拦截（本号累计 ×${cnt}）：已暂停 3 分钟，倒计时后自动刷新重试…`;
-    this.syncSlotProgress(slot);
-    this.emit();
+    // 无论是网页自动检测到「异常活动」拦截，还是手动点击跳过/标异常，都直接标记异常并关闭当前账号浏览器，且今日不再打开使用
+    const shouldMark = msg?.manual_mark !== false && msg?.auto_mark !== false;
+    await this.skipAndMarkAccount(
+      { accountId, email, pid: slot?.pid },
+      {
+        markAbnormal: shouldMark,
+        uncheckFromPool: false,
+        reason: message || '🚨 检测到异常活动安全拦截，已关闭（今日不再打开使用）',
+      },
+    );
   }
 
   // ───────────────────────────── 失败熔断
@@ -1145,6 +1136,16 @@ export class FlowPoolManager {
   // ───────────────────────────── 浏览器启动 / 关闭
 
   private async launchAccount(accountId: number): Promise<boolean> {
+    const recCheck = this.record(accountId);
+    const tkCheck = todayKey();
+    const isAbnormalToday =
+      (recCheck.abnormalCount || 0) > 0 &&
+      !recCheck.abnormalRelieved &&
+      (recCheck.lastAbnormalDay === tkCheck || (recCheck.lastAbnormalAt != null && todayKey(recCheck.lastAbnormalAt) === tkCheck));
+    if (isAbnormalToday) {
+      this.accountStates[accountId] = { state: 'cooldown', message: '🚨 今日已触发异常限制，当天暂停使用（次日自动复测）' };
+      return false;
+    }
     const acc = await db.Account.getAccountById(accountId).catch(() => null);
     const email = acc?.email || '';
     if (!email) {

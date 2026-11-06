@@ -116,6 +116,8 @@ export interface FlowAccountRecord {
   dayGenerated?: number;
   /** 最近一次用完（关浏览器）的时间 */
   lastUsedAt?: number;
+  /** 每日更新点数的时间（24h 制 HH:mm，如 "16:25"） */
+  pointsResetTime?: string;
 }
 
 export type FlowSlotPhase =

@@ -1021,12 +1021,14 @@ export class FlowPoolManager {
         const res = await this.server.call(slot.clientId, 'get_points', { force: true }, 15_000);
         const v = res?.data?.remaining_points;
         const finalPts = typeof v === 'number' ? v : (v != null && !isNaN(Number(v)) ? Number(v) : null);
+        const rt = normalizeResetTime24h(res?.data?.reset_time);
+        const rec = this.record(slot.accountId);
+        if (rt) rec.pointsResetTime = rt;
         if (finalPts != null) {
           slot.points = finalPts;
-          const rec = this.record(slot.accountId);
           rec.lastPoints = finalPts;
           if (finalPts < Math.max(1, this.settings.costPerTask)) rec.exhaustedAt = now();
-          this.log(`🔢 ${slot.email} 关闭前最终积分：${finalPts}`);
+          this.log(`🔢 ${slot.email} 关闭前最终积分：${finalPts}${rt ? `（每日 ${rt} 更新）` : ''}`);
         }
       } catch (e: any) {
         this.log(`⚠️ ${slot.email} 关闭前读取积分未响应：${e?.message || e}`, 'warn');
@@ -1236,6 +1238,8 @@ export class FlowPoolManager {
       const res = await this.server.call(slot.clientId, 'get_points', {}, 25_000);
       const v = res?.data?.remaining_points;
       points = typeof v === 'number' ? v : (v != null && !isNaN(Number(v)) ? Number(v) : null);
+      const rt = normalizeResetTime24h(res?.data?.reset_time);
+      if (rt) rec.pointsResetTime = rt;
     } catch (e: any) {
       this.log(`⚠️ ${slot.email} 读取积分失败：${e?.message || e}`, 'warn');
     }
@@ -1565,6 +1569,26 @@ export class FlowPoolManager {
   async shutdown() {
     try { await this.stop(); } catch { }
   }
+}
+
+function normalizeResetTime24h(raw: any): string {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  const m = s.match(/(?:(上午|早上|凌晨|中午|下午|晚上|傍晚)\s*)?(\d{1,2}):(\d{2})(?:\s*(AM|PM|a\.m\.|p\.m\.))?/i);
+  if (!m) return '';
+  const zhPeriod = m[1] || '';
+  let h = parseInt(m[2], 10);
+  const min = parseInt(m[3], 10);
+  const enPeriod = (m[4] || '').toUpperCase().replace(/\./g, '');
+  if (isNaN(h) || isNaN(min) || h < 0 || h > 23 || min < 0 || min > 59) return '';
+  if (zhPeriod === '下午' || zhPeriod === '晚上' || zhPeriod === '傍晚' || enPeriod === 'PM') {
+    if (h < 12) h += 12;
+  } else if (zhPeriod === '中午') {
+    if (h < 11) h += 12;
+  } else if (zhPeriod === '上午' || zhPeriod === '早上' || zhPeriod === '凌晨' || enPeriod === 'AM') {
+    if (h === 12) h = 0;
+  }
+  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
 }
 
 export const flowPoolManager = new FlowPoolManager();

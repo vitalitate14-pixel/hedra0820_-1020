@@ -331,6 +331,22 @@ export default function FlowPool() {
     return state?.accountRecords?.[a.id]?.totalGenerated ?? 0;
   }, [state?.accountRecords]);
 
+  // 判断该账号上次使用后，是否已经跨过了它的「每日更新点数时间」（24h制 HH:mm）
+  const getResetStatus = useCallback((a: AccountItem): { resetTime: string; refreshedSinceUse: boolean; latestResetTs: number } => {
+    const rec = state?.accountRecords?.[a.id];
+    const rt = rec?.pointsResetTime || '';
+    const m = rt.match(/^(\d{2}):(\d{2})$/);
+    if (!m) return { resetTime: '', refreshedSinceUse: false, latestResetTs: 0 };
+    const h = parseInt(m[1], 10);
+    const min = parseInt(m[2], 10);
+    const now = new Date();
+    const todayReset = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, min, 0, 0).getTime();
+    const latestResetTs = now.getTime() >= todayReset ? todayReset : todayReset - 24 * 3600 * 1000;
+    const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
+    const refreshedSinceUse = poolTs > 0 && poolTs < latestResetTs;
+    return { resetTime: rt, refreshedSinceUse, latestResetTs };
+  }, [state?.accountRecords]);
+
   const isUsedToday = useCallback((id: number) => {
     const rec = state?.accountRecords?.[id];
     const ts = rec?.lastUsedAt || rec?.lastRunAt;
@@ -376,7 +392,7 @@ export default function FlowPool() {
     const c = {
       out_6h: 0, out_12h: 0, out_24h: 0, out_48h: 0, never: 0,
       in_6h: 0, in_12h: 0, in_24h: 0,
-      ge_50: 0, ge_20: 0, gt_0: 0, unknown: 0, exhausted: 0,
+      ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
       today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
     };
     for (const a of groupFilteredAccounts) {
@@ -394,12 +410,14 @@ export default function FlowPool() {
       const pts = getAccountPoints(a);
       const st = state?.accountStates?.[a.id];
       const rec = state?.accountRecords?.[a.id];
-      const isExh = st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10);
+      const { refreshedSinceUse } = getResetStatus(a);
+      const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
+      if (refreshedSinceUse) c.reset_ready++;
       if (pts == null && !isExh) c.unknown++;
       if (pts != null && pts >= 50) c.ge_50++;
       if (pts != null && pts >= 20) c.ge_20++;
       if (pts != null && pts > 0) c.gt_0++;
-      if (isExh || (pts != null && pts <= 0)) c.exhausted++;
+      if (isExh || (!refreshedSinceUse && pts != null && pts <= 0)) c.exhausted++;
 
       const td = getAccountTodayCount(a);
       const tot = getAccountTotalCount(a);
@@ -410,7 +428,7 @@ export default function FlowPool() {
       else c.total_gt_0++;
     }
     return c;
-  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, state?.accountStates, state?.accountRecords, settings?.maxPerAccount]);
+  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount]);
 
   const accountStats = useMemo(() => {
     let selected = 0, active = 0, unusedToday = 0, finished = 0, problem = 0;
@@ -469,8 +487,10 @@ export default function FlowPool() {
         const pts = getAccountPoints(a);
         const st = state?.accountStates?.[a.id];
         const rec = state?.accountRecords?.[a.id];
-        const isExh = st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10);
+        const { refreshedSinceUse } = getResetStatus(a);
+        const isExh = !refreshedSinceUse && (st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10));
         switch (pointsFilter) {
+          case 'reset_ready': if (!refreshedSinceUse) return false; break;
           case 'ge_50': if (pts == null || pts < 50) return false; break;
           case 'ge_20': if (pts == null || pts < 20) return false; break;
           case 'gt_0': if (pts == null || pts <= 0) return false; break;
@@ -519,12 +539,17 @@ export default function FlowPool() {
           case 'points_asc': return (getAccountPoints(a) ?? 999999) - (getAccountPoints(b) ?? 999999);
           case 'today_asc': return getAccountTodayCount(a) - getAccountTodayCount(b) || getAccountLastTime(a) - getAccountLastTime(b);
           case 'total_desc': return getAccountTotalCount(b) - getAccountTotalCount(a);
+          case 'reset_time_asc': {
+            const ra = state?.accountRecords?.[a.id]?.pointsResetTime || '99:99';
+            const rb = state?.accountRecords?.[b.id]?.pointsResetTime || '99:99';
+            return ra.localeCompare(rb);
+          }
           default: return 0;
         }
       });
     }
     return list;
-  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount]);
+  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus]);
 
   const hasExtraFilter = subTagsInclude.length > 0 || subTagsExclude.length > 0 || timeFilter !== 'all' || pointsFilter !== 'all' || outputFilter !== 'all' || sortBy !== 'default' || accountView !== 'all' || !!search.trim();
   const resetExtraFilters = () => {
@@ -747,6 +772,26 @@ export default function FlowPool() {
         const st = state.accountStates[a.id];
         const v = slot ? slot.points : (st?.points ?? state.accountRecords[a.id]?.lastPoints);
         return v == null ? <Text type="secondary">-</Text> : v;
+      },
+    },
+    {
+      title: '每日更新点数时间', width: 150,
+      render: (_: any, a: AccountItem) => {
+        const { resetTime, refreshedSinceUse } = getResetStatus(a);
+        if (!resetTime) {
+          return (
+            <Tooltip title="下次运行该账号读积分时会自动记录每日重置时间（24h制）">
+              <Text type="secondary">-</Text>
+            </Tooltip>
+          );
+        }
+        return (
+          <Tooltip title={refreshedSinceUse ? `每天 ${resetTime} 更新点数；自上次使用后已跨过更新时间，点数已刷新！` : `每天 ${resetTime}（24小时制）自动更新点数`}>
+            {refreshedSinceUse
+              ? <Tag color="green" style={{ margin: 0 }}>{resetTime} · 已刷新</Tag>
+              : <Tag style={{ margin: 0 }}>{resetTime}</Tag>}
+          </Tooltip>
+        );
       },
     },
     {
@@ -1117,11 +1162,12 @@ export default function FlowPool() {
                       />
                       <Select
                         size="small"
-                        style={{ width: 195 }}
+                        style={{ width: 210 }}
                         value={pointsFilter}
                         onChange={(v) => { setPointsFilter(v); setAccountPage(1); }}
                         options={[
                           { value: 'all', label: `💎 全部剩余积分 (${groupFilteredAccounts.length})` },
+                          { value: 'reset_ready', label: `🔄 已过更新时间·已刷新 (${filterCounts.reset_ready})` },
                           { value: 'ge_50', label: `💎 ≥ 50 分 (${filterCounts.ge_50})` },
                           { value: 'ge_20', label: `💎 ≥ 20 分充足 (${filterCounts.ge_20})` },
                           { value: 'gt_0', label: `✅ > 0 分可用 (${filterCounts.gt_0})` },
@@ -1156,6 +1202,7 @@ export default function FlowPool() {
                           { value: 'points_asc', label: '💎 剩余积分：低 → 高' },
                           { value: 'today_asc', label: '🌱 今日产出：少 → 多' },
                           { value: 'total_desc', label: '🎬 累计产出：高 → 低' },
+                          { value: 'reset_time_asc', label: '🕒 每日更新时间：早 → 晚' },
                         ]}
                       />
                       {hasExtraFilter ? (

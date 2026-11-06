@@ -12,7 +12,7 @@ import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAliv
 import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, dismissFlowOnboardingExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -930,7 +930,13 @@ export class FlowPoolManager {
       const row = rowId ? this.rowById(rowId) : undefined;
       if (!row || row.status !== 'running' || slot.finalizing.has(row.id)) return;
       if (msg.status === 'success') this.startFinalize(slot, row, String(msg.download_path || ''));
-      else if (msg.status === 'failed') {
+      else if (msg.status === 'generating') {
+        const cleanProgress = String(msg.message || '').trim();
+        if (cleanProgress) {
+          row.message = `${cleanProgress}（${slot.email}）`;
+          this.emit();
+        }
+      } else if (msg.status === 'failed') {
         // 插件内部可能还会自动重试这一条，以本批结束时的汇总结果为准，这里只做提示
         const cleanMsg = String(msg.message || '未知原因').replace(/^(提交失败:\s*|未提交生成：\s*)/, '');
         row.message = `插件报告失败（等本批结束确认）：${cleanMsg}`;
@@ -1234,6 +1240,37 @@ export class FlowPoolManager {
   private async closeSlot(slot: Slot, state: FlowAccountRunState, message?: string) {
     if (!this.slots.has(slot.accountId)) return;
     const pid = slot.pid;
+    // 关闭浏览器前，先确保所有正在落盘或正在下载中的视频文件全部完成（仅在非手动停止且浏览器存活时执行）
+    if (this.running && slot.worked && pid && isPidAlive(pid)) {
+      if (slot.finalizing.size > 0) {
+        slot.phase = 'probing';
+        slot.message = '⏳ 正在等待视频保存完成后再关闭浏览器…';
+        this.emit();
+        try { await Promise.all([...slot.finalizing.values()]); } catch { }
+      }
+      for (let waitIdx = 0; waitIdx < 60 && this.running && isPidAlive(pid); waitIdx++) {
+        let activeCount = 0;
+        if (slot.clientId && this.server.clients.has(slot.clientId)) {
+          try {
+            const dlRes = await this.server.call(slot.clientId, 'get_active_downloads', {}, 4000);
+            activeCount = Number(dlRes?.data?.count) || 0;
+          } catch { }
+        }
+        const dirs = getProfileDownloadDirs(slot.profileRoot, this.settings.outputDir);
+        const hasCr = hasActiveCrdownload(dirs);
+        if (activeCount <= 0 && !hasCr && slot.finalizing.size === 0) break;
+        if (waitIdx === 0) {
+          this.log(`⏳ ${slot.email} 检测到仍有视频文件正在下载中，等待下载完成后再关闭浏览器…`);
+        }
+        slot.phase = 'probing';
+        slot.message = `⏳ 正在等待浏览器内文件下载完成（${waitIdx * 2}s）后再关闭…`;
+        this.emit();
+        await new Promise((r) => setTimeout(r, 2000));
+        if (slot.finalizing.size > 0) {
+          try { await Promise.all([...slot.finalizing.values()]); } catch { }
+        }
+      }
+    }
     // 关闭浏览器前，再读取一次最终剩余积分（仅在已工作过且插件连接存活、非手动停止时执行）
     if (this.running && slot.worked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
       slot.phase = 'probing';
@@ -1436,6 +1473,11 @@ export class FlowPoolManager {
 
     const pending = this.dispatchable();
     if (!pending.length) {
+      if (slot.finalizing.size) {
+        slot.phase = 'idle';
+        slot.message = '等视频保存完再关闭浏览器…';
+        return;
+      }
       slot.phase = 'idle';
       slot.message = '没有待生成的任务了';
       if (!this.hasRunningWork()) await this.closeSlot(slot, 'finished', '任务已全部完成');
@@ -1746,7 +1788,7 @@ export class FlowPoolManager {
   }
 
   private hasRunningWork() {
-    return [...this.slots.values()].some((s) => s.chunkRowIds.length > 0);
+    return [...this.slots.values()].some((s) => s.chunkRowIds.length > 0 || s.finalizing.size > 0);
   }
 
   /**

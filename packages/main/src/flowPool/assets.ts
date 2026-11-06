@@ -399,6 +399,33 @@ export function findDownloadedByName(dirs: string[], fileName: string): string |
   return hits[0];
 }
 
+/** 检查下载目录（及 Flow/、HedraFlow/ 下两层子目录）中是否有正在下载的临时文件 (.crdownload) */
+export function hasActiveCrdownload(downloadDirOrDirs: string | string[]): boolean {
+  const dirs = Array.isArray(downloadDirOrDirs) ? downloadDirOrDirs : [downloadDirOrDirs];
+  const allDirs = [...new Set([...dirs, join(homedir(), 'Downloads')].filter(Boolean))];
+  const nowMs = Date.now();
+  const checkDir = (dir: string, depth: number): boolean => {
+    let ents: import('node:fs').Dirent[] = [];
+    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+    for (const e of ents) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth > 0 && checkDir(full, depth - 1)) return true;
+      } else if (e.name.toLowerCase().endsWith('.crdownload')) {
+        try {
+          const st = statSync(full);
+          if (nowMs - st.mtimeMs < 180_000) return true;
+        } catch { }
+      }
+    }
+    return false;
+  };
+  for (const d of allDirs) {
+    if (checkDir(join(d, 'Flow'), 2) || checkDir(join(d, 'HedraFlow'), 2) || checkDir(d, 0)) return true;
+  }
+  return false;
+}
+
 /** 把下载好的视频移动到输出目录，命名为「图片组名字.mp4」（已存在则覆盖旧的） */
 export const OLD_VIDEO_TRASH = '_旧视频回收站';
 

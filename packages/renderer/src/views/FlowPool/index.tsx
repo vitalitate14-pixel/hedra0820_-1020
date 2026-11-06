@@ -49,8 +49,9 @@ const ACCOUNT_STATE: Record<FlowAccountRunState, { color: string; text: string }
   cooldown: { color: 'purple', text: '冷却中' },
 };
 
-type AccountItem = { id: number; email: string; tags: string[]; order?: number };
+type AccountItem = { id: number; email: string; tags: string[]; order?: number; lastOpenedAt?: number; note?: string };
 const UNTAGGED_KEY = '__UNTAGGED__';
+const NO_SUBTAG_KEY = '__NO_SUBTAG__';
 
 /** 报警声：触发时只响三声，不再循环一直响 */
 function useAlarmSound(active: boolean) {
@@ -108,6 +109,13 @@ export default function FlowPool() {
   const [accountView, setAccountView] = useState<string>('all');
   const [pinActive, setPinActive] = useState<boolean>(true);
   const [search, setSearch] = useState('');
+  const [subTagsInclude, setSubTagsInclude] = useState<string[]>([]);
+  const [subTagsExclude, setSubTagsExclude] = useState<string[]>([]);
+  const [timeFilter, setTimeFilter] = useState<string>('all');
+  const [timeBasis, setTimeBasis] = useState<'pool' | 'any'>(() => (localStorage.getItem('flowPool_timeBasis') === 'any' ? 'any' : 'pool'));
+  const [pointsFilter, setPointsFilter] = useState<string>('all');
+  const [outputFilter, setOutputFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<string>('default');
   const [rowFilter, setRowFilter] = useState<string>('all');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [rowPage, setRowPage] = useState<number>(1);
@@ -131,12 +139,20 @@ export default function FlowPool() {
       const list: any[] = await (window as any).db.Account.getAllAccounts();
       const ids = list.map((a) => a.id);
       const meta = ids.length ? await IPC.send('getAccountMeta', ids) : {};
-      const items: AccountItem[] = list.map((a) => ({
-        id: a.id,
-        email: a.email,
-        tags: stripOrdTags(meta?.[a.id]?.tags || []),
-        order: getOrderFromMeta(meta?.[a.id]),
-      }));
+      const items: AccountItem[] = list.map((a) => {
+        const m = meta?.[a.id];
+        const groupOpenTimes = m?.lastOpenTimeByGroup ? Object.values(m.lastOpenTimeByGroup as Record<string, number>) : [];
+        const lastOpenedAt = Math.max(Number(a.lastOpenedTimestamp) || 0, ...groupOpenTimes.map((v) => Number(v) || 0));
+        const rawTags = [...stripOrdTags(m?.tags || []), ...((m?.badges || []).filter(Boolean))];
+        return {
+          id: a.id,
+          email: a.email,
+          tags: Array.from(new Set(rawTags)),
+          order: getOrderFromMeta(m),
+          lastOpenedAt: lastOpenedAt > 0 ? lastOpenedAt : undefined,
+          note: m?.note ? String(m.note).replace(/<[^>]*>/g, '').trim() : undefined,
+        };
+      });
       items.sort((a, b) => {
         const oa = a.order ?? Number.MAX_SAFE_INTEGER;
         const ob = b.order ?? Number.MAX_SAFE_INTEGER;
@@ -294,6 +310,27 @@ export default function FlowPool() {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }, [state]);
 
+  const getAccountLastTime = useCallback((a: AccountItem) => {
+    const rec = state?.accountRecords?.[a.id];
+    const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
+    return timeBasis === 'any' ? Math.max(poolTs, a.lastOpenedAt || 0) : poolTs;
+  }, [state?.accountRecords, timeBasis]);
+
+  const getAccountPoints = useCallback((a: AccountItem): number | null | undefined => {
+    const slot = state?.slots.find((s) => s.accountId === a.id);
+    const st = state?.accountStates?.[a.id];
+    return slot ? slot.points : (st?.points ?? state?.accountRecords?.[a.id]?.lastPoints);
+  }, [state?.slots, state?.accountStates, state?.accountRecords]);
+
+  const getAccountTodayCount = useCallback((a: AccountItem): number => {
+    const rec = state?.accountRecords?.[a.id];
+    return rec?.dayKey === todayStr ? (rec?.dayGenerated || 0) : 0;
+  }, [state?.accountRecords, todayStr]);
+
+  const getAccountTotalCount = useCallback((a: AccountItem): number => {
+    return state?.accountRecords?.[a.id]?.totalGenerated ?? 0;
+  }, [state?.accountRecords]);
+
   const isUsedToday = useCallback((id: number) => {
     const rec = state?.accountRecords?.[id];
     const ts = rec?.lastUsedAt || rec?.lastRunAt;
@@ -317,6 +354,64 @@ export default function FlowPool() {
     });
   }, [accounts, enabledGroups, excludedGroups]);
 
+  // 统计当前参与账号池（groupFilteredAccounts）内部的「子标签」分布
+  const poolSubTags = useMemo(() => {
+    const hideSet = enabledGroups.length === 1 ? new Set(enabledGroups) : new Set<string>();
+    const map = new Map<string, number>();
+    let noSubTag = 0;
+    for (const a of groupFilteredAccounts) {
+      const sub = a.tags.filter((t) => !hideSet.has(t));
+      if (!sub.length) noSubTag++;
+      for (const t of sub) map.set(t, (map.get(t) || 0) + 1);
+    }
+    const entries = Array.from(map.entries()).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0], 'zh'));
+    return { entries, noSubTag, hideSet };
+  }, [groupFilteredAccounts, enabledGroups]);
+
+  // 统计时间 / 积分 / 产出各筛选项在当前参与池中的实时数量
+  const filterCounts = useMemo(() => {
+    const now = Date.now();
+    const H = 3600 * 1000;
+    const maxV = settings?.maxPerAccount || 4;
+    const c = {
+      out_6h: 0, out_12h: 0, out_24h: 0, out_48h: 0, never: 0,
+      in_6h: 0, in_12h: 0, in_24h: 0,
+      ge_50: 0, ge_20: 0, gt_0: 0, unknown: 0, exhausted: 0,
+      today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
+    };
+    for (const a of groupFilteredAccounts) {
+      const ts = getAccountLastTime(a);
+      const age = ts > 0 ? now - ts : Infinity;
+      if (!ts) c.never++;
+      if (age >= 6 * H) c.out_6h++;
+      if (age >= 12 * H) c.out_12h++;
+      if (age >= 24 * H) c.out_24h++;
+      if (age >= 48 * H) c.out_48h++;
+      if (ts > 0 && age < 6 * H) c.in_6h++;
+      if (ts > 0 && age < 12 * H) c.in_12h++;
+      if (ts > 0 && age < 24 * H) c.in_24h++;
+
+      const pts = getAccountPoints(a);
+      const st = state?.accountStates?.[a.id];
+      const rec = state?.accountRecords?.[a.id];
+      const isExh = st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10);
+      if (pts == null && !isExh) c.unknown++;
+      if (pts != null && pts >= 50) c.ge_50++;
+      if (pts != null && pts >= 20) c.ge_20++;
+      if (pts != null && pts > 0) c.gt_0++;
+      if (isExh || (pts != null && pts <= 0)) c.exhausted++;
+
+      const td = getAccountTodayCount(a);
+      const tot = getAccountTotalCount(a);
+      if (td === 0) c.today_0++;
+      else if (td < maxV) c.today_partial++;
+      if (td >= maxV) c.today_full++;
+      if (tot === 0) c.total_0++;
+      else c.total_gt_0++;
+    }
+    return c;
+  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, state?.accountStates, state?.accountRecords, settings?.maxPerAccount]);
+
   const accountStats = useMemo(() => {
     let selected = 0, active = 0, unusedToday = 0, finished = 0, problem = 0;
     for (const a of groupFilteredAccounts) {
@@ -331,11 +426,72 @@ export default function FlowPool() {
     return { total: groupFilteredAccounts.length, selected, active, unusedToday, finished, problem };
   }, [groupFilteredAccounts, selectedIdSet, state?.slots, state?.accountStates, isUsedToday]);
 
-  // 2) 再按顶部快捷视图 + 搜索词过滤，并支持运行中账号置顶
+  // 2) 再按子标签、时间、积分、产出、顶部快捷视图 + 搜索词过滤，并支持快捷排序 & 运行中账号置顶
   const shownAccounts = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const now = Date.now();
+    const H = 3600 * 1000;
+    const maxV = settings?.maxPerAccount || 4;
+
     const list = groupFilteredAccounts.filter((a) => {
-      if (q && !a.email.toLowerCase().includes(q) && !a.tags.some((t) => t.toLowerCase().includes(q))) return false;
+      if (q && !a.email.toLowerCase().includes(q) && !a.tags.some((t) => t.toLowerCase().includes(q)) && !(a.note && a.note.toLowerCase().includes(q))) return false;
+
+      // 子标签过滤
+      const sub = a.tags.filter((t) => !poolSubTags.hideSet.has(t));
+      if (subTagsExclude.length) {
+        if (subTagsExclude.includes(NO_SUBTAG_KEY) && sub.length === 0) return false;
+        if (a.tags.some((t) => subTagsExclude.includes(t))) return false;
+      }
+      if (subTagsInclude.length) {
+        const hitNoSub = subTagsInclude.includes(NO_SUBTAG_KEY) && sub.length === 0;
+        const hitTag = a.tags.some((t) => subTagsInclude.includes(t));
+        if (!hitNoSub && !hitTag) return false;
+      }
+
+      // 最近使用时间过滤
+      if (timeFilter !== 'all') {
+        const ts = getAccountLastTime(a);
+        const age = ts > 0 ? now - ts : Infinity;
+        switch (timeFilter) {
+          case 'never': if (ts > 0) return false; break;
+          case 'out_6h': if (age < 6 * H) return false; break;
+          case 'out_12h': if (age < 12 * H) return false; break;
+          case 'out_24h': if (age < 24 * H) return false; break;
+          case 'out_48h': if (age < 48 * H) return false; break;
+          case 'in_6h': if (!ts || age >= 6 * H) return false; break;
+          case 'in_12h': if (!ts || age >= 12 * H) return false; break;
+          case 'in_24h': if (!ts || age >= 24 * H) return false; break;
+        }
+      }
+
+      // 剩余积分过滤
+      if (pointsFilter !== 'all') {
+        const pts = getAccountPoints(a);
+        const st = state?.accountStates?.[a.id];
+        const rec = state?.accountRecords?.[a.id];
+        const isExh = st?.state === 'exhausted' || !!rec?.exhaustedAt || (pts != null && pts < 10);
+        switch (pointsFilter) {
+          case 'ge_50': if (pts == null || pts < 50) return false; break;
+          case 'ge_20': if (pts == null || pts < 20) return false; break;
+          case 'gt_0': if (pts == null || pts <= 0) return false; break;
+          case 'unknown': if (pts != null || isExh) return false; break;
+          case 'exhausted': if (!isExh && (pts == null || pts > 0)) return false; break;
+        }
+      }
+
+      // 今日/历史产出过滤
+      if (outputFilter !== 'all') {
+        const td = getAccountTodayCount(a);
+        const tot = getAccountTotalCount(a);
+        switch (outputFilter) {
+          case 'today_0': if (td !== 0) return false; break;
+          case 'today_partial': if (td <= 0 || td >= maxV) return false; break;
+          case 'today_full': if (td < maxV) return false; break;
+          case 'total_0': if (tot !== 0) return false; break;
+          case 'total_gt_0': if (tot <= 0) return false; break;
+        }
+      }
+
       const slot = state?.slots.find((s) => s.accountId === a.id);
       const st = state?.accountStates?.[a.id];
       switch (accountView) {
@@ -347,12 +503,45 @@ export default function FlowPool() {
         default: return true;
       }
     });
-    if (pinActive && state?.slots?.length) {
-      const activeSet = new Set(state.slots.map((s) => s.accountId));
-      return [...list].sort((a, b) => (activeSet.has(b.id) ? 1 : 0) - (activeSet.has(a.id) ? 1 : 0));
+
+    const activeSet = new Set((state?.slots || []).map((s) => s.accountId));
+    if (sortBy !== 'default' || (pinActive && activeSet.size > 0)) {
+      return [...list].sort((a, b) => {
+        if (pinActive && activeSet.size > 0) {
+          const pa = activeSet.has(a.id) ? 1 : 0;
+          const pb = activeSet.has(b.id) ? 1 : 0;
+          if (pa !== pb) return pb - pa;
+        }
+        switch (sortBy) {
+          case 'oldest_used': return getAccountLastTime(a) - getAccountLastTime(b);
+          case 'newest_used': return getAccountLastTime(b) - getAccountLastTime(a);
+          case 'points_desc': return (getAccountPoints(b) ?? -1) - (getAccountPoints(a) ?? -1);
+          case 'points_asc': return (getAccountPoints(a) ?? 999999) - (getAccountPoints(b) ?? 999999);
+          case 'today_asc': return getAccountTodayCount(a) - getAccountTodayCount(b) || getAccountLastTime(a) - getAccountLastTime(b);
+          case 'total_desc': return getAccountTotalCount(b) - getAccountTotalCount(a);
+          default: return 0;
+        }
+      });
     }
     return list;
-  }, [groupFilteredAccounts, search, accountView, selectedIdSet, state?.slots, state?.accountStates, isUsedToday, pinActive]);
+  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount]);
+
+  const hasExtraFilter = subTagsInclude.length > 0 || subTagsExclude.length > 0 || timeFilter !== 'all' || pointsFilter !== 'all' || outputFilter !== 'all' || sortBy !== 'default' || accountView !== 'all' || !!search.trim();
+  const resetExtraFilters = () => {
+    setSubTagsInclude([]);
+    setSubTagsExclude([]);
+    setTimeFilter('all');
+    setPointsFilter('all');
+    setOutputFilter('all');
+    setSortBy('default');
+    setAccountView('all');
+    setSearch('');
+    setAccountPage(1);
+  };
+  const toggleSubTagInclude = (tag: string) => {
+    setAccountPage(1);
+    setSubTagsInclude((prev) => (prev.includes(tag) ? prev.filter((x) => x !== tag) : [...prev, tag]));
+  };
 
   const setAccountSelection = (ids: number[]) => {
     // 保持账号管理里的顺序，并自动剔除已被「排除分组」排除的账号
@@ -483,11 +672,24 @@ export default function FlowPool() {
 
   const accountColumns = [
     {
-      title: '邮箱 / 分组', dataIndex: 'email', width: 280, ellipsis: true,
+      title: '邮箱 / 分组（点标签可筛选）', dataIndex: 'email', width: 290, ellipsis: true,
       render: (v: string, a: AccountItem) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-          <Tooltip title={v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
-          {a.tags.map((t) => <Tag key={t} style={{ margin: 0 }}>{t}</Tag>)}
+          <Tooltip title={a.note ? `${v}\n备注：${a.note}` : v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
+          {a.tags.map((t) => {
+            const active = subTagsInclude.includes(t);
+            return (
+              <Tooltip key={t} title={active ? `点击取消「${t}」筛选` : `点击只看包含「${t}」的账号`}>
+                <Tag
+                  color={active ? 'blue' : undefined}
+                  style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
+                  onClick={() => toggleSubTagInclude(t)}
+                >
+                  {t}
+                </Tag>
+              </Tooltip>
+            );
+          })}
         </div>
       ),
     },
@@ -548,19 +750,30 @@ export default function FlowPool() {
       },
     },
     {
-      title: '今天用过', width: 150,
+      title: timeBasis === 'any' ? '最近使用(综合)' : '最近使用(轮换池)', width: 175,
       render: (_: any, a: AccountItem) => {
         const rec = state.accountRecords[a.id];
-        const ts = rec?.lastUsedAt || rec?.lastRunAt;
-        if (!ts) return <Text type="secondary">-</Text>;
+        const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
+        const ts = getAccountLastTime(a);
+        if (!ts) return <Text type="secondary">从未用过</Text>;
         const d = new Date(ts);
         const isToday = d.toDateString() === new Date().toDateString();
         const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
         const todayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
         const n = rec?.dayKey === todayKey ? (rec?.dayGenerated || 0) : 0;
-        return isToday
-          ? <Tag color="orange">今天 {hm} 用过{n ? ` · ${n} 条` : ''}</Tag>
-          : <Text type="secondary">{d.getMonth() + 1}/{d.getDate()} {hm}</Text>;
+        const hoursAgo = Math.max(0, (Date.now() - ts) / 3600000);
+        const rel = hoursAgo < 1 ? `${Math.max(1, Math.round(hoursAgo * 60))}m前` : hoursAgo < 48 ? `${hoursAgo.toFixed(1)}h前` : `${Math.floor(hoursAgo / 24)}天前`;
+        const tipLines = [
+          poolTs ? `轮换池上次：${new Date(poolTs).toLocaleString()}` : '轮换池上次：从未跑过',
+          a.lastOpenedAt ? `浏览器打开：${new Date(a.lastOpenedAt).toLocaleString()}` : '',
+        ].filter(Boolean).join('\n');
+        return (
+          <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{tipLines}</div>}>
+            {isToday
+              ? <Tag color="orange" style={{ margin: 0 }}>{rel} · 今天{hm}{n ? ` (${n}条)` : ''}</Tag>
+              : <Text type="secondary">{rel} · {d.getMonth() + 1}/{d.getDate()} {hm}</Text>}
+          </Tooltip>
+        );
       },
     },
     {
@@ -788,35 +1001,169 @@ export default function FlowPool() {
               label: `账号池（已选 ${selectedIds.length} / 参与组共 ${groupFilteredAccounts.length}）`,
               children: (
                 <>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
-                    <Text strong>参与分组（自动记住）：</Text>
-                    <Select
-                      mode="multiple"
-                      allowClear
-                      maxTagCount="responsive"
-                      placeholder="默认包含全部分组（点此只选需要参与轮换的分组）"
-                      style={{ minWidth: 320, flex: 1 }}
-                      value={enabledGroups}
-                      onChange={(vals) => updateGroupFilter(vals, excludedGroups)}
-                      options={[
-                        ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
-                        ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
-                      ]}
-                    />
-                    <Text strong style={{ marginLeft: 8 }}>排除不参与的组：</Text>
-                    <Select
-                      mode="multiple"
-                      allowClear
-                      maxTagCount="responsive"
-                      placeholder="选择不参与轮换的分组（直接隐藏）"
-                      style={{ minWidth: 260, flex: 1 }}
-                      value={excludedGroups}
-                      onChange={(vals) => updateGroupFilter(enabledGroups, vals)}
-                      options={[
-                        ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
-                        ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
-                      ]}
-                    />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                      <Text strong>参与分组（自动记住）：</Text>
+                      <Select
+                        mode="multiple"
+                        allowClear
+                        maxTagCount="responsive"
+                        placeholder="默认包含全部分组（点此只选需要参与轮换的分组）"
+                        style={{ minWidth: 300, flex: 1 }}
+                        value={enabledGroups}
+                        onChange={(vals) => updateGroupFilter(vals, excludedGroups)}
+                        options={[
+                          ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
+                          ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
+                        ]}
+                      />
+                      <Text strong style={{ marginLeft: 8 }}>排除不参与的组：</Text>
+                      <Select
+                        mode="multiple"
+                        allowClear
+                        maxTagCount="responsive"
+                        placeholder="选择不参与轮换的分组（直接隐藏）"
+                        style={{ minWidth: 240, flex: 1 }}
+                        value={excludedGroups}
+                        onChange={(vals) => updateGroupFilter(enabledGroups, vals)}
+                        options={[
+                          ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
+                          ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
+                        ]}
+                      />
+                    </div>
+                    {poolSubTags.entries.length > 0 ? (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', paddingTop: 4, borderTop: '1px dashed #cbd5e1' }}>
+                        <Text strong style={{ fontSize: 12 }}>当前池内标签筛选：</Text>
+                        <Tag
+                          color={subTagsInclude.length === 0 ? 'blue' : undefined}
+                          style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
+                          onClick={() => { setSubTagsInclude([]); setAccountPage(1); }}
+                        >
+                          全部 ({groupFilteredAccounts.length})
+                        </Tag>
+                        {poolSubTags.entries.map(([t, cnt]) => {
+                          const active = subTagsInclude.includes(t);
+                          return (
+                            <Tag
+                              key={t}
+                              color={active ? 'blue' : 'green'}
+                              style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: active ? 600 : 400 }}
+                              onClick={() => toggleSubTagInclude(t)}
+                            >
+                              {t} ({cnt})
+                            </Tag>
+                          );
+                        })}
+                        {poolSubTags.noSubTag > 0 ? (
+                          <Tag
+                            color={subTagsInclude.includes(NO_SUBTAG_KEY) ? 'blue' : undefined}
+                            style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
+                            onClick={() => toggleSubTagInclude(NO_SUBTAG_KEY)}
+                          >
+                            无其他子标签 ({poolSubTags.noSubTag})
+                          </Tag>
+                        ) : null}
+                        <Select
+                          size="small"
+                          mode="multiple"
+                          allowClear
+                          maxTagCount="responsive"
+                          placeholder="排除池内某标签"
+                          style={{ minWidth: 180, marginLeft: 'auto' }}
+                          value={subTagsExclude}
+                          onChange={(vals) => { setSubTagsExclude(vals); setAccountPage(1); }}
+                          options={[
+                            ...poolSubTags.entries.map(([t, cnt]) => ({ value: t, label: `排除: ${t} (${cnt})` })),
+                            ...(poolSubTags.noSubTag > 0 ? [{ value: NO_SUBTAG_KEY, label: `排除: 无其他子标签 (${poolSubTags.noSubTag})` }] : []),
+                          ]}
+                        />
+                      </div>
+                    ) : null}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', paddingTop: 4, borderTop: '1px dashed #cbd5e1' }}>
+                      <Text strong style={{ fontSize: 12 }}>多维筛选：</Text>
+                      <Tooltip title="选择「6h/12h/24h 内外」判断所依据的时间基准">
+                        <Segmented
+                          size="small"
+                          value={timeBasis}
+                          onChange={(v) => {
+                            const next = v as 'pool' | 'any';
+                            setTimeBasis(next);
+                            localStorage.setItem('flowPool_timeBasis', next);
+                            setAccountPage(1);
+                          }}
+                          options={[
+                            { label: '按轮换池时间', value: 'pool' },
+                            { label: '含手动打开时间', value: 'any' },
+                          ]}
+                        />
+                      </Tooltip>
+                      <Select
+                        size="small"
+                        style={{ width: 205 }}
+                        value={timeFilter}
+                        onChange={(v) => { setTimeFilter(v); setAccountPage(1); }}
+                        options={[
+                          { value: 'all', label: `🕒 全部使用时间 (${groupFilteredAccounts.length})` },
+                          { value: 'out_6h', label: `🟢 6h 外未用 (${filterCounts.out_6h})` },
+                          { value: 'out_12h', label: `🟢 12h 外未用 (${filterCounts.out_12h})` },
+                          { value: 'out_24h', label: `🟢 24h 外未用 (${filterCounts.out_24h})` },
+                          { value: 'out_48h', label: `🟢 48h 外未用 (${filterCounts.out_48h})` },
+                          { value: 'never', label: `🆕 从未用过 (${filterCounts.never})` },
+                          { value: 'in_6h', label: `⚡ 6h 内用过 (${filterCounts.in_6h})` },
+                          { value: 'in_12h', label: `⚡ 12h 内用过 (${filterCounts.in_12h})` },
+                          { value: 'in_24h', label: `⚡ 24h 内用过 (${filterCounts.in_24h})` },
+                        ]}
+                      />
+                      <Select
+                        size="small"
+                        style={{ width: 195 }}
+                        value={pointsFilter}
+                        onChange={(v) => { setPointsFilter(v); setAccountPage(1); }}
+                        options={[
+                          { value: 'all', label: `💎 全部剩余积分 (${groupFilteredAccounts.length})` },
+                          { value: 'ge_50', label: `💎 ≥ 50 分 (${filterCounts.ge_50})` },
+                          { value: 'ge_20', label: `💎 ≥ 20 分充足 (${filterCounts.ge_20})` },
+                          { value: 'gt_0', label: `✅ > 0 分可用 (${filterCounts.gt_0})` },
+                          { value: 'unknown', label: `❓ 未知积分 (${filterCounts.unknown})` },
+                          { value: 'exhausted', label: `🪫 积分不足/耗尽 (${filterCounts.exhausted})` },
+                        ]}
+                      />
+                      <Select
+                        size="small"
+                        style={{ width: 205 }}
+                        value={outputFilter}
+                        onChange={(v) => { setOutputFilter(v); setAccountPage(1); }}
+                        options={[
+                          { value: 'all', label: `🎬 全部产出状态 (${groupFilteredAccounts.length})` },
+                          { value: 'today_0', label: `🌱 今日 0 产 (${filterCounts.today_0})` },
+                          { value: 'today_partial', label: `⏳ 今日已产未满 (${filterCounts.today_partial})` },
+                          { value: 'today_full', label: `🏁 今日已满上限 (${filterCounts.today_full})` },
+                          { value: 'total_0', label: `🆕 累计 0 产 (${filterCounts.total_0})` },
+                          { value: 'total_gt_0', label: `🎬 累计有产出 (${filterCounts.total_gt_0})` },
+                        ]}
+                      />
+                      <Select
+                        size="small"
+                        style={{ width: 185 }}
+                        value={sortBy}
+                        onChange={(v) => { setSortBy(v); setAccountPage(1); }}
+                        options={[
+                          { value: 'default', label: '↕ 默认列表顺序' },
+                          { value: 'oldest_used', label: '⏳ 最久未用优先（推荐）' },
+                          { value: 'newest_used', label: '⚡ 最近使用优先' },
+                          { value: 'points_desc', label: '💎 剩余积分：高 → 低' },
+                          { value: 'points_asc', label: '💎 剩余积分：低 → 高' },
+                          { value: 'today_asc', label: '🌱 今日产出：少 → 多' },
+                          { value: 'total_desc', label: '🎬 累计产出：高 → 低' },
+                        ]}
+                      />
+                      {hasExtraFilter ? (
+                        <Button size="small" type="link" onClick={resetExtraFilters} style={{ padding: '0 4px' }}>
+                          重置筛选 (当前命中 {shownAccounts.length}/{groupFilteredAccounts.length})
+                        </Button>
+                      ) : null}
+                    </div>
                   </div>
                   <Space wrap style={{ marginBottom: 8, justifyContent: 'space-between', width: '100%' }}>
                     <Space wrap>
@@ -832,11 +1179,16 @@ export default function FlowPool() {
                           { label: `异常/耗尽 ${accountStats.problem}`, value: 'problem' },
                         ]}
                       />
-                      <Input.Search allowClear placeholder="搜索邮箱或标签" style={{ width: 200 }} onSearch={(v) => { setSearch(v); setAccountPage(1); }} onChange={(e) => { if (!e.target.value) { setSearch(''); setAccountPage(1); } }} />
+                      <Input.Search allowClear placeholder="搜索邮箱/标签/备注" style={{ width: 190 }} value={search} onSearch={(v) => { setSearch(v); setAccountPage(1); }} onChange={(e) => { setSearch(e.target.value); setAccountPage(1); }} />
                     </Space>
                     <Space wrap>
                       <span>置顶运行中 <Switch size="small" checked={pinActive} onChange={setPinActive} /></span>
-                      <Button size="small" type="primary" ghost onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.map((a) => a.id)])}>全选当前列表 ({shownAccounts.length})</Button>
+                      <Tooltip title="清空之前的勾选，只勾选当前筛选出来的这些账号（运行中窗口不受影响）">
+                        <Button size="small" type="primary" onClick={() => setAccountSelection(shownAccounts.map((a) => a.id))}>仅勾选当前列表 ({shownAccounts.length})</Button>
+                      </Tooltip>
+                      <Tooltip title="在原有已勾选基础上，把当前筛选出的账号也勾上">
+                        <Button size="small" type="primary" ghost onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.map((a) => a.id)])}>追加全选 ({shownAccounts.length})</Button>
+                      </Tooltip>
                       <Button size="small" onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.filter((a) => !isUsedToday(a.id)).map((a) => a.id)])}>勾选今日未用</Button>
                       <Button size="small" onClick={() => setAccountSelection(selectedIds.filter((id) => !shownAccounts.some((a) => a.id === id)))}>取消当前列表</Button>
                       <Popconfirm title={`清除当前列表 ${shownAccounts.length} 个账号上次记住的项目链接（下次运行时自动新建项目）？`} onConfirm={() => IPC.send('flowPoolClearAccountProject', shownAccounts.map((a) => a.id))}>

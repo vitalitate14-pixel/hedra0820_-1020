@@ -17,8 +17,9 @@ export interface ParsedToolkitRow {
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|heic)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm|avi|m4v)$/i;
 const IMAGE_FORMULA_RE = /^=IMAGE\(\s*"([^"]+)"/i;
-const SEGMENT_SUFFIX_RE = /^(.*?)(?:[-_—\s]*片段\s*(\d+))$/;
+const SEGMENT_SUFFIX_RE = /^(.*?)(?:[-_—\s]*片段\s*(\d+))(?:\.(?:mp4|mov|mkv|webm|avi))?$/i;
 
 export function parseTsvWithQuotes(text: string): string[][] {
   const cleaned = String(text || '').replace(/^[\r\n]+|[\r\n]+$/g, '');
@@ -115,6 +116,30 @@ function detectHeader(first: string[]): Record<string, number> | null {
 
 export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; format: string } {
   if (!grid.length) return { rows: [], format: '空数据' };
+
+  // 兼容 VideoKit「当前审核报告」TSV（首行可能为 "当前审核报告..."，表头为 "套/文件夹\t片段组\t审核结果..."）
+  let startIdx = 0;
+  if (grid[0]?.length === 1 && /^当前审核报告/.test(String(grid[0][0] || '').trim())) {
+    startIdx = 1;
+  }
+  const firstRow = (grid[startIdx] || []).map((c) => String(c || '').trim());
+  if (firstRow[0] === '套/文件夹' && firstRow[1] === '片段组') {
+    const reportRows: ParsedToolkitRow[] = [];
+    for (const raw of grid.slice(startIdx + 1)) {
+      const suite = String(raw[0] || '').trim();
+      const groupName = String(raw[1] || '').replace(VIDEO_EXT_RE, '').trim();
+      const resultText = String(raw[2] || '').trim();
+      if (!groupName) continue;
+      if (resultText && resultText === '有合格/勉强') continue;
+      reportRows.push({
+        imageName: suite === '未分套' ? '' : suite,
+        groupName,
+        prompt: '',
+      });
+    }
+    return { rows: reportRows, format: 'VideoKit 素材快速审核报告（未合格片段）' };
+  }
+
   const header = detectHeader(grid[0]);
   const data = header ? grid.slice(1) : grid;
   const maxCols = Math.max(0, ...data.map((r) => r.length));
@@ -190,12 +215,18 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
         groupName = g(0); prompt = g(1);
       }
     } else {
-      format = '单列描述词';
-      prompt = g(0);
+      const single = g(0);
+      if (VIDEO_EXT_RE.test(single) || SEGMENT_SUFFIX_RE.test(single)) {
+        format = '单列片段名列表';
+        groupName = single;
+      } else {
+        format = '单列描述词';
+        prompt = single;
+      }
     }
 
     imageName = cleanImageName(imageName || imageCol);
-    groupName = groupName.replace(/[\r\n]+/g, '').trim();
+    groupName = groupName.replace(/[\r\n]+/g, '').replace(VIDEO_EXT_RE, '').trim();
     if (!prompt && segment) prompt = segment;
     prompt = prompt.replace(/\r\n?/g, '\n').replace(/^[\s\n]+|[\s\n]+$/g, '');
     if (!imageName && !groupName && !prompt) continue;
@@ -212,4 +243,72 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
     r.groupName = name;
   });
   return { rows: out, format };
+}
+
+export function normalizeSegmentKey(raw: string): string {
+  const stem = String(raw || '')
+    .split(/[/\\]/)
+    .pop()!
+    .replace(/\.(mp4|mov|mkv|webm|avi|m4v|png|jpe?g|webp|gif|bmp)$/i, '')
+    .replace(/(?:\s+[(（]\s*\d+\s*[)）]|[_-]v\d+|[_-]副本\d*)+$/gi, '')
+    .trim();
+  return stem.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+export function normalizeSuiteSegmentKey(raw: string): string {
+  const stem = String(raw || '')
+    .split(/[/\\]/)
+    .pop()!
+    .replace(/\.(mp4|mov|mkv|webm|avi|m4v|png|jpe?g|webp|gif|bmp)$/i, '')
+    .replace(/(?:\s+[(（]\s*\d+\s*[)）]|[_-]v\d+|[_-]副本\d*)+$/gi, '')
+    .trim();
+  const segMatch = stem.match(/^(.*?)(?:[-_—\s]*片段\s*(\d+)(?:[(（](\d+)[)）])?)$/i);
+  if (!segMatch || !segMatch[1]?.trim()) return '';
+  const suitePrefix = segMatch[1].trim();
+  const normSuite = suitePrefix.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const segTag = segMatch[3] ? `${Number(segMatch[2])}(${Number(segMatch[3])})` : `${Number(segMatch[2])}`;
+  return normSuite ? `${normSuite}#seg=${segTag}` : '';
+}
+
+export function matchPastedRowToExisting<T extends { id: string; imageName: string; groupName: string; prompt: string }>(
+  p: ParsedToolkitRow,
+  existingRows: T[],
+  usedIds?: Set<string>,
+): T | null {
+  const pool = usedIds ? existingRows.filter((r) => !usedIds.has(r.id)) : existingRows;
+  if (!pool.length) return null;
+
+  const pGroupKey = normalizeSegmentKey(p.groupName);
+  const pImg = cleanImageName(p.imageName).toLowerCase();
+
+  if (pGroupKey && !/^任务\d+$/.test(pGroupKey)) {
+    const exactCandidates = pool.filter((r) => normalizeSegmentKey(r.groupName) === pGroupKey);
+    if (exactCandidates.length === 1) return exactCandidates[0];
+    if (exactCandidates.length > 1) {
+      const byImg = pImg ? exactCandidates.find((r) => cleanImageName(r.imageName).toLowerCase() === pImg) : null;
+      return byImg || exactCandidates[0];
+    }
+  }
+
+  const pSuiteSegKey = normalizeSuiteSegmentKey(p.groupName);
+  if (pSuiteSegKey) {
+    const suiteCandidates = pool.filter((r) => normalizeSuiteSegmentKey(r.groupName) === pSuiteSegKey);
+    if (suiteCandidates.length === 1) return suiteCandidates[0];
+    if (suiteCandidates.length > 1) {
+      const byImg = pImg ? suiteCandidates.find((r) => cleanImageName(r.imageName).toLowerCase() === pImg) : null;
+      return byImg || suiteCandidates[0];
+    }
+  }
+
+  const pPrompt = String(p.prompt || '').trim();
+  if (pPrompt) {
+    const promptCandidates = pool.filter((r) => String(r.prompt || '').trim() === pPrompt);
+    if (promptCandidates.length === 1) return promptCandidates[0];
+    if (promptCandidates.length > 1 && pImg) {
+      const byImg = promptCandidates.find((r) => cleanImageName(r.imageName).toLowerCase() === pImg);
+      if (byImg) return byImg;
+    }
+  }
+
+  return null;
 }

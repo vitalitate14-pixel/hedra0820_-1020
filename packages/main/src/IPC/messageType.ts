@@ -314,7 +314,9 @@ export type RenderMessage = {
   flowPoolGetState(): Promise<FlowPoolState>;
   flowPoolUpdateSettings(patch: Partial<FlowPoolSettings>): Promise<FlowPoolSettings>;
   flowPoolPickFolder(kind: 'material' | 'output'): Promise<string | null>;
-  flowPoolOpenFolder(kind: 'material' | 'output'): Promise<string>;
+  flowPoolOpenFolder(kind: 'material' | 'output' | 'output_batch'): Promise<string>;
+  flowPoolNewBatchFolder(): Promise<{ batchSubdir: string; fullPath: string }>;
+  flowPoolOrganizeOutputDir(): Promise<{ movedFolders: number; batchSubdir: string; fullPath: string }>;
   flowPoolSetReplaceOld(ids: string[], value: boolean): Promise<void>;
   flowPoolSetRows(rows: Array<{ imageName: string; groupName: string; prompt: string }>, mode: 'replace' | 'append'): Promise<{ added: number; total: number }>;
   flowPoolDeleteRows(ids: string[]): Promise<void>;
@@ -322,8 +324,92 @@ export type RenderMessage = {
   flowPoolRefreshImages(): Promise<{ updated: number }>;
   flowPoolCheckGenerated(): Promise<{ generated: number }>;
   flowPoolResetRows(ids: string[] | null, onlyFailed: boolean): Promise<{ reset: number }>;
+  flowPoolCancelRegenerate(ids?: string[] | null): Promise<{ restored: number }>;
+  flowPoolMarkProblemRows(
+    rows: Array<{ imageName?: string; groupName?: string; prompt?: string }>,
+    opts?: { appendUnmatched?: boolean; autoStart?: boolean; fromStart?: boolean },
+  ): Promise<{
+    matchedIds: string[];
+    addedIds: string[];
+    matchedCount: number;
+    addedCount: number;
+    updatedPromptCount: number;
+    updatedImageCount: number;
+    unmatchedCount: number;
+  }>;
+  flowPoolVisualReviewScan(customDir?: string, onlyCurrentTasks?: boolean): Promise<{
+    rootDir: string;
+    batchName: string;
+    files: Array<{
+      path: string;
+      name: string;
+      relativePath: string;
+      suiteName: string;
+      segmentKey: string;
+      mtimeMs: number;
+      size: number;
+      inSelectedFolder?: boolean;
+      matchesCurrentTask?: boolean;
+    }>;
+    statuses: Record<string, 'pass' | 'usable' | 'reject'>;
+    filteredToCurrentTasks?: boolean;
+    matchedTaskCount?: number;
+    totalInDirCount?: number;
+  }>;
+  flowPoolPickReviewFolder(defaultDir?: string): Promise<string | null>;
+  flowPoolVisualReviewSave(payload: {
+    rootDir?: string;
+    batchName?: string;
+    statuses: Record<string, string>;
+  }): Promise<{ reviewPath: string; batchName: string; skipped?: boolean }>;
+  flowPoolVisualReviewMove(payload: {
+    rootDir?: string;
+    batchName?: string;
+    statuses: Record<string, string>;
+    mode: 'selected' | 'reject';
+    preserveHierarchy?: boolean;
+  }): Promise<{ movedCount: number; statuses: Record<string, 'pass' | 'usable' | 'reject'>; batchName: string }>;
+  flowPoolUpdateRowFromReview(payload: {
+    rowId: string;
+    prompt?: string;
+    imageName?: string;
+    imagePath?: string;
+    groupName?: string;
+    sourceRowId?: string;
+    sourcePrompt?: string;
+    markRegen?: boolean;
+    autoStart?: boolean;
+    fromStart?: boolean;
+  }): Promise<{ ok: boolean; row: any }>;
+  flowPoolSplitRow(payload: {
+    sourceRowId: string;
+    imagePath?: string;
+    imageName?: string;
+    groupName?: string;
+    prompt?: string;
+    sourcePrompt?: string;
+    autoStart?: boolean;
+    fromStart?: boolean;
+  }): Promise<{ ok: boolean; newRow: any; sourceRow: any }>;
+  flowPoolPickRowImage(payload?: {
+    rowId?: string;
+    currentImagePath?: string;
+  }): Promise<{ canceled: boolean; imagePath?: string; imageName?: string; uploadName?: string }>;
+  flowPoolListSiblingImages(payload?: {
+    imagePath?: string;
+    groupName?: string;
+  }): Promise<Array<{ path: string; name: string }>>;
+  flowPoolSetRowReviewStatus(
+    rowIds: string[],
+    status?: 'pass' | 'usable' | 'reject' | null,
+  ): Promise<{ updated: number }>;
+  flowPoolOpenAccountManual(payload: {
+    accountId?: number;
+    email?: string;
+  }): Promise<{ ok: boolean; email: string; alreadyOpen?: boolean; message: string }>;
   flowPoolFlipRows(ids: string[], flip: boolean, rerun: boolean): Promise<{ count: number }>;
-  flowPoolStart(fromStart?: boolean): Promise<{ ok: boolean }>;
+  flowPoolStart(fromStart?: boolean, targetRowIds?: string[] | null): Promise<{ ok: boolean }>;
+  flowPoolStartSelected(ids: string[], mode: 'supplement' | 'regenerate', fromStart?: boolean): Promise<{ ok: boolean; count: number }>;
   flowPoolPause(): Promise<void>;
   flowPoolResume(): Promise<void>;
   flowPoolStop(): Promise<void>;
@@ -338,6 +424,7 @@ export type RenderMessage = {
   flowPoolMarkAbnormal(accountId: number | number[], mode: 'inc' | 'clear'): Promise<{ count: number }>;
   flowPoolOpenPath(path: string): Promise<void>;
   flowPoolReadClipboard(): Promise<{ html: string; text: string }>;
+  flowPoolWriteClipboard(payload: { text: string; html?: string }): Promise<{ ok: boolean }>;
 };
 
 export type MainMessage = {

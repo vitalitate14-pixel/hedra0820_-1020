@@ -22,6 +22,15 @@
   transform: scale(0.96);
 }
 
+/* Keep the active Flow task group visible over the global button theme. */
+.ant-btn.flow-group-tab[aria-pressed='true'],
+.ant-btn.flow-group-tab[aria-pressed='true']:hover {
+  background-color: #1677ff !important;
+  border-color: #1677ff !important;
+  color: #fff !important;
+  font-weight: 600 !important;
+}
+
 .ant-btn.add-account-btn {
   background-color: #f97316 !important;
   border-color: #f97316 !important;

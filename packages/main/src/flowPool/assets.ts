@@ -512,23 +512,50 @@ export function moveToOutput(src: string, outputDir: string, groupName: string, 
  * Flow 的资源面板会把长名字截断显示，短名字不会被截断，而且同一张图永远是同一个名字、不同图绝不重名。
  * suffix 用来区分翻转图（F）。
  */
-/** 计算某张原图对应的上传短名字（不复制文件），包含文件大小、修改时间、状态变更时间及 inode，确保同名替换后必然生成新名字 */
-export function uploadNameFor(src: string, suffix = ''): string {
-  let key = src;
+/** 内存缓存：按文件 stat 缓存文件内容哈希，既避免重复读盘，又保证同一张图内容不变时上传名永久固定、同名替换新图后必然生成新名字 */
+const contentHashCache = new Map<string, string>();
+
+function fileContentHash(src: string): string {
   try {
     const st = statSync(src);
-    key = `${src}|${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.ino}`;
-  } catch { }
-  const hash = createHash('sha1').update(key).digest('hex').slice(0, 8);
+    const statKey = `${src}|${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.ino}`;
+    const cached = contentHashCache.get(statKey);
+    if (cached) return cached;
+    const buf = readFileSync(src);
+    const h = createHash('sha1').update(buf).digest('hex').slice(0, 8);
+    if (contentHashCache.size > 5000) contentHashCache.clear();
+    contentHashCache.set(statKey, h);
+    return h;
+  } catch {
+    return createHash('sha1').update(src).digest('hex').slice(0, 8);
+  }
+}
+
+/**
+ * 计算某张原图对应的上传短名字（不复制文件）：
+ * - 基于图片真实文件内容计算哈希（同一张图无论上传多少次、在哪个文件夹，名字永远固定一致；一旦同名替换了新图，内容变化立即生成新名字）
+ * - 自动带上原图末尾编号（如 005.jpg -> HF005_a1b2c3.jpg），方便在浏览器和插件任务列表中直观核对是哪张图
+ */
+export function uploadNameFor(src: string, suffix = ''): string {
+  const hash = fileContentHash(src);
+  const stem = stemOf(src);
+  const numMatch = stem.match(/(\d{1,4})$/);
+  const tag = numMatch ? numMatch[1] : '';
   const ext = (extname(src) || '.jpg').toLowerCase();
-  return `HF${hash}${suffix}${ext}`;
+  return tag
+    ? `HF${tag}_${hash.slice(0, 6)}${suffix}${ext}`
+    : `HF${hash}${suffix}${ext}`;
 }
 
 export function makeUploadCopy(src: string, workDir: string, suffix = ''): string {
   const dir = join(workDir, 'upload');
   mkdirSync(dir, { recursive: true });
   const dst = join(dir, uploadNameFor(src, suffix));
-  if (!existsSync(dst)) copyFileSync(src, dst);
+  let needCopy = !existsSync(dst);
+  if (!needCopy) {
+    try { needCopy = statSync(dst).size <= 0; } catch { needCopy = true; }
+  }
+  if (needCopy) copyFileSync(src, dst);
   return dst;
 }
 

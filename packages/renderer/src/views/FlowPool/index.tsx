@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, Badge, Button, Card, Checkbox, Col, Divider, Empty, Input, InputNumber, Modal, Popconfirm, Row, Segmented,
+  Alert, Badge, Button, Card, Checkbox, Col, ConfigProvider, Divider, Empty, Input, InputNumber, Modal, Popconfirm, Popover, Row, Segmented,
   Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
-import { ImageThumb, VideoThumb } from './VideoPreview';
+import { ImageThumb, VideoThumb, mediaUrl } from './VideoPreview';
+import { VisualReviewModal } from './VisualReviewModal';
 import { IPC } from '@renderer/IPC';
 import { stripOrdTags, getOrderFromMeta } from '@renderer/utils/tags';
 import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState, FlowAccountBatchPreset } from '@mainTypes';
-import { clipboardToGrid, parseToolkitGrid } from './toolkitParser';
+import { clipboardToGrid, matchPastedRowToExisting, parseToolkitGrid } from './toolkitParser';
 
 const { Text } = Typography;
 
@@ -20,6 +21,14 @@ function toChineseBatchName(idx1Based: number): string {
   return `第${idx1Based}批账号`;
 }
 
+/** 提取图片组名称：只去掉末尾片段编号，保留用于区分图片组的编号。 */
+function getRowGroupKey(r: FlowRow): string {
+  const g = String(r.groupName || r.imageName || '').replace(/\.(mp4|png|jpe?g|webp|gif|bmp)$/i, '').trim();
+  if (!g) return '未命名组';
+  const match = g.match(/^(.*?)[-_—\s]+(?:片段|段|part|seg|p|s)[-_—\s]*\d+$/i);
+  return match?.[1]?.trim() || g;
+}
+
 const MODEL_OPTIONS = [
   { value: 'omni_1_2_flash', label: 'Omni 1.2 Flash' },
   { value: 'omni_1_1_flash', label: 'Omni 1.1 Flash（默认）' },
@@ -29,13 +38,114 @@ const MODEL_OPTIONS = [
   { value: 'veo_3_1_lite_low_priority', label: 'Veo 3.1 - Lite [Lower Priority]' },
 ];
 
-const ROW_STATUS: Record<FlowRow['status'], { color: string; text: string }> = {
-  pending: { color: 'default', text: '待生成' },
-  assigned: { color: 'processing', text: '已分配' },
-  running: { color: 'blue', text: '生成中' },
-  done: { color: 'success', text: '✅ 已完成' },
-  generated: { color: 'green', text: '✅ 已生成' },
-  failed: { color: 'error', text: '❌ 失败' },
+type StatusTone = 'pending' | 'assigned' | 'running' | 'done' | 'regen_done' | 'failed' | 'regen' | 'missing' | 'neutral';
+
+const STATUS_TONE_STYLE: Record<StatusTone, React.CSSProperties> = {
+  // 等待的（待生成）：深石板灰白字，与浅绿行底色区分明显
+  pending: {
+    background: '#64748b',
+    color: '#ffffff',
+    border: '1px solid #475569',
+    boxShadow: '0 1px 2px rgba(71, 85, 105, 0.22)',
+  },
+  // 进行中（已分配）：亮青蓝渐变白字
+  assigned: {
+    background: 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)',
+    color: '#ffffff',
+    border: '1px solid #0369a1',
+    boxShadow: '0 2px 5px rgba(2, 132, 199, 0.35)',
+  },
+  // 进行中（生成中）：亮宝蓝渐变白字
+  running: {
+    background: 'linear-gradient(135deg, #1677ff 0%, #0958d9 100%)',
+    color: '#ffffff',
+    border: '1px solid #0958d9',
+    boxShadow: '0 2px 6px rgba(22, 119, 255, 0.42)',
+  },
+  // 完成的（已完成 / 已生成）：翠绿渐变白字
+  done: {
+    background: 'linear-gradient(135deg, #16a34a 0%, #15803d 100%)',
+    color: '#ffffff',
+    border: '1px solid #15803d',
+    boxShadow: '0 1px 3px rgba(22, 163, 74, 0.28)',
+  },
+  // 完成的（已重新生成）：青碧色渐变白字
+  regen_done: {
+    background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)',
+    color: '#ffffff',
+    border: '1px solid #0f766e',
+    boxShadow: '0 1px 3px rgba(13, 148, 136, 0.28)',
+  },
+  // 出错的（失败）：鲜红渐变白字
+  failed: {
+    background: 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)',
+    color: '#ffffff',
+    border: '1px solid #b91c1c',
+    boxShadow: '0 2px 5px rgba(220, 38, 38, 0.35)',
+  },
+  // 需要重新生成的（待重新生成）：亮紫渐变白字
+  regen: {
+    background: 'linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%)',
+    color: '#ffffff',
+    border: '1px solid #5b21b6',
+    boxShadow: '0 2px 5px rgba(109, 40, 217, 0.35)',
+  },
+  // 缺素材：琥珀橙渐变白字
+  missing: {
+    background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
+    color: '#ffffff',
+    border: '1px solid #b45309',
+    boxShadow: '0 1px 3px rgba(217, 119, 6, 0.28)',
+  },
+  neutral: {
+    background: '#f1f5f9',
+    color: '#1e293b',
+    border: '1px solid #cbd5e1',
+  },
+};
+
+function StatusPill({
+  tone,
+  children,
+  onClick,
+  style,
+}: {
+  tone: StatusTone;
+  children: React.ReactNode;
+  onClick?: () => void;
+  style?: React.CSSProperties;
+}) {
+  return (
+    <span
+      onClick={onClick}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 3,
+        padding: '2px 9px',
+        borderRadius: 999,
+        fontSize: 12,
+        fontWeight: 700,
+        lineHeight: '18px',
+        whiteSpace: 'nowrap',
+        userSelect: 'none',
+        cursor: onClick ? 'pointer' : 'default',
+        ...STATUS_TONE_STYLE[tone],
+        ...style,
+      }}
+    >
+      {children}
+    </span>
+  );
+}
+
+const ROW_STATUS: Record<FlowRow['status'], { tone: StatusTone; text: string }> = {
+  pending: { tone: 'pending', text: '⏳ 待生成' },
+  assigned: { tone: 'assigned', text: '⚡ 已分配' },
+  running: { tone: 'running', text: '🔄 生成中' },
+  done: { tone: 'done', text: '✅ 已完成' },
+  generated: { tone: 'done', text: '✅ 已生成' },
+  failed: { tone: 'failed', text: '❌ 失败' },
 };
 
 const PHASE_TEXT: Record<FlowSlotView['phase'], string> = {
@@ -117,7 +227,7 @@ export default function FlowPool() {
   const [state, setState] = useState<FlowPoolState | null>(null);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [accountView, setAccountView] = useState<string>('all');
-  const [pinActive, setPinActive] = useState<boolean>(true);
+  const [pinActive, setPinActive] = useState<boolean>(false);
   const [search, setSearch] = useState('');
   const [subTagsInclude, setSubTagsInclude] = useState<string[]>([]);
   const [subTagsExclude, setSubTagsExclude] = useState<string[]>([]);
@@ -128,13 +238,18 @@ export default function FlowPool() {
   const [abnormalFilter, setAbnormalFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<string>('default');
   const [rowFilter, setRowFilter] = useState<string>('all');
+  const [rowGroupMode, setRowGroupMode] = useState<'group' | 'flat'>(() => (localStorage.getItem('flowPool_rowGroupMode') === 'flat' ? 'flat' : 'group'));
+  const [activeRowGroup, setActiveRowGroup] = useState<string>('');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [rowPage, setRowPage] = useState<number>(1);
-  const [rowPageSize, setRowPageSize] = useState<number>(() => Number(localStorage.getItem('flowPool_rowPageSize')) || 50);
+  const [rowPageSize, setRowPageSize] = useState<number>(() => Number(localStorage.getItem('flowPool_rowPageSize_v2')) || 20);
   const [accountPage, setAccountPage] = useState<number>(1);
   const [accountPageSize, setAccountPageSize] = useState<number>(() => Number(localStorage.getItem('flowPool_accountPageSize')) || 100);
   const [busy, setBusy] = useState(false);
   const [pastePreview, setPastePreview] = useState<{ rows: ReturnType<typeof parseToolkitGrid>['rows']; format: string } | null>(null);
+  const [appendUnmatchedOnProblem, setAppendUnmatchedOnProblem] = useState<boolean>(false);
+  const [visualReviewOpen, setVisualReviewOpen] = useState<boolean>(false);
   const settingsTimer = useRef<any>(null);
   const pendingPatch = useRef<Partial<FlowPoolSettings>>({});
   const [localSettings, setLocalSettings] = useState<FlowPoolSettings | null>(null);
@@ -272,15 +387,6 @@ export default function FlowPool() {
     handleClipboard(html, text);
   };
 
-  const onPasteEvent = (e: React.ClipboardEvent) => {
-    const html = e.clipboardData.getData('text/html');
-    const text = e.clipboardData.getData('text/plain');
-    if (html || text) {
-      e.preventDefault();
-      handleClipboard(html, text);
-    }
-  };
-
   const confirmPaste = async (mode: 'replace' | 'append') => {
     if (!pastePreview) return;
     const rows = pastePreview.rows;
@@ -288,30 +394,268 @@ export default function FlowPool() {
     await run(() => IPC.send('flowPoolSetRows', rows, mode), (r) => `已导入 ${r.added} 行（共 ${r.total} 行）`);
   };
 
-  // ───────── 统计
+  const confirmMarkProblemRows = async (autoStart: boolean) => {
+    if (!pastePreview) return;
+    const pRows = pastePreview.rows;
+    const appendUnmatched = appendUnmatchedOnProblem;
+    setPastePreview(null);
+    await run(
+      async () => {
+        const res = await IPC.send('flowPoolMarkProblemRows', pRows, { appendUnmatched, autoStart });
+        const targetIds = [...(res?.matchedIds || []), ...(res?.addedIds || [])];
+        if (targetIds.length > 0) {
+          setSelectedRowKeys(targetIds);
+        }
+        return res;
+      },
+      (r) =>
+        autoStart
+          ? `🚀 已匹配并开始重新生成 ${r.matchedCount + r.addedCount} 个问题片段（未勾选任务不生成）`
+          : `⚠️ 已匹配标记 ${r.matchedCount} 个任务为「片段有问题 · 待重新生成」${r.addedCount ? `（另新增 ${r.addedCount} 条）` : ''}${r.updatedPromptCount ? `，同步更新描述词 ${r.updatedPromptCount} 条` : ''}，并已自动仅勾选这些任务`,
+    );
+  };
+
+  // ───────── 统计与图片组分标签页
   const rows = state?.rows || [];
-  const stats = useMemo(() => {
-    const c = { total: rows.length, pending: 0, running: 0, done: 0, failed: 0, missing: 0 };
+
+  const pasteMatchAnalysis = useMemo(() => {
+    const pRows = pastePreview?.rows || [];
+    if (!pRows.length || !rows.length) {
+      return {
+        items: pRows.map((p) => ({
+          p,
+          matched: null as FlowRow | null,
+          promptChanged: false,
+          imageChanged: false,
+        })),
+        matchedCount: 0,
+        unmatchedCount: pRows.length,
+        promptChangedCount: 0,
+        imageChangedCount: 0,
+      };
+    }
+    const usedIds = new Set<string>();
+    let matchedCount = 0;
+    let unmatchedCount = 0;
+    let promptChangedCount = 0;
+    let imageChangedCount = 0;
+    const items = pRows.map((p) => {
+      const matched = matchPastedRowToExisting(p, rows, usedIds);
+      if (matched) {
+        usedIds.add(matched.id);
+        matchedCount++;
+        const nextPrompt = String(p.prompt || '').trim();
+        const promptChanged = Boolean(nextPrompt && nextPrompt !== String(matched.prompt || '').trim());
+        const nextImg = String(p.imageName || '').trim();
+        const imageChanged = Boolean(
+          nextImg &&
+            /\.(png|jpe?g|webp|gif|bmp|avif|heic)$/i.test(nextImg) &&
+            nextImg.toLowerCase() !== String(matched.imageName || '').trim().toLowerCase(),
+        );
+        if (promptChanged) promptChangedCount++;
+        if (imageChanged) imageChangedCount++;
+        return { p, matched, promptChanged, imageChanged };
+      }
+      unmatchedCount++;
+      return { p, matched: null, promptChanged: false, imageChanged: false };
+    });
+    return { items, matchedCount, unmatchedCount, promptChangedCount, imageChangedCount };
+  }, [pastePreview, rows]);
+  const knownRowIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!state) return;
+    const allIds = rows.map((r) => r.id);
+    if (!allIds.length) {
+      knownRowIdsRef.current.clear();
+      setSelectedRowKeys([]);
+      return;
+    }
+    const known = knownRowIdsRef.current;
+    // 默认全选：首次加载或新粘贴进来的任务自动默认全选；用户手动取消勾选后保持用户的选择
+    const newlyAdded = allIds.filter((id) => !known.has(id));
+    const validSet = new Set(allIds);
+    knownRowIdsRef.current = validSet;
+    if (newlyAdded.length > 0) {
+      setSelectedRowKeys((prev) => {
+        const kept = prev.map(String).filter((id) => validSet.has(id));
+        return Array.from(new Set([...kept, ...newlyAdded]));
+      });
+    } else {
+      setSelectedRowKeys((prev) => {
+        const kept = prev.map(String).filter((id) => validSet.has(id));
+        return kept.length === prev.length ? prev : kept;
+      });
+    }
+  }, [rows, !!state]);
+
+  const selectedStats = useMemo(() => {
+    const selSet = new Set(selectedRowKeys.map(String));
+    let total = 0, pending = 0, ready = 0, failed = 0, done = 0, running = 0, forceRegen = 0;
     for (const r of rows) {
+      if (!selSet.has(r.id)) continue;
+      total++;
+      if (r.status === 'pending' && r.imagePath && r.prompt && r.groupName) ready++;
+      const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
+      if (isMarkedRegen) forceRegen++;
+      if (r.status === 'done' || r.status === 'generated') done++;
+      else if (r.status === 'failed') failed++;
+      else if (r.status === 'running' || r.status === 'assigned') running++;
+      else if (!isMarkedRegen) pending++;
+    }
+    return { total, pending, ready, failed, done, running, forceRegen, needSupplement: pending + failed };
+  }, [rows, selectedRowKeys]);
+
+  const stats = useMemo(() => {
+    const c = {
+      total: rows.length,
+      pending: 0,
+      running: 0,
+      done: 0,
+      failed: 0,
+      missing: 0,
+      forceRegen: 0,
+      reviewPass: 0,
+      reviewUsable: 0,
+      reviewReject: 0,
+      reviewReviewed: 0,
+      reviewPending: 0,
+      reviewTotal: 0,
+    };
+    for (const r of rows) {
+      const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
+      if (isMarkedRegen) c.forceRegen++;
       if (r.status === 'done' || r.status === 'generated') c.done++;
       else if (r.status === 'failed') c.failed++;
       else if (r.status === 'running' || r.status === 'assigned') c.running++;
       else c.pending++;
       if (!r.imagePath && r.status === 'pending') c.missing++;
+
+      const hasVideo = Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated'));
+      if (r.reviewStatus === 'pass') {
+        c.reviewPass++;
+        c.reviewReviewed++;
+      } else if (r.reviewStatus === 'usable') {
+        c.reviewUsable++;
+        c.reviewReviewed++;
+      } else if (r.reviewStatus === 'reject') {
+        c.reviewReject++;
+        c.reviewReviewed++;
+      } else if (hasVideo) {
+        c.reviewPending++;
+      }
     }
+    c.reviewTotal = c.reviewReviewed + c.reviewPending;
     return c;
   }, [rows]);
 
-  const filteredRows = useMemo(() => {
-    switch (rowFilter) {
-      case 'pending': return rows.filter((r) => r.status === 'pending');
-      case 'running': return rows.filter((r) => r.status === 'running' || r.status === 'assigned');
-      case 'done': return rows.filter((r) => r.status === 'done' || r.status === 'generated');
-      case 'failed': return rows.filter((r) => r.status === 'failed');
-      case 'missing': return rows.filter((r) => !r.imagePath && r.status === 'pending');
-      default: return rows;
+  const rowGroupBuckets = useMemo(() => {
+    const map = new Map<string, {
+      key: string;
+      rows: FlowRow[];
+      total: number;
+      pending: number;
+      running: number;
+      done: number;
+      failed: number;
+      missing: number;
+      forceRegen: number;
+      reviewPass: number;
+      reviewUsable: number;
+      reviewReject: number;
+      reviewReviewed: number;
+      reviewPending: number;
+      reviewTotal: number;
+    }>();
+    for (const r of rows) {
+      const k = getRowGroupKey(r);
+      let b = map.get(k);
+      if (!b) {
+        b = {
+          key: k,
+          rows: [],
+          total: 0,
+          pending: 0,
+          running: 0,
+          done: 0,
+          failed: 0,
+          missing: 0,
+          forceRegen: 0,
+          reviewPass: 0,
+          reviewUsable: 0,
+          reviewReject: 0,
+          reviewReviewed: 0,
+          reviewPending: 0,
+          reviewTotal: 0,
+        };
+        map.set(k, b);
+      }
+      b.rows.push(r);
+      b.total++;
+      const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
+      if (isMarkedRegen) b.forceRegen++;
+      if (r.status === 'done' || r.status === 'generated') b.done++;
+      else if (r.status === 'failed') b.failed++;
+      else if (r.status === 'running' || r.status === 'assigned') b.running++;
+      else b.pending++;
+      if (!r.imagePath && r.status === 'pending') b.missing++;
+
+      const hasVideo = Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated'));
+      if (r.reviewStatus === 'pass') {
+        b.reviewPass++;
+        b.reviewReviewed++;
+      } else if (r.reviewStatus === 'usable') {
+        b.reviewUsable++;
+        b.reviewReviewed++;
+      } else if (r.reviewStatus === 'reject') {
+        b.reviewReject++;
+        b.reviewReviewed++;
+      } else if (hasVideo) {
+        b.reviewPending++;
+      }
+      b.reviewTotal = b.reviewReviewed + b.reviewPending;
     }
-  }, [rows, rowFilter]);
+    return Array.from(map.values());
+  }, [rows]);
+
+  const currentGroupBucket = useMemo(() => {
+    if (!rowGroupBuckets.length) return null;
+    return rowGroupBuckets.find((b) => b.key === activeRowGroup) || rowGroupBuckets[0];
+  }, [rowGroupBuckets, activeRowGroup]);
+
+  const scopedRows = useMemo(() => {
+    if (rowGroupMode === 'group' && currentGroupBucket) {
+      return currentGroupBucket.rows;
+    }
+    return rows;
+  }, [rowGroupMode, currentGroupBucket, rows]);
+
+  const scopedStats = useMemo(() => {
+    if (rowGroupMode === 'group' && currentGroupBucket) {
+      return currentGroupBucket;
+    }
+    return stats;
+  }, [rowGroupMode, currentGroupBucket, stats]);
+
+  const filteredRows = useMemo(() => {
+    const selected = new Set(selectedRowKeys.map(String));
+    const visibleRows = showSelectedOnly ? scopedRows.filter((r) => selected.has(String(r.id))) : scopedRows;
+    switch (rowFilter) {
+      case 'pending': return visibleRows.filter((r) => r.status === 'pending');
+      case 'regen': return visibleRows.filter((r) => r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || '')));
+      case 'running': return visibleRows.filter((r) => r.status === 'running' || r.status === 'assigned');
+      case 'done': return visibleRows.filter((r) => r.status === 'done' || r.status === 'generated');
+      case 'failed': return visibleRows.filter((r) => r.status === 'failed');
+      case 'missing': return visibleRows.filter((r) => !r.imagePath && r.status === 'pending');
+      case 'review_pending': return visibleRows.filter((r) => Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated')) && !r.reviewStatus);
+      case 'review_pass': return visibleRows.filter((r) => r.reviewStatus === 'pass' || r.reviewStatus === 'usable');
+      case 'review_reject': return visibleRows.filter((r) => r.reviewStatus === 'reject');
+      default: return visibleRows;
+    }
+  }, [scopedRows, rowFilter, selectedRowKeys, showSelectedOnly]);
+
+  useEffect(() => {
+    setRowPage((page) => Math.min(page, Math.max(1, Math.ceil(filteredRows.length / rowPageSize))));
+  }, [filteredRows.length, rowPageSize]);
 
   // ───────── 账号
   const tagCounts = useMemo(() => {
@@ -970,23 +1314,197 @@ export default function FlowPool() {
     });
   };
 
-  const [promptView, setPromptView] = useState<{ title: string; text: string } | null>(null);
+  const [promptEdit, setPromptEdit] = useState<{
+    rowId: string;
+    imageName: string;
+    imagePath?: string;
+    groupName: string;
+    prompt: string;
+    isSplitNew?: boolean;
+    sourceRowId?: string;
+    sourceGroupName?: string;
+    sourcePrompt?: string;
+    editSourcePrompt?: boolean;
+  } | null>(null);
+  const [siblingImages, setSiblingImages] = useState<Array<{ path: string; name: string }>>([]);
+
+  const loadSiblingImagesFor = useCallback(async (imagePath?: string, groupName?: string) => {
+    try {
+      const list = await IPC.send('flowPoolListSiblingImages', { imagePath, groupName });
+      setSiblingImages(Array.isArray(list) ? list : []);
+    } catch {
+      setSiblingImages([]);
+    }
+  }, []);
+
+  const openRowEditModal = useCallback(
+    (r: FlowRow) => {
+      setPromptEdit({
+        rowId: r.id,
+        imageName: r.imageName || '',
+        imagePath: r.imagePath,
+        groupName: r.groupName || '',
+        prompt: r.prompt || '',
+      });
+      loadSiblingImagesFor(r.imagePath, r.groupName);
+    },
+    [loadSiblingImagesFor],
+  );
+
+  const handleSplitRow = useCallback(
+    (r: FlowRow) => {
+      run(
+        async () => {
+          const res = await IPC.send('flowPoolSplitRow', { sourceRowId: r.id });
+          const nr: FlowRow = res.newRow;
+          setSelectedRowKeys((prev) => Array.from(new Set([...prev, nr.id])));
+          setPromptEdit({
+            rowId: nr.id,
+            imageName: nr.imageName || '',
+            imagePath: nr.imagePath,
+            groupName: nr.groupName || '',
+            prompt: nr.prompt || '',
+            isSplitNew: true,
+            sourceRowId: r.id,
+            sourceGroupName: r.groupName,
+            sourcePrompt: r.prompt || '',
+            editSourcePrompt: false,
+          });
+          loadSiblingImagesFor(nr.imagePath || r.imagePath, nr.groupName);
+          return res;
+        },
+        (res) => `✂️ 已拆分创建新任务「${res.newRow?.groupName}」，可更换图片与修改描述词`,
+      );
+    },
+    [loadSiblingImagesFor],
+  );
+
+  const handlePickImageForRow = useCallback((r: FlowRow) => {
+    run(
+      async () => {
+        const res = await IPC.send('flowPoolPickRowImage', {
+          rowId: r.id,
+          currentImagePath: r.imagePath,
+        });
+        return res;
+      },
+      (res) =>
+        res?.canceled
+          ? ''
+          : `🖼 已更换图片并同步更新图片名字为：${res?.imageName}`,
+    );
+  }, []);
+
+  /** 按粘贴时的固定交付 4 列表格格式（图片名字 | 空白列 | 图片组名字 | 最终描述词）一键复制任务数据 */
+  const copyRowsAsDeliveryTable = async (targetRows: FlowRow[], scopeLabel = '当前表格') => {
+    if (!targetRows.length) {
+      message.warning(`没有可复制的${scopeLabel}任务数据`);
+      return;
+    }
+    const escapeTsvCell = (val: string) => {
+      const s = String(val ?? '');
+      if (/[\r\n\t"]/.test(s)) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    };
+    const escapeHtml = (val: string) =>
+      String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/\r?\n/g, '<br>');
+
+    const tsv = targetRows
+      .map((r) =>
+        [r.imageName || '', '', r.groupName || '', r.prompt || ''].map(escapeTsvCell).join('\t'),
+      )
+      .join('\n');
+
+    const html = `<table><tbody>${targetRows
+      .map(
+        (r) =>
+          `<tr><td>${escapeHtml(r.imageName || '')}</td><td></td><td>${escapeHtml(
+            r.groupName || '',
+          )}</td><td>${escapeHtml(r.prompt || '')}</td></tr>`,
+      )
+      .join('')}</tbody></table>`;
+
+    try {
+      await IPC.send('flowPoolWriteClipboard', { text: tsv, html });
+    } catch {
+      await navigator.clipboard.writeText(tsv);
+    }
+    message.success(
+      `✓ 已复制 ${targetRows.length} 条${scopeLabel}生成数据（保持 4 列表格格式：图片名字 | 空白列 | 图片组名字 | 最终描述词）`,
+    );
+  };
+
   if (!state || !settings) return <Card loading />;
 
   const running = state.running;
 
   const rowColumns = [
-    { title: '#', width: 56, render: (_: any, __: any, i: number) => i + 1 },
+    { title: '#', width: 56, render: (_: any, __: any, i: number) => (rowPage - 1) * rowPageSize + i + 1 },
     {
       title: <Tooltip title="勾选「删旧」：重新生成成功后，旧视频挪进保存目录里的「_旧视频回收站」文件夹（不会彻底删除）；取消勾选：旧视频保留，新视频命名为「名字 (1).mp4」「(2)」…">操作 ⓘ</Tooltip>,
-      width: 245,
+      width: 400,
       render: (_: any, r: FlowRow) => {
         const busyRow = r.status === 'assigned' || r.status === 'running';
+        const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
         return (
           <div>
           <Space size={4} wrap={false}>
-            <Button size="small" disabled={busyRow}
-              onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 重新生成</Button>
+            <Tooltip title="立即启动浏览器重新生成当前这一条任务（只生成本条，其他任务不会运行）">
+              <button
+                type="button"
+                disabled={busyRow || running}
+                onClick={() =>
+                  run(
+                    async () => {
+                      setSelectedRowKeys([r.id]);
+                      return IPC.send('flowPoolStartSelected', [r.id], 'regenerate');
+                    },
+                    () => `🚀 已立即开始重新生成「${r.groupName}」`,
+                  )
+                }
+                style={{
+                  padding: '0 8px',
+                  height: 28,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  borderRadius: 6,
+                  border: '1px solid #ea580c',
+                  background: busyRow || running ? '#fdba74' : '#ea580c',
+                  color: '#ffffff',
+                  cursor: busyRow || running ? 'not-allowed' : 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                🚀 立即重跑
+              </button>
+            </Tooltip>
+            {isMarkedRegen ? (
+              <Tooltip title="取消「待重新生成」标记，恢复为「已完成」状态（保留已有成片）">
+                <Button size="small" type="primary" ghost disabled={busyRow}
+                  onClick={() => run(() => IPC.send('flowPoolCancelRegenerate', [r.id]), () => '已取消重跑，恢复为已完成')}>↩ 取消重跑</Button>
+              </Tooltip>
+            ) : (
+              <Tooltip title="将本条标记为「🔁 待重新生成」（不会立即启动，可攒多条后一起生成）">
+                <Button size="small" disabled={busyRow}
+                  onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 标重跑</Button>
+              </Tooltip>
+            )}
+            <Tooltip title="将当前任务拆分为两个片段：紧挨在下方复制生成一条「原图片组名字(2)」的新任务，支持直接更换图片（图片名字自动根据新图同步）和修改描述词">
+              <Button
+                size="small"
+                style={{ borderColor: '#7c3aed', color: '#6d28d9', background: '#f5f3ff', fontWeight: 600 }}
+                onClick={() => handleSplitRow(r)}
+              >
+                ➕ 拆分
+              </Button>
+            </Tooltip>
             <Tooltip title={r.flippedPath ? '当前已水平翻转，点击恢复原图（失败行会同时重新排队）' : '手动将此图水平翻转（上传被拒时可点此翻转重跑）'}>
               <Button size="small" disabled={busyRow || !r.imagePath} type={r.flippedPath ? 'default' : (r.status === 'failed' ? 'primary' : 'default')} ghost={r.status === 'failed' && !r.flippedPath}
                 onClick={() => run(() => IPC.send('flowPoolFlipRows', [r.id], !r.flippedPath, r.status === 'failed'), () => r.flippedPath ? '已恢复原图' : (r.status === 'failed' ? '已水平翻转并加入待生成' : '已水平翻转图片'))}>
@@ -1003,11 +1521,162 @@ export default function FlowPool() {
       },
     },
     {
-      title: '状态', dataIndex: 'status', width: 100,
+      title: '状态', dataIndex: 'status', width: 135,
       render: (s: FlowRow['status'], r: FlowRow) => {
-        if (s === 'pending' && r.forceRegenerate) return <Tag color="purple">🔁 待重新生成</Tag>;
-        if (s === 'done' && r.regenCount) return <Tag color="purple">🔁 已重新生成{r.regenCount > 1 ? ` ×${r.regenCount}` : ''}</Tag>;
-        return <Tag color={ROW_STATUS[s].color}>{ROW_STATUS[s].text}</Tag>;
+        if (s === 'pending' && (r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''))) {
+          return (
+            <Tooltip title="点击直接取消「待重新生成」，恢复为已完成">
+              <span>
+                <StatusPill
+                  tone="regen"
+                  onClick={() => run(() => IPC.send('flowPoolCancelRegenerate', [r.id]), () => '已取消重跑，恢复为已完成')}
+                >
+                  🔁 待重新生成 ✕
+                </StatusPill>
+              </span>
+            </Tooltip>
+          );
+        }
+        if (s === 'done' && r.regenCount) {
+          return (
+            <StatusPill tone="regen_done">
+              🔁 已重新生成{r.regenCount > 1 ? ` ×${r.regenCount}` : ''}
+            </StatusPill>
+          );
+        }
+        return <StatusPill tone={ROW_STATUS[s].tone}>{ROW_STATUS[s].text}</StatusPill>;
+      },
+    },
+    {
+      title: '审核进度',
+      width: 158,
+      render: (_: any, r: FlowRow) => {
+        const hasVideo = Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated'));
+        const cur = r.reviewStatus;
+        let badgeBg = '#f1f5f9';
+        let badgeBorder = '#cbd5e1';
+        let badgeColor = '#64748b';
+        let badgeText = '— 未出片';
+
+        if (cur === 'pass') {
+          badgeBg = '#16a34a';
+          badgeBorder = '#15803d';
+          badgeColor = '#ffffff';
+          badgeText = '✓ 审核合格';
+        } else if (cur === 'usable') {
+          badgeBg = '#d97706';
+          badgeBorder = '#b45309';
+          badgeColor = '#ffffff';
+          badgeText = '△ 勉强可用';
+        } else if (cur === 'reject') {
+          badgeBg = '#dc2626';
+          badgeBorder = '#b91c1c';
+          badgeColor = '#ffffff';
+          badgeText = '✕ 审核不合格';
+        } else if (hasVideo) {
+          badgeBg = '#e0f2fe';
+          badgeBorder = '#38bdf8';
+          badgeColor = '#0369a1';
+          badgeText = '⏳ 待审核';
+        }
+
+        const setReview = (target: 'pass' | 'usable' | 'reject') => {
+          const next = cur === target ? null : target;
+          IPC.send('flowPoolSetRowReviewStatus', [r.id], next)
+            .then(() => {
+              message.success(
+                next === 'pass'
+                  ? '已标记为「✓ 审核合格」'
+                  : next === 'usable'
+                  ? '已标记为「△ 勉强可用」'
+                  : next === 'reject'
+                  ? '已标记为「✕ 审核不合格」'
+                  : '已恢复为「⏳ 待审核」',
+              );
+              refresh();
+            })
+            .catch(() => {});
+        };
+
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                height: 22,
+                padding: '0 9px',
+                borderRadius: 999,
+                fontSize: 11.5,
+                fontWeight: 700,
+                background: badgeBg,
+                border: `1.5px solid ${badgeBorder}`,
+                color: badgeColor,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {badgeText}
+            </span>
+            {hasVideo || cur ? (
+              <div style={{ display: 'inline-flex', gap: 3 }}>
+                <Tooltip title={cur === 'pass' ? '再次点击取消标记（恢复待审核）' : '标记为审核合格（与快速审核面板实时同步）'}>
+                  <button
+                    type="button"
+                    onClick={() => setReview('pass')}
+                    style={{
+                      padding: '1px 6px',
+                      fontSize: 11,
+                      fontWeight: cur === 'pass' ? 700 : 500,
+                      borderRadius: 4,
+                      cursor: 'pointer',
+                      border: `1px solid ${cur === 'pass' ? '#15803d' : '#bbf7d0'}`,
+                      background: cur === 'pass' ? '#16a34a' : '#f0fdf4',
+                      color: cur === 'pass' ? '#ffffff' : '#15803d',
+                    }}
+                  >
+                    合格
+                  </button>
+                </Tooltip>
+                <Tooltip title={cur === 'usable' ? '再次点击取消标记（恢复待审核）' : '标记为勉强可用（与快速审核面板实时同步）'}>
+                  <button
+                    type="button"
+                    onClick={() => setReview('usable')}
+                    style={{
+                      padding: '1px 6px',
+                      fontSize: 11,
+                      fontWeight: cur === 'usable' ? 700 : 500,
+                      borderRadius: 4,
+                      cursor: 'pointer',
+                      border: `1px solid ${cur === 'usable' ? '#b45309' : '#fde68a'}`,
+                      background: cur === 'usable' ? '#d97706' : '#fffbeb',
+                      color: cur === 'usable' ? '#ffffff' : '#b45309',
+                    }}
+                  >
+                    勉强
+                  </button>
+                </Tooltip>
+                <Tooltip title={cur === 'reject' ? '再次点击取消标记（恢复待审核）' : '标记为审核不合格/淘汰（与快速审核面板实时同步）'}>
+                  <button
+                    type="button"
+                    onClick={() => setReview('reject')}
+                    style={{
+                      padding: '1px 6px',
+                      fontSize: 11,
+                      fontWeight: cur === 'reject' ? 700 : 500,
+                      borderRadius: 4,
+                      cursor: 'pointer',
+                      border: `1px solid ${cur === 'reject' ? '#b91c1c' : '#fecaca'}`,
+                      background: cur === 'reject' ? '#dc2626' : '#fef2f2',
+                      color: cur === 'reject' ? '#ffffff' : '#b91c1c',
+                    }}
+                  >
+                    不合格
+                  </button>
+                </Tooltip>
+              </div>
+            ) : null}
+          </div>
+        );
       },
     },
     {
@@ -1017,17 +1686,26 @@ export default function FlowPool() {
         : null,
     },
     {
-      title: '图片名字', dataIndex: 'imageName', width: 290,
+      title: '图片名字', dataIndex: 'imageName', width: 270,
       render: (v: string, r: FlowRow) => (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
         {r.imagePath ? <ImageThumb key={`${r.flippedPath || r.imagePath}|${r.uploadName || ''}|${r.updatedAt || 0}`} path={r.flippedPath || r.imagePath} version={`${r.uploadName || ''}_${r.updatedAt || 0}`} /> : <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />}
-        <div style={{ minWidth: 0 }}>
-        <Space size={4}>
+        <div style={{ minWidth: 0, flex: 1 }}>
+        <Space size={4} wrap>
           {r.imagePath
             ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
             : <Tooltip title="未找到素材"><Badge status="error" /></Tooltip>}
-          <span>{v || <Text type="secondary">（空）</Text>}</span>
+          <span style={{ wordBreak: 'break-all' }}>{v || <Text type="secondary">（空）</Text>}</span>
           {r.flippedPath ? <Tooltip title="上传被拒后已自动水平翻转"><Tag color="orange">翻转</Tag></Tooltip> : null}
+          <Tooltip title="更换当前任务的图片文件（图片名字将自动根据所选新图同步更新）">
+            <Button
+              size="small"
+              style={{ padding: '0 6px', height: 20, fontSize: 11 }}
+              onClick={() => handlePickImageForRow(r)}
+            >
+              🖼 换图
+            </Button>
+          </Tooltip>
         </Space>
         {r.uploadName ? (
           <div>
@@ -1041,22 +1719,146 @@ export default function FlowPool() {
       ),
     },
     {
-      title: '图片组名字（导出文件名）', dataIndex: 'groupName', width: 320,
+      title: '图片组名字（导出文件名）', dataIndex: 'groupName', width: 270,
       render: (v: string, r: FlowRow) => {
         const style: React.CSSProperties = { whiteSpace: 'normal', wordBreak: 'break-all' };
-        return r.outputPath
-          ? <a style={style} onClick={() => IPC.send('flowPoolOpenPath', r.outputPath!)}>{v}.mp4</a>
-          : <span style={style}>{v}.mp4</span>;
+        const isSplitSub = /[(（]\d+[)）]$/.test(String(v || ''));
+        return (
+          <div>
+            {r.outputPath
+              ? <a style={style} onClick={() => IPC.send('flowPoolOpenPath', r.outputPath!)}>{v}.mp4</a>
+              : <span style={style}>{v}.mp4</span>}
+            {isSplitSub ? (
+              <Tag color="purple" style={{ marginLeft: 6, fontSize: 11, lineHeight: '16px', padding: '0 5px' }}>
+                ✂️ 拆分片段
+              </Tag>
+            ) : null}
+          </div>
+        );
       },
     },
     {
-      title: '最终描述词（双击看完整）', dataIndex: 'prompt', ellipsis: { showTitle: false },
+      title: '最终描述词（悬浮看完整 · 双击或点按钮改词）',
+      dataIndex: 'prompt',
+      width: 360,
       render: (v: string, r: FlowRow) => (
-        <span style={{ cursor: 'zoom-in', userSelect: 'none' }} onDoubleClick={() => setPromptView({ title: r.groupName, text: v })}>{v}</span>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+          <Tooltip
+            placement="topLeft"
+            overlayStyle={{ maxWidth: 680 }}
+            title={
+              <div style={{ maxHeight: 380, overflowY: 'auto', whiteSpace: 'pre-wrap', lineHeight: 1.65, fontSize: 12 }}>
+                <div>{v || '（空）'}</div>
+                <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.2)', color: '#93c5fd', fontSize: 11 }}>
+                  💡 双击描述词或点右侧「✏️」可直接修改此条指令 / 更换图片 / 修改导出文件名
+                </div>
+              </div>
+            }
+          >
+            <div
+              style={{
+                flex: 1,
+                minWidth: 0,
+                cursor: 'pointer',
+                userSelect: 'none',
+                display: '-webkit-box',
+                WebkitLineClamp: 3,
+                WebkitBoxOrient: 'vertical',
+                overflow: 'hidden',
+                wordBreak: 'break-word',
+                lineHeight: 1.45,
+                fontSize: 12.5,
+              }}
+              onDoubleClick={() => openRowEditModal(r)}
+            >
+              {v || <Text type="secondary">（点击输入描述词）</Text>}
+            </div>
+          </Tooltip>
+          <Tooltip title="修改此条描述词 / 更换图片 / 修改导出文件名">
+            <Button
+              size="small"
+              style={{ padding: '0 6px', height: 22, fontSize: 11, flex: 'none' }}
+              onClick={() => openRowEditModal(r)}
+            >
+              ✏️ 改词
+            </Button>
+          </Tooltip>
+        </div>
       ),
     },
-    { title: '账号', dataIndex: 'accountEmail', width: 180, ellipsis: true },
-    { title: '尝试', dataIndex: 'attempts', width: 56 },
+    {
+      title: '账号（点按钮仅打开查看 · 不清空项目）',
+      dataIndex: 'accountEmail',
+      width: 245,
+      render: (v: string, r: FlowRow) => {
+        if (!v && r.accountId == null) return <Text type="secondary">-</Text>;
+        const matchedAcc =
+          r.accountId != null
+            ? accounts.find((a) => a.id === r.accountId)
+            : accounts.find((a) => a.email.toLowerCase() === String(v || '').trim().toLowerCase());
+        const displayEmail = v || matchedAcc?.email || `#${r.accountId}`;
+        return (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <Tooltip title={displayEmail}>
+              <span
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  fontSize: 12.5,
+                }}
+              >
+                {displayEmail}
+              </span>
+            </Tooltip>
+            <Tooltip title="单纯打开该账号的浏览器（直接进入上次的 Flow 项目页，不执行任何自动操作，绝不会清空或删除项目内的已有视频与素材）">
+              <Button
+                size="small"
+                style={{
+                  padding: '0 7px',
+                  height: 22,
+                  fontSize: 11,
+                  flex: 'none',
+                  borderColor: '#0284c7',
+                  color: '#0369a1',
+                  background: '#f0f9ff',
+                  fontWeight: 600,
+                }}
+                onClick={async () => {
+                  try {
+                    const res = await IPC.send('flowPoolOpenAccountManual', {
+                      accountId: r.accountId ?? matchedAcc?.id,
+                      email: displayEmail,
+                    });
+                    if (res?.message) message.success(res.message);
+                  } catch (e: any) {
+                    message.error(e?.message || String(e));
+                  }
+                }}
+              >
+                🌐 打开
+              </Button>
+            </Tooltip>
+          </div>
+        );
+      },
+    },
+    {
+      title: '尝试', dataIndex: 'attempts', width: 82,
+      render: (v: number, r: FlowRow) => {
+        const up = r.uploadAttempts || r.uploadFailedAccountIds?.length || 0;
+        const gen = v || 0;
+        if (!up && !gen) return 0;
+        return (
+          <div style={{ fontSize: 12, lineHeight: 1.3 }}>
+            {gen > 0 ? <div>生成 {gen}</div> : null}
+            {up > 0 ? <div style={{ color: '#d46b08' }}>上传 {up}/5</div> : null}
+          </div>
+        );
+      },
+    },
     { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={v}><Text type="secondary">{v}</Text></Tooltip> },
   ];
 
@@ -1301,12 +2103,36 @@ export default function FlowPool() {
       },
     },
     {
-      title: '操作', width: 255,
+      title: '操作', width: 310,
       render: (_: any, a: AccountItem) => {
         const abn = state.accountRecords[a.id]?.abnormalCount || 0;
         const isActiveOrQueued = !!slotOf(a.id) || state.accountStates[a.id]?.state === 'queued';
         return (
           <Space size={4}>
+            <Tooltip title="单纯打开该账号的浏览器（直接进入上次的 Flow 项目页，不执行任何自动操作，绝不会清空或删除项目内的已有视频与素材）">
+              <Button
+                size="small"
+                style={{
+                  borderColor: '#0284c7',
+                  color: '#0369a1',
+                  background: '#f0f9ff',
+                  fontWeight: 600,
+                }}
+                onClick={async () => {
+                  try {
+                    const res = await IPC.send('flowPoolOpenAccountManual', {
+                      accountId: a.id,
+                      email: a.email,
+                    });
+                    if (res?.message) message.success(res.message);
+                  } catch (e: any) {
+                    message.error(e?.message || String(e));
+                  }
+                }}
+              >
+                🌐 仅打开
+              </Button>
+            </Tooltip>
             {isActiveOrQueued ? (
               <>
                 <Tooltip title="标记为【🚨异常账号】+ 从勾选队列剔除（重跑不再用）+ 关闭它的浏览器并换下一个号">
@@ -1344,50 +2170,26 @@ export default function FlowPool() {
   const logColor = { info: undefined, warn: '#d48806', error: '#cf1322', success: '#389e0d' } as const;
 
   return (
-    <div className="p-2" onPaste={onPasteEvent}>
+    <ConfigProvider componentSize="small" theme={{ token: { fontSize: 12, controlHeight: 26, controlHeightSM: 24, borderRadius: 5, padding: 10, paddingSM: 8, margin: 10, marginSM: 6 } }}>
+    <div className="p-2">
       <Card size="small" style={{ marginBottom: 8 }}>
         <Row gutter={8} align="middle" wrap>
           <Col flex="auto">
             <Space wrap>
               <Text strong style={{ fontSize: 16 }}>🎬 Flow 批量（浏览器轮换池）</Text>
-              <Tag>共 {stats.total}</Tag>
-              <Tag color="default">待生成 {stats.pending}</Tag>
-              <Tag color="blue">生成中 {stats.running}</Tag>
-              <Tag color="success">已完成 {stats.done}</Tag>
-              <Tag color="error">失败 {stats.failed}</Tag>
-              {stats.missing ? <Tag color="warning">缺素材 {stats.missing}</Tag> : null}
+              <StatusPill tone="neutral" onClick={() => { setRowFilter('all'); setRowPage(1); }}>共 {stats.total}</StatusPill>
+              <StatusPill tone="pending" onClick={() => { setRowFilter('pending'); setRowPage(1); }}>⏳ 待生成 {stats.pending}</StatusPill>
+              <StatusPill tone="regen" onClick={() => { setRowFilter('regen'); setRowPage(1); }}>🔁 待重新生成 {stats.forceRegen || 0}</StatusPill>
+              <StatusPill tone="running" onClick={() => { setRowFilter('running'); setRowPage(1); }}>🔄 进行中 {stats.running}</StatusPill>
+              <StatusPill tone="done" onClick={() => { setRowFilter('done'); setRowPage(1); }}>✅ 已完成 {stats.done}</StatusPill>
+              <StatusPill tone="failed" onClick={() => { setRowFilter('failed'); setRowPage(1); }}>❌ 失败 {stats.failed}</StatusPill>
+              {stats.missing ? <StatusPill tone="missing" onClick={() => { setRowFilter('missing'); setRowPage(1); }}>⚠️ 缺素材 {stats.missing}</StatusPill> : null}
               {running ? <Tag color="processing">运行中浏览器 {state.slots.length}/{Math.min(10, settings.maxConcurrent)}</Tag> : null}
               {running && state.consecutiveFailures ? <Tag color="red">连续失败 {state.consecutiveFailures}/{settings.alertThreshold}</Tag> : null}
             </Space>
           </Col>
           <Col>
             <Space>
-              {!running && (() => {
-                const lastId = settings.lastLaunchedAccountId || 0;
-                const lastIdx = lastId ? selectedIds.indexOf(lastId) : -1;
-                if (lastIdx >= 0 && selectedIds.length > 1) {
-                  const nextIdx = (lastIdx + 1) % selectedIds.length;
-                  const lastEmail = accounts.find((a) => a.id === lastId)?.email || `#${lastId}`;
-                  const nextId = selectedIds[nextIdx];
-                  const nextEmail = accounts.find((a) => a.id === nextId)?.email || `#${nextId}`;
-                  const firstEmail = accounts.find((a) => a.id === selectedIds[0])?.email || `#${selectedIds[0]}`;
-                  return (
-                    <>
-                      <Tooltip title={`上次已用到第 ${lastIdx + 1}/${selectedIds.length} 个（${lastEmail}），点击将接着从第 ${nextIdx + 1} 个（${nextEmail}）往后选号`}>
-                        <Button type="primary" loading={busy} onClick={() => run(() => IPC.send('flowPoolStart', false))}>
-                          ▶ 接着上次开始 (第{nextIdx + 1}个)
-                        </Button>
-                      </Tooltip>
-                      <Tooltip title={`重置选号进度，从已勾选的第 1 个邮箱（${firstEmail}）从头开始选号`}>
-                        <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolStart', true))}>
-                          ⏮ 从头开始
-                        </Button>
-                      </Tooltip>
-                    </>
-                  );
-                }
-                return <Button type="primary" loading={busy} onClick={() => run(() => IPC.send('flowPoolStart', true))}>▶ 开始</Button>;
-              })()}
               {running && !state.paused && <Button onClick={() => run(() => IPC.send('flowPoolPause'))}>⏸ 暂停</Button>}
               {running && state.paused && <Button type="primary" onClick={() => run(() => IPC.send('flowPoolResume'))}>▶ 继续</Button>}
               {running && <Popconfirm title="停止并关闭轮换池打开的所有浏览器？" onConfirm={() => run(() => IPC.send('flowPoolStop'))}><Button danger>⏹ 停止</Button></Popconfirm>}
@@ -1402,96 +2204,130 @@ export default function FlowPool() {
         ) : null}
       </Card>
 
-      <Card size="small" title="设置" style={{ marginBottom: 8 }}>
-        <Row gutter={[12, 8]}>
-          <Col span={12}>
-            <Space.Compact style={{ width: '100%' }}>
-              <Input addonBefore="素材文件夹" value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="请选择素材所在的文件夹（仅在该文件夹及其子文件夹内查找，不再默认全盘扫描）" />
-              <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) setLocalSettings((prev) => ({ ...(prev || state!.settings), materialDir: p })); }}>选择</Button>
-              <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>📂 打开</Button>
-            </Space.Compact>
-          </Col>
-          <Col span={12}>
-            <Space.Compact style={{ width: '100%' }}>
-              <Input addonBefore="视频保存到" value={settings.outputDir} readOnly placeholder="无论浏览器原下载设置如何，统一保存到此目录「图片组名字.mp4」" />
-              <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'output'); if (p) patchSettings({ outputDir: p }); }}>选择</Button>
-              <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output'))}>📂 打开</Button>
-            </Space.Compact>
-          </Col>
-          <Col>
-            <Space wrap>
-              <span>模型</span>
-              <Select style={{ width: 230 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} />
-              <span>比例</span>
-              <Segmented value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} />
-              <span>模式</span>
-              <Select style={{ width: 150 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })}
-                options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }]} />
-              <span>时长(秒)</span>
-              <InputNumber min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} />
-              <span>每条积分</span>
-              <InputNumber min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} />
-              <Tooltip title="每批开始前先删掉当前 Flow 项目里的所有图片和视频（已下载保存的不受影响），选素材面板里只剩本批的图，不容易选错/选不上">
-                <span>每批前清空项目 <Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></span>
-              </Tooltip>
-              <Tooltip title="默认关闭：图片上传被拒时不自动水平翻转；需要翻转时可在表格行上手动点「翻转重跑」">
-                <span>上传被拒自动翻转 <Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></span>
-              </Tooltip>
-              <Tooltip title="默认关闭：首次打开（无历史项目链接）的账号停在首页等您手动点击进入项目页后再继续；开启后将自动点击「+ 新建项目」直接开跑">
-                <span>首次自动建项目 <Switch size="small" checked={settings.autoCreateFirstProject === true} onChange={(v) => patchSettings({ autoCreateFirstProject: v })} /></span>
-              </Tooltip>
-              <Tooltip title="默认关闭：开启后自动放行 Chrome「访问此设备上的其他应用和服务」权限询问，并自动点击「Introducing Omni 1.2! / 开始使用」等更新宣传弹窗">
-                <span>自动过权限/公告弹窗 <Switch size="small" checked={settings.autoDismissPopups === true} onChange={(v) => patchSettings({ autoDismissPopups: v })} /></span>
-              </Tooltip>
-              <Tooltip title="默认关闭：开启后轮换池新打开的 Chrome 浏览器在后台静默启动，不置顶、不抢占您当前正在操作的窗口焦点">
-                <span>后台启动不置顶 <Switch size="small" checked={settings.backgroundLaunch === true} onChange={(v) => patchSettings({ backgroundLaunch: v })} /></span>
-              </Tooltip>
-              <span>预览倍速</span>
-              <Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })}
-                options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} />
-              <span>预览尺寸</span>
-              <Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })}
-                options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} />
-              <span>弹出悬浮工具 <Switch size="small" checked={settings.showSwitcher !== false} onChange={(v) => patchSettings({ showSwitcher: v })} /></span>
-              <span>预览声音 <Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></span>
-              <span>任务间隔(秒)</span>
-              <InputNumber min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} />
-            </Space>
-          </Col>
-          <Col>
-            <Space wrap>
-              <span>单批启动</span>
-              <InputNumber min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} />
-              <span>同时最多</span>
-              <InputNumber min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} />
-              <span>批间隔(秒)</span>
-              <InputNumber min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} />
-              <Tooltip title="每个账号每次点「开始」后只领一轮，最多这么多条，领完就关浏览器换下一个号（积分再多也不多领）">
-                <span>每个账号最多</span>
-              </Tooltip>
-              <InputNumber min={1} max={50} value={settings.maxPerAccount || 4} onChange={(v) => patchSettings({ maxPerAccount: Number(v) || 4 })} addonAfter="条" />
-              <span>每批最多</span>
-              <InputNumber min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} />
-              <span>读不到积分时按</span>
-              <InputNumber min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 4 })} addonAfter="条" />
-            </Space>
-          </Col>
-          <Col>
-            <Space wrap>
-              <span>失败重试</span>
-              <InputNumber min={0} max={10} value={settings.maxRetries} onChange={(v) => patchSettings({ maxRetries: Number(v) ?? 2 })} addonAfter="次" />
-              <span>卡住判定</span>
-              <InputNumber min={3} max={120} value={settings.stuckMinutes} onChange={(v) => patchSettings({ stuckMinutes: Number(v) || 15 })} addonAfter="分钟" />
-              <span>连续失败报警</span>
-              <InputNumber min={1} max={20} value={settings.alertThreshold} onChange={(v) => patchSettings({ alertThreshold: Number(v) || 5 })} addonAfter="个账号" />
-              <span>每</span>
-              <InputNumber min={0} max={500} value={settings.newProjectEvery} onChange={(v) => patchSettings({ newProjectEvery: Number(v) ?? 30 })} />
-              <span>条新建项目（0=不新建）</span>
-              <span>积分用完冷却</span>
-              <InputNumber min={0} max={168} value={settings.exhaustedCooldownHours} onChange={(v) => patchSettings({ exhaustedCooldownHours: Number(v) ?? 24 })} addonAfter="小时" />
-            </Space>
-          </Col>
-        </Row>
+      <Card size="small" title="生成设置" style={{ marginBottom: 8 }}>
+        <div style={{ display: 'grid', gap: 8 }}>
+          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
+            <Text strong>文件位置</Text>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))', gap: 8, marginTop: 6 }}>
+              <div><Text type="secondary" style={{ display: 'block', marginBottom: 5 }}>素材文件夹</Text><Space.Compact style={{ width: '100%' }}>
+                <Input value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="选择素材文件夹" />
+                <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) setLocalSettings((prev) => ({ ...(prev || state!.settings), materialDir: p })); }}>选择</Button>
+                <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>打开</Button>
+              </Space.Compact></div>
+              <div><Text type="secondary" style={{ display: 'block', marginBottom: 5 }}>视频保存位置（总目录）</Text><Space.Compact style={{ width: '100%' }}>
+                <Input value={settings.outputDir} readOnly placeholder="选择视频保存文件夹" />
+                <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'output'); if (p) patchSettings({ outputDir: p }); }}>选择</Button>
+                <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output'))}>打开总目录</Button>
+              </Space.Compact></div>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginTop: 10, paddingTop: 8, borderTop: '1px dashed #dce4ee' }}>
+              <Space size={6} wrap>
+                <Text type="secondary" style={{ fontSize: 12 }}>分批目录结构：</Text>
+                <Select
+                  size="small"
+                  style={{ width: 295 }}
+                  value={settings.outputBatchMode || 'date_batch'}
+                  onChange={(v) => patchSettings({ outputBatchMode: v as any })}
+                  options={[
+                    { value: 'date_batch', label: '📅 按日期 / 批次分文件夹（2026-11-07/第1批_09-22）' },
+                    { value: 'flat_date_batch', label: '📁 单层日期-批次文件夹（2026-11-07_第1批_09-22）' },
+                    { value: 'none', label: '📄 不额外分批次（直接存放在总目录下）' },
+                  ]}
+                />
+              </Space>
+              {(settings.outputBatchMode || 'date_batch') !== 'none' ? (
+                <Space size={6} wrap>
+                  <Tag color={settings.currentBatchSubdir ? 'blue' : 'default'} style={{ margin: 0, fontSize: 12, padding: '2px 8px' }}>
+                    📂 当前批次：{settings.currentBatchSubdir || '启动任务时按开始时间自动创建'}
+                  </Tag>
+                  <Tooltip title="直接打开当前这一批任务的保存子目录（含本批所有套文件夹与审核记录）">
+                    <Button
+                      size="small"
+                      disabled={!settings.outputDir}
+                      onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output_batch'))}
+                    >
+                      📂 打开当前批次
+                    </Button>
+                  </Tooltip>
+                  <Tooltip title="把保存总目录根下散落的当前任务套文件夹、审核批次与回收站一键归入「日期/批次」目录，并自动同步表格视频路径与已打标的审核记录">
+                    <Button
+                      size="small"
+                      disabled={!settings.outputDir}
+                      onClick={() =>
+                        run(
+                          () => IPC.send('flowPoolOrganizeOutputDir'),
+                          (r) =>
+                            r.movedFolders > 0
+                              ? `🧹 已将根目录 ${r.movedFolders} 个散落文件夹整理归入「${r.batchSubdir}」`
+                              : `当前根目录很整洁，已归属批次「${r.batchSubdir}」`,
+                        )
+                      }
+                    >
+                      🧹 整理根目录散落文件夹到批次
+                    </Button>
+                  </Tooltip>
+                  <Popconfirm
+                    title="新建下一批保存目录？"
+                    description="将以当前时间创建新的「第N批_HH-mm」文件夹，后续新生成的视频将存入新批次（粘贴覆盖新表格时也会自动新建批次）。"
+                    onConfirm={() =>
+                      run(
+                        () => IPC.send('flowPoolNewBatchFolder'),
+                        (r) => `🆕 已切换至新批次目录：${r.batchSubdir}`,
+                      )
+                    }
+                  >
+                    <Button size="small" disabled={!settings.outputDir}>
+                      🆕 新建下一批
+                    </Button>
+                  </Popconfirm>
+                </Space>
+              ) : null}
+            </div>
+          </section>
+          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
+            <Text strong>生成参数</Text>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
+              <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
+              <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
+              <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }]} /></div>
+              <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
+              <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
+            </div>
+          </section>
+          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
+            <Text strong>执行与重试</Text><Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>控制账号轮换、任务节奏和失败处理</Text>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: 8, marginTop: 6 }}>
+              <div><Text type="secondary">每批启动账号</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} addonAfter="个" /></div>
+              <div><Text type="secondary">同时运行上限</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} addonAfter="个" /></div>
+              <div><Text type="secondary">批次间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} addonAfter="秒" /></div>
+              <div><Text type="secondary">任务间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} addonAfter="秒" /></div>
+              <div><Text type="secondary">每账号最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerAccount || 4} onChange={(v) => patchSettings({ maxPerAccount: Number(v) || 4 })} addonAfter="条" /></div>
+              <div><Text type="secondary">每批最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} addonAfter="条" /></div>
+              <div><Text type="secondary">积分未知时任务数</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 4 })} addonAfter="条" /></div>
+              <div><Text type="secondary">失败重试</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={10} value={Math.max(3, settings.maxRetries || 3)} onChange={(v) => patchSettings({ maxRetries: Math.max(3, Number(v) || 3) })} addonAfter="次" /></div>
+              <div><Text type="secondary">卡住判定</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={120} value={settings.stuckMinutes} onChange={(v) => patchSettings({ stuckMinutes: Number(v) || 15 })} addonAfter="分钟" /></div>
+              <div><Text type="secondary">连续失败报警</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={20} value={settings.alertThreshold} onChange={(v) => patchSettings({ alertThreshold: Number(v) || 5 })} addonAfter="个账号" /></div>
+              <div><Tooltip title="每个账号的当前项目生成达到指定条数后自动新建项目；设为 0 则关闭"><Text type="secondary">新建项目间隔</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={500} value={settings.newProjectEvery} onChange={(v) => patchSettings({ newProjectEvery: Number(v) ?? 30 })} addonAfter="条" /></div>
+              <div><Text type="secondary">积分耗尽冷却</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={168} value={settings.exhaustedCooldownHours} onChange={(v) => patchSettings({ exhaustedCooldownHours: Number(v) ?? 24 })} addonAfter="小时" /></div>
+            </div>
+          </section>
+          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
+            <Text strong>自动化与预览</Text>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: 8 }}>
+              <Tooltip title="每批前清空 Flow 项目中的素材与视频，已下载文件不受影响"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>每批前清空 Flow 项目</span><Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></div></Tooltip>
+              <Tooltip title="上传被拒时自动水平翻转素材"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>上传被拒时自动翻转</span><Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></div></Tooltip>
+              <Tooltip title="没有历史项目的账号自动创建项目"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>首次自动创建项目</span><Switch size="small" checked={settings.autoCreateFirstProject === true} onChange={(v) => patchSettings({ autoCreateFirstProject: v })} /></div></Tooltip>
+              <Tooltip title="自动处理浏览器权限和公告弹窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>自动处理权限与公告弹窗</span><Switch size="small" checked={settings.autoDismissPopups === true} onChange={(v) => patchSettings({ autoDismissPopups: v })} /></div></Tooltip>
+              <Tooltip title="后台启动浏览器，不置顶抢占焦点"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>浏览器后台启动</span><Switch size="small" checked={settings.backgroundLaunch === true} onChange={(v) => patchSettings({ backgroundLaunch: v })} /></div></Tooltip>
+              <Tooltip title="显示浏览器悬浮工具"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>显示悬浮工具</span><Switch size="small" checked={settings.showSwitcher !== false} onChange={(v) => patchSettings({ showSwitcher: v })} /></div></Tooltip>
+              <Tooltip title="开启预览视频声音"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>播放预览声音</span><Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></div></Tooltip>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, alignItems: 'center', marginTop: 10, paddingTop: 8, borderTop: '1px solid #e5eaf1' }}>
+              <Space><Text type="secondary">预览倍速</Text><Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })} options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} /></Space>
+              <Space><Text type="secondary">预览尺寸</Text><Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })} options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} /></Space>
+            </div>
+          </section>
+        </div>
       </Card>
 
       <Card size="small">
@@ -1499,38 +2335,605 @@ export default function FlowPool() {
           items={[
             {
               key: 'rows',
-              label: `任务表格（${rows.length}）`,
+              label: `任务表格（${selectedRowKeys.length ? `已选 ${selectedRowKeys.length} / ` : ''}共 ${rows.length}）`,
               children: (
                 <>
-                  <Space wrap style={{ marginBottom: 8 }}>
+                  <div style={{ display: 'grid', gap: 6, marginBottom: 5 }}>
+                  <div style={{ padding: '7px 10px', border: '1px solid #e2e8f0', borderRadius: 8, background: '#fafcff' }}>
+                    <Text strong style={{ display: 'block', marginBottom: 5 }}>任务区</Text>
+                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
+                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>导入/导出</Text>
                     <Button type="primary" onClick={pasteFromClipboard}>📋 粘贴表格</Button>
-                    <Text type="secondary">（也可以直接在本页按 ⌘V；格式和 AI 创作工具包「图＋词交付表格」一样）</Text>
-                    <Divider type="vertical" />
-                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', true), (r) => r.canceled ? '' : `查找完成（${r.dir || '选定目录'}）：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>🔍 选择文件夹查找素材</Button>
-                    <Tooltip title={settings.materialDir ? `重新扫描「${settings.materialDir}」并刷新全部图片缩略图（同名替换图片后点此立即更新）` : '尚未选择素材文件夹，点击将弹出文件夹选择'}>
-                      <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', false), (r) => r.canceled ? '' : `刷新完成：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>🔄 刷新素材/缩略图</Button>
+                    <Tooltip title="将当前任务表中的全部生成数据按粘贴时的固定交付 4 列表格格式（图片名字 | 空白列 | 图片组名字 | 最终描述词）一键复制到剪贴板，可直接粘贴到表格或工具包">
+                      <Button
+                        disabled={!rows.length}
+                        onClick={() => copyRowsAsDeliveryTable(rows, '全部')}
+                      >
+                        📄 一键复制全部生成数据（{rows.length}）
+                      </Button>
                     </Tooltip>
-                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'), (r) => `检测完成：已存在 ${r.generated} 个成片`)}>📁 检测已生成</Button>
-                    <Button onClick={() => run(() => IPC.send('flowPoolResetRows', null, true), (r) => `已把 ${r.reset} 行失败任务重新加入队列`)}>🔁 只重跑失败</Button>
-                    <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false), (r) => `已标记 ${r.reset} 行重新生成`)}>重跑选中</Button>
-                    <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolFlipRows', selectedRowKeys as string[], true, true), (r) => `已将 ${r.count} 行水平翻转并加入待生成`)}>↔ 翻转选中并重跑</Button>
-                    <Popconfirm title={`删除选中的 ${selectedRowKeys.length} 行？`} disabled={!selectedRowKeys.length}
+                    {selectedRowKeys.length > 0 && selectedRowKeys.length < rows.length ? (
+                      <Tooltip title="仅将已勾选的任务按固定交付 4 列表格格式（图片名字 | 空白列 | 图片组名字 | 最终描述词）复制到剪贴板">
+                        <Button
+                          onClick={() => {
+                            const selSet = new Set(selectedRowKeys.map(String));
+                            copyRowsAsDeliveryTable(
+                              rows.filter((r) => selSet.has(String(r.id))),
+                              '已勾选',
+                            );
+                          }}
+                        >
+                          📄 复制已勾选生成数据（{selectedRowKeys.length}）
+                        </Button>
+                      </Tooltip>
+                    ) : null}
+                    <Text type="secondary">点击按钮读取或复制 4 列图＋词交付表格（不会拦截其他地方的 ⌘V 粘贴）</Text>
+                  </Space>
+                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
+                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>删除</Text>
+                    <Popconfirm title={`确定删除已勾选的 ${selectedRowKeys.length} 条任务？`} description="将从任务表格中移除这些任务。" okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={!selectedRowKeys.length}
                       onConfirm={() => run(async () => { await IPC.send('flowPoolDeleteRows', selectedRowKeys as string[]); setSelectedRowKeys([]); })}>
-                      <Button danger disabled={!selectedRowKeys.length}>删除选中</Button>
+                      <Button danger disabled={!selectedRowKeys.length}>
+                        删除选中{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
+                      </Button>
                     </Popconfirm>
-                    <Popconfirm title="清空整个表格？" disabled={running} onConfirm={() => run(() => IPC.send('flowPoolSetRows', [], 'replace'))}>
-                      <Button danger disabled={running}>清空</Button>
+                    {rowGroupMode === 'group' && currentGroupBucket ? (
+                            <Popconfirm okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }}
+                              title={`确定删除「${currentGroupBucket.key}」整组共 ${currentGroupBucket.total} 条任务？`}
+                              onConfirm={() => {
+                                const groupIds = currentGroupBucket.rows.map((r) => r.id);
+                                run(async () => {
+                                  await IPC.send('flowPoolDeleteRows', groupIds);
+                                  const removeSet = new Set(groupIds);
+                                  setSelectedRowKeys((prev) => prev.filter((k) => !removeSet.has(String(k))));
+                                });
+                              }}
+                            >
+                              <Button size="small" danger>删除当前组</Button>
+                            </Popconfirm>
+                    ) : null}
+                    <Popconfirm title={`确定清空全部 ${rows.length} 条任务？`} description="将从任务表格中移除所有任务，包括未勾选的任务。" okText="确认清空" cancelText="取消" okButtonProps={{ danger: true }} disabled={running || !rows.length} onConfirm={() => run(() => IPC.send('flowPoolSetRows', [], 'replace'))}>
+                      <Button danger disabled={running || !rows.length}>清空全部任务</Button>
                     </Popconfirm>
                   </Space>
-                  <div style={{ marginBottom: 8 }}>
-                    <Segmented value={rowFilter} onChange={(v) => { setRowFilter(String(v)); setRowPage(1); }} options={[
-                      { label: `全部 ${stats.total}`, value: 'all' },
-                      { label: `待生成 ${stats.pending}`, value: 'pending' },
-                      { label: `生成中 ${stats.running}`, value: 'running' },
-                      { label: `已完成 ${stats.done}`, value: 'done' },
-                      { label: `失败 ${stats.failed}`, value: 'failed' },
-                      { label: `缺素材 ${stats.missing}`, value: 'missing' },
-                    ]} />
+                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
+                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>素材</Text>
+                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', true), (r) => r.canceled ? '' : `查找完成（${r.dir || '选定目录'}）：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>选择文件夹并查找素材</Button>
+                    <Tooltip title={settings.materialDir ? `重新扫描「${settings.materialDir}」并刷新全部图片缩略图（同名替换图片后点此立即更新）` : '尚未选择素材文件夹，点击将弹出文件夹选择'}>
+                      <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', false), (r) => r.canceled ? '' : `刷新完成：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>刷新素材和缩略图</Button>
+                    </Tooltip>
+                  </Space>
+                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
+                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>审核与结果</Text>
+                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'), (r) => `检测完成：已存在 ${r.generated} 个成片`)}>检测已有成片</Button>
+                    <Tooltip title="打开内置「🎬 素材快速审核」面板（支持多候选对比、悬停倍速预览、合格/勉强/淘汰打标、在线改词、一键将未合格＋缺失片段重新生成）">
+                      <Button
+                        disabled={!settings.outputDir}
+                        style={{ background: '#0f766e', borderColor: '#0f766e', color: '#fff', fontWeight: 600 }}
+                        onClick={() => setVisualReviewOpen(true)}
+                      >
+                        🎬 素材快速审核{stats.reviewTotal > 0 ? `（已审 ${stats.reviewReviewed}/${stats.reviewTotal}）` : ''}
+                      </Button>
+                    </Tooltip>
+                    {stats.reviewTotal > 0 ? (
+                      <Tag color={stats.reviewPending === 0 ? 'success' : 'processing'} style={{ margin: 0, fontSize: 12, padding: '2px 8px' }}>
+                        审核进度：已审 <b>{stats.reviewReviewed}</b> / <b>{stats.reviewTotal}</b>
+                        （✓合格 {stats.reviewPass}
+                        {stats.reviewUsable ? ` · △勉强 ${stats.reviewUsable}` : ''}
+                        {stats.reviewReject ? ` · ✕不合格 ${stats.reviewReject}` : ''}
+                        {stats.reviewPending ? ` · ⏳待审 ${stats.reviewPending}` : ' · 🎉全部审完'}）
+                      </Tag>
+                    ) : null}
+                  </Space>
+                  </div>
+                  {rowGroupBuckets.length > 0 ? (
+                    <div style={{ marginBottom: 10, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                        <Text strong style={{ fontSize: 12, marginRight: 2 }}>任务分组：</Text>
+                        <Button
+                          className="flow-group-tab"
+                          size="small"
+                          type={rowGroupMode === 'flat' ? 'primary' : 'default'}
+                          aria-pressed={rowGroupMode === 'flat'}
+                          style={rowGroupMode === 'flat' ? { background: '#1677ff', borderColor: '#1677ff', color: '#fff', fontWeight: 700 } : undefined}
+                          onClick={() => { setRowGroupMode('flat'); localStorage.setItem('flowPool_rowGroupMode', 'flat'); setRowPage(1); }}
+                        >
+                          {rowGroupMode === 'flat' ? '✓ ' : ''}全部任务（{rows.length}）
+                        </Button>
+                        {rowGroupBuckets.map((g, idx) => {
+                          const isAct = rowGroupMode === 'group' && currentGroupBucket?.key === g.key;
+                          const allDone = g.total > 0 && g.done === g.total;
+                          const icon = allDone ? '✅' : g.running > 0 ? '⚡' : g.failed > 0 ? '❌' : '📁';
+                          return (
+                            <Button
+                              key={g.key}
+                              className="flow-group-tab"
+                              size="small"
+                              type={isAct ? 'primary' : 'default'}
+                              aria-pressed={isAct}
+                              onClick={() => {
+                                setActiveRowGroup(g.key);
+                                setRowGroupMode('group');
+                                localStorage.setItem('flowPool_rowGroupMode', 'group');
+                                setRowPage(1);
+                              }}
+                              style={{
+                                fontWeight: isAct ? 600 : 400,
+                                borderColor: isAct ? '#1677ff' : (g.failed > 0 ? '#ffccc7' : (allDone ? '#b7eb8f' : undefined)),
+                                background: isAct ? '#1677ff' : (allDone ? '#f6ffed' : undefined),
+                                color: isAct ? '#fff' : undefined,
+                              }}
+                            >
+                              <span>{isAct ? '✓ ' : ''}{idx + 1}. {icon} {g.key}</span>
+                              <span style={{ marginLeft: 6, opacity: 0.85, fontSize: 12 }}>
+                                ({g.done}/{g.total}{g.reviewTotal > 0 ? ` · 审${g.reviewReviewed}/${g.reviewTotal}` : ''}{g.failed ? ` · 败${g.failed}` : ''}{g.running ? ` · 跑${g.running}` : ''})
+                              </span>
+                            </Button>
+                          );
+                        })}
+                      </div>
+                      {rowGroupMode === 'group' && currentGroupBucket ? (
+                        <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed #cbd5e1', display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+                          <Space size={6} wrap>
+                            <Tag color="blue">当前组：{currentGroupBucket.key}</Tag>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              共 {currentGroupBucket.total} 条 · 已完成 {currentGroupBucket.done} · 待生成 {currentGroupBucket.pending} · 生成中 {currentGroupBucket.running} · 失败 {currentGroupBucket.failed}
+                              {currentGroupBucket.reviewTotal > 0
+                                ? ` ｜ 🎬 审核进度 ${currentGroupBucket.reviewReviewed}/${currentGroupBucket.reviewTotal}（✓合格 ${currentGroupBucket.reviewPass}${currentGroupBucket.reviewUsable ? ` · △勉强 ${currentGroupBucket.reviewUsable}` : ''}${currentGroupBucket.reviewReject ? ` · ✕不合格 ${currentGroupBucket.reviewReject}` : ''} · ⏳待审 ${currentGroupBucket.reviewPending}）`
+                                : ''}
+                            </Text>
+                          </Space>
+                          <Space size={6} wrap>
+                            {currentGroupBucket.failed > 0 ? (
+                              <Button
+                                size="small"
+                                type="primary"
+                                ghost
+                                onClick={() => {
+                                  const failedIds = currentGroupBucket.rows.filter((r) => r.status === 'failed').map((r) => r.id);
+                                  if (failedIds.length) {
+                                    run(() => IPC.send('flowPoolResetRows', failedIds, true), (r) => `已把本组 ${r.reset} 条失败任务重新加入队列`);
+                                  }
+                                }}
+                              >
+                                🔁 重跑本组失败（{currentGroupBucket.failed}）
+                              </Button>
+                            ) : null}
+                          </Space>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <div style={{ padding: '7px 10px', border: '1px solid #e2e8f0', borderRadius: 8, background: '#fafcff' }}>
+                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
+                    <Text strong style={{ marginRight: 4 }}>选择区</Text>
+                    <Tag color="blue" style={{ margin: 0, fontSize: 12, padding: '2px 8px' }}>
+                      全部任务 <b>{rows.length}</b> 条 · 已勾选 <b>{selectedRowKeys.length}</b> 条
+                    </Tag>
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        borderRadius: 8,
+                        overflow: 'hidden',
+                        border: '1.5px solid #94a3b8',
+                        boxShadow: '0 1px 3px rgba(0,0,0,0.08)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSelectedOnly(false);
+                          setRowPage(1);
+                        }}
+                        style={{
+                          padding: '3px 9px',
+                          fontSize: 12,
+                          fontWeight: !showSelectedOnly ? 700 : 500,
+                          border: 0,
+                          borderRight: '1px solid #cbd5e1',
+                          cursor: 'pointer',
+                          transition: 'all .15s',
+                          background: !showSelectedOnly ? '#1677ff' : '#ffffff',
+                          color: !showSelectedOnly ? '#ffffff' : '#334155',
+                        }}
+                      >
+                        {!showSelectedOnly ? '✓ ' : ''}{rowGroupMode === 'group' ? '本组所有任务' : '所有任务'}（{scopedRows.length}）
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSelectedOnly((prev) => !prev);
+                          setRowPage(1);
+                        }}
+                        title={showSelectedOnly ? '当前仅显示已勾选，再次点击可恢复显示全部' : '点击只显示当前已勾选的任务'}
+                        style={{
+                          padding: '3px 9px',
+                          fontSize: 12,
+                          fontWeight: showSelectedOnly ? 700 : 500,
+                          border: 0,
+                          cursor: 'pointer',
+                          transition: 'all .15s',
+                          background: showSelectedOnly ? '#ea580c' : '#ffffff',
+                          color: showSelectedOnly ? '#ffffff' : '#334155',
+                        }}
+                      >
+                        {showSelectedOnly ? '✓ ' : ''}{rowGroupMode === 'group' ? '本组已勾选' : '所有已勾选'}（{scopedRows.filter((r) => selectedRowKeys.includes(r.id)).length}）
+                      </button>
+                    </div>
+                    {showSelectedOnly ? (
+                      <Tag color="orange" style={{ margin: 0, fontWeight: 600 }}>
+                        🎯 当前仅展示已勾选任务
+                      </Tag>
+                    ) : null}
+                    <Button
+                      size="small"
+                      disabled={!rows.length || selectedRowKeys.length === rows.length}
+                      onClick={() => setSelectedRowKeys(rows.map((r) => r.id))}
+                    >
+                      勾选全部任务（{rows.length}）
+                    </Button>
+                    <Button
+                      size="small"
+                      disabled={!filteredRows.length}
+                      onClick={() => {
+                        const curIds = filteredRows.map((r) => r.id);
+                        setSelectedRowKeys(Array.from(new Set([...selectedRowKeys, ...curIds])));
+                      }}
+                    >
+                      勾选当前列表（{filteredRows.length}）
+                    </Button>
+                    {rowGroupMode === 'group' && currentGroupBucket ? (
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                const groupIds = currentGroupBucket.rows.map((r) => r.id);
+                                const allSelected = groupIds.length > 0 && groupIds.every((id) => selectedRowKeys.includes(id));
+                                if (allSelected) {
+                                  const removeSet = new Set(groupIds);
+                                  setSelectedRowKeys(selectedRowKeys.filter((k) => !removeSet.has(String(k))));
+                                } else {
+                                  setSelectedRowKeys(Array.from(new Set([...selectedRowKeys, ...groupIds])));
+                                }
+                              }}
+                            >
+                              勾选/取消本组全部（{currentGroupBucket.total}）
+                            </Button>
+                    ) : null}
+                    <Button size="small" disabled={!selectedRowKeys.length} onClick={() => setSelectedRowKeys([])}>取消所有勾选</Button>
+                  </Space>
+                  </div>
+                  <div style={{ padding: '7px 10px', border: '1px solid #e2e8f0', borderRadius: 8, background: '#fafcff' }}>
+                    <Text strong style={{ display: 'block', marginBottom: 5 }}>执行区</Text>
+                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
+                    <Tooltip title="待生成：只运行待生成项；未完成：包含失败项，跳过已有成片；重新生成：包含已完成项，可能覆盖已有成片。"><Text type="secondary" style={{ display: 'inline-block', width: 76, cursor: 'help' }}>立即执行 ⓘ</Text></Tooltip>
+              {!running && (() => {
+                const lastId = settings.lastLaunchedAccountId || 0;
+                const lastIdx = lastId ? selectedIds.indexOf(lastId) : -1;
+                if (lastIdx >= 0 && selectedIds.length > 1) {
+                  return (
+                    <>
+                      <Tooltip title="从上次轮换位置继续，只运行已选的待生成任务；素材文件不可用的任务会跳过">
+                        <Button type="primary" loading={busy} disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolStart', false, selectedRowKeys as string[]))}>
+                          开始待生成 · 继续轮换（{selectedStats.ready}）
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title="从头开始轮换，只运行已选的待生成任务；素材文件不可用的任务会跳过">
+                        <Button loading={busy} disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolStart', true, selectedRowKeys as string[]))}>
+                          开始待生成 · 从头轮换（{selectedStats.ready}）
+                        </Button>
+                      </Tooltip>
+                    </>
+                  );
+                }
+                return <Button type="primary" loading={busy} disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolStart', true, selectedRowKeys as string[]))}>开始已选待生成（{selectedStats.ready}）</Button>;
+              })()}
+                    <Tooltip title="立即重新生成所有失败任务，不受当前分组、筛选和勾选影响；其他任务不会加入本次生成">
+                      <Button
+                        loading={busy}
+                        disabled={!stats.failed}
+                        onClick={() => {
+                          const failedIds = rows.filter((r) => r.status === 'failed').map((r) => r.id);
+                          if (failedIds.length) {
+                            run(() => IPC.send('flowPoolStartSelected', failedIds, 'supplement'), (r) => `已开始重新生成 ${r.count} 条失败任务`);
+                          }
+                        }}
+                      >
+                        立即重试全部失败任务（{stats.failed}）
+                      </Button>
+                    </Tooltip>
+                    <Tooltip title="直接开始生成：只生成已勾选任务中「未完成（待生成 + 失败）」的任务，已完成的自动跳过，没勾选的任务不生成">
+                      <Button
+                        type="primary"
+                        loading={busy}
+                        disabled={!selectedRowKeys.length}
+                        onClick={() =>
+                          run(
+                            () => IPC.send('flowPoolStartSelected', selectedRowKeys as string[], 'supplement'),
+                            (r) => `🚀 已直接开始补生成选中的任务（待生成 ${r.count} 条，未勾选的不生成）`,
+                          )
+                        }
+                      >
+                        生成已选未完成{selectedRowKeys.length ? ` (${selectedStats.needSupplement})` : ''}
+                      </Button>
+                    </Tooltip>
+                    <Popconfirm
+                      title={`确定重新生成选中的 ${selectedRowKeys.length} 条任务并直接开始生成？（含已完成 ${selectedStats.done} 条，没勾选的不生成）`}
+                      disabled={!selectedRowKeys.length}
+                      onConfirm={() =>
+                        run(
+                          () => IPC.send('flowPoolStartSelected', selectedRowKeys as string[], 'regenerate'),
+                          (r) => `🚀 已直接开始重新生成选中的 ${r.count} 条任务（未勾选的不生成）`,
+                        )
+                      }
+                    >
+                      <Tooltip title="直接开始生成：将已勾选的任务全部重新生成（包括覆盖已完成的视频），没勾选的任务不生成">
+                        <Button
+                          type="primary"
+                          style={{ background: selectedRowKeys.length ? '#722ed1' : undefined, borderColor: selectedRowKeys.length ? '#722ed1' : undefined }}
+                          loading={busy}
+                          disabled={!selectedRowKeys.length}
+                        >
+                          重新生成全部已选{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
+                        </Button>
+                      </Tooltip>
+                    </Popconfirm>
+                  </Space>
+                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
+                    <Tooltip title="仅调整任务状态，不会立即启动；之后可点击“开始已选待生成”。"><Text type="secondary" style={{ display: 'inline-block', width: 76, cursor: 'help' }}>稍后执行 ⓘ</Text></Tooltip>
+                    <Tooltip title="将全部失败任务改为待生成，不会立即启动；范围不受当前分组或勾选影响">
+                    <Button onClick={() => run(() => IPC.send('flowPoolResetRows', null, true), (r) => `已把 ${r.reset} 行失败任务重新加入队列`)}>全部失败任务改为待生成（{stats.failed}）</Button>
+                    </Tooltip>
+                    {stats.forceRegen > 0 ? (
+                      <Tooltip title="把所有误标为「🔁 待重新生成」的任务一键取消重跑，恢复为「✅ 已完成」状态">
+                        <Button
+                          type="primary"
+                          ghost
+                          onClick={() =>
+                            run(
+                              () => IPC.send('flowPoolCancelRegenerate', null),
+                              (r) => `已取消 ${r.restored} 条任务的「待重新生成」标记，恢复为已完成`,
+                            )
+                          }
+                        >
+                          ↩ 取消全部待重跑 ({stats.forceRegen})
+                        </Button>
+                      </Tooltip>
+                    ) : null}
+                    <Tooltip title="将已选任务改为待生成，不会立即启动；已有成片会在之后生成时被覆盖，生成中的任务会跳过">
+                      <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false), (r) => `已标记 ${r.reset} 行重新生成`)}>
+                        已选改为待生成{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
+                      </Button>
+                    </Tooltip>
+                    {selectedStats.forceRegen > 0 ? (
+                      <Tooltip title="取消已勾选任务的「🔁 待重新生成」标记，恢复为「✅ 已完成」状态">
+                        <Button
+                          onClick={() =>
+                            run(
+                              () => IPC.send('flowPoolCancelRegenerate', selectedRowKeys as string[]),
+                              (r) => `已取消 ${r.restored} 条选中任务的「待重新生成」标记`,
+                            )
+                          }
+                        >
+                          ↩ 取消选中待重跑 ({selectedStats.forceRegen})
+                        </Button>
+                      </Tooltip>
+                    ) : null}
+                    <Tooltip title="水平翻转已选任务的素材并改为待生成，不会立即启动；没有可用素材或正在生成的任务会跳过">
+                      <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolFlipRows', selectedRowKeys as string[], true, true), (r) => `已将 ${r.count} 行水平翻转并加入待生成`)}>
+                        翻转素材并设为待生成{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
+                      </Button>
+                    </Tooltip>
+                  </Space>
+                  </div>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+                      <Space wrap size={6}>
+                        <Text strong>状态筛选</Text>
+                        {([
+                          { value: 'all', label: `${rowGroupMode === 'group' ? '本组全部' : '全部'} ${scopedStats.total}`, activeBg: '#1e293b', activeBorder: '#0f172a', textColor: '#334155', dotColor: '#64748b' },
+                          { value: 'pending', label: `⏳ 待生成 ${scopedStats.pending}`, activeBg: '#475569', activeBorder: '#334155', textColor: '#475569', dotColor: '#64748b' },
+                          { value: 'regen', label: `🔁 待重新生成 ${scopedStats.forceRegen || 0}`, activeBg: '#7c3aed', activeBorder: '#6d28d9', textColor: '#6d28d9', dotColor: '#8b5cf6' },
+                          { value: 'running', label: `🔄 进行中 ${scopedStats.running}`, activeBg: '#1677ff', activeBorder: '#0958d9', textColor: '#0958d9', dotColor: '#1677ff' },
+                          { value: 'done', label: `✅ 已完成 ${scopedStats.done}`, activeBg: '#16a34a', activeBorder: '#15803d', textColor: '#15803d', dotColor: '#16a34a' },
+                          { value: 'failed', label: `❌ 失败 ${scopedStats.failed}`, activeBg: '#dc2626', activeBorder: '#b91c1c', textColor: '#b91c1c', dotColor: '#ef4444' },
+                          { value: 'missing', label: `⚠️ 缺素材 ${scopedStats.missing}`, activeBg: '#d97706', activeBorder: '#b45309', textColor: '#b45309', dotColor: '#f59e0b' },
+                        ] as const).map((item) => {
+                          const active = rowFilter === item.value;
+                          return (
+                            <button
+                              key={item.value}
+                              type="button"
+                              onClick={() => {
+                                setRowFilter(item.value);
+                                setRowPage(1);
+                              }}
+                              style={{
+                                height: 26,
+                                padding: '0 11px',
+                                borderRadius: 999,
+                                fontSize: 12,
+                                fontWeight: active ? 700 : 600,
+                                cursor: 'pointer',
+                                border: `1.5px solid ${active ? item.activeBorder : '#cbd5e1'}`,
+                                background: active ? item.activeBg : '#ffffff',
+                                color: active ? '#ffffff' : item.textColor,
+                                boxShadow: active ? '0 2px 5px rgba(15, 23, 42, 0.22)' : 'none',
+                                transition: 'all 0.15s ease',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  width: 7,
+                                  height: 7,
+                                  borderRadius: '50%',
+                                  background: active ? '#ffffff' : item.dotColor,
+                                  display: 'inline-block',
+                                }}
+                              />
+                              {item.label}
+                            </button>
+                          );
+                        })}
+                      </Space>
+                    </div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: 10,
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '6px 10px',
+                        borderRadius: 8,
+                        background: '#f0fdfa',
+                        border: '1px solid #99f6e4',
+                      }}
+                    >
+                      <Space wrap size={6} align="center">
+                        <Text strong style={{ color: '#0f766e' }}>🎬 审核进度</Text>
+                        {(() => {
+                          const total = scopedStats.reviewTotal;
+                          const reviewed = scopedStats.reviewReviewed;
+                          const pct = total > 0 ? Math.round((reviewed / total) * 100) : 0;
+                          const passPct = total > 0 ? (scopedStats.reviewPass / total) * 100 : 0;
+                          const usablePct = total > 0 ? (scopedStats.reviewUsable / total) * 100 : 0;
+                          const rejectPct = total > 0 ? (scopedStats.reviewReject / total) * 100 : 0;
+                          return (
+                            <div
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                padding: '2px 10px',
+                                borderRadius: 999,
+                                background: '#ffffff',
+                                border: '1px solid #5eead4',
+                                fontSize: 12,
+                              }}
+                            >
+                              <span style={{ fontWeight: 700, color: '#0f766e' }}>
+                                已审 {reviewed} / {total} ({pct}%)
+                              </span>
+                              <div
+                                style={{
+                                  width: 90,
+                                  height: 8,
+                                  borderRadius: 999,
+                                  background: '#e2e8f0',
+                                  overflow: 'hidden',
+                                  display: 'flex',
+                                }}
+                                title={`合格 ${scopedStats.reviewPass} · 勉强 ${scopedStats.reviewUsable} · 不合格 ${scopedStats.reviewReject} · 待审核 ${scopedStats.reviewPending}`}
+                              >
+                                {passPct > 0 ? <div style={{ width: `${passPct}%`, background: '#16a34a' }} /> : null}
+                                {usablePct > 0 ? <div style={{ width: `${usablePct}%`, background: '#d97706' }} /> : null}
+                                {rejectPct > 0 ? <div style={{ width: `${rejectPct}%`, background: '#dc2626' }} /> : null}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                        {([
+                          {
+                            value: 'review_pending',
+                            label: `⏳ 待审核 ${scopedStats.reviewPending}`,
+                            activeBg: '#0284c7',
+                            activeBorder: '#0369a1',
+                            textColor: '#0369a1',
+                            dotColor: '#38bdf8',
+                          },
+                          {
+                            value: 'review_pass',
+                            label: `✓ 审核合格 ${scopedStats.reviewPass + scopedStats.reviewUsable}${scopedStats.reviewUsable ? ` (含勉强${scopedStats.reviewUsable})` : ''}`,
+                            activeBg: '#16a34a',
+                            activeBorder: '#15803d',
+                            textColor: '#15803d',
+                            dotColor: '#16a34a',
+                          },
+                          {
+                            value: 'review_reject',
+                            label: `✕ 审核不合格 ${scopedStats.reviewReject}`,
+                            activeBg: '#dc2626',
+                            activeBorder: '#b91c1c',
+                            textColor: '#b91c1c',
+                            dotColor: '#ef4444',
+                          },
+                        ] as const).map((item) => {
+                          const active = rowFilter === item.value;
+                          return (
+                            <button
+                              key={item.value}
+                              type="button"
+                              onClick={() => {
+                                setRowFilter(active ? 'all' : item.value);
+                                setRowPage(1);
+                              }}
+                              style={{
+                                height: 26,
+                                padding: '0 11px',
+                                borderRadius: 999,
+                                fontSize: 12,
+                                fontWeight: active ? 700 : 600,
+                                cursor: 'pointer',
+                                border: `1.5px solid ${active ? item.activeBorder : '#cbd5e1'}`,
+                                background: active ? item.activeBg : '#ffffff',
+                                color: active ? '#ffffff' : item.textColor,
+                                boxShadow: active ? '0 2px 5px rgba(15, 23, 42, 0.22)' : 'none',
+                                transition: 'all 0.15s ease',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  width: 7,
+                                  height: 7,
+                                  borderRadius: '50%',
+                                  background: active ? '#ffffff' : item.dotColor,
+                                  display: 'inline-block',
+                                }}
+                              />
+                              {item.label}
+                            </button>
+                          );
+                        })}
+                      </Space>
+                      <Space wrap size={6}>
+                        {scopedStats.reviewReject > 0 ? (
+                          <Tooltip title="直接重新生成当前范围所有标记为「✕ 审核不合格」的任务">
+                            <Button
+                              size="small"
+                              type="primary"
+                              danger
+                              loading={busy}
+                              onClick={() => {
+                                const rejectIds = scopedRows.filter((r) => r.reviewStatus === 'reject').map((r) => r.id);
+                                if (rejectIds.length) {
+                                  run(
+                                    () => IPC.send('flowPoolStartSelected', rejectIds, 'regenerate'),
+                                    (res) => `🚀 已直接开始重新生成 ${res.count} 条审核不合格任务`,
+                                  );
+                                }
+                              }}
+                            >
+                              🚀 立即重跑不合格（{scopedStats.reviewReject}）
+                            </Button>
+                          </Tooltip>
+                        ) : null}
+                        <Button
+                          size="small"
+                          disabled={!settings.outputDir}
+                          style={{ background: '#0f766e', borderColor: '#0f766e', color: '#fff', fontWeight: 600 }}
+                          onClick={() => setVisualReviewOpen(true)}
+                        >
+                          🎬 打开快速审核面板
+                        </Button>
+                      </Space>
+                    </div>
                   </div>
                   {rows.length ? (
                     <Table
@@ -1539,23 +2942,24 @@ export default function FlowPool() {
                       dataSource={filteredRows}
                       columns={rowColumns as any}
                       pagination={{
+                        position: ['topRight', 'bottomRight'],
                         current: rowPage,
                         pageSize: rowPageSize,
                         showSizeChanger: true,
-                        pageSizeOptions: [20, 50, 100, 200, 500],
-                        showTotal: (t) => `共 ${t} 条`,
+                        pageSizeOptions: [5, 10, 15, 20, 30, 50, 100, 200],
+                        showTotal: (t, range) => `${selectedRowKeys.length ? `已选 ${selectedRowKeys.length} 条 · ` : ''}第 ${range[0]}-${range[1]} 条 / 共 ${t} 条`,
                         onChange: (page, size) => {
                           setRowPage(page);
                           if (size && size !== rowPageSize) {
                             setRowPageSize(size);
-                            localStorage.setItem('flowPool_rowPageSize', String(size));
+                            localStorage.setItem('flowPool_rowPageSize_v2', String(size));
                           }
                         },
                       }}
-                      rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
-                      scroll={{ x: 1200 }}
+                      rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys, preserveSelectedRowKeys: true }}
+                      scroll={{ x: 2150 }}
                     />
-                  ) : <Empty description="还没有任务：在 AI 创作工具包复制「图＋词交付表格」，回到这里点「粘贴表格」或按 ⌘V" />}
+                  ) : <Empty description="还没有任务：在 AI 创作工具包复制「图＋词交付表格」，回到这里点「📋 粘贴表格」按钮" />}
                 </>
               ),
             },
@@ -1906,24 +3310,128 @@ export default function FlowPool() {
       <Modal
         open={!!pastePreview}
         title={`识别到 ${pastePreview?.rows.length || 0} 行 · ${pastePreview?.format || ''}`}
-        width={900}
+        width={980}
         onCancel={() => setPastePreview(null)}
         footer={[
           <Button key="c" onClick={() => setPastePreview(null)}>取消</Button>,
           <Button key="a" disabled={!rows.length} onClick={() => confirmPaste('append')}>追加到表格末尾</Button>,
-          <Button key="r" type="primary" disabled={running && rows.length > 0} onClick={() => confirmPaste('replace')}>覆盖当前表格</Button>,
+          <Button key="r" type={pasteMatchAnalysis.matchedCount > 0 ? 'default' : 'primary'} disabled={running && rows.length > 0} onClick={() => confirmPaste('replace')}>覆盖当前表格</Button>,
+          rows.length > 0 ? (
+            <Tooltip
+              key="prob-mark-tip"
+              title="根据「图片组名字 / 片段名」匹配当前表格里的任务，将其标记为「⚠️ 片段有问题 · 待重新生成」（如果粘贴内容修改了描述词或图片，会自动同步更新，并自动只勾选这些任务）"
+            >
+              <Button
+                key="prob-mark"
+                type="primary"
+                style={{ background: '#fa8c16', borderColor: '#fa8c16' }}
+                disabled={pasteMatchAnalysis.matchedCount === 0 && !appendUnmatchedOnProblem}
+                onClick={() => confirmMarkProblemRows(false)}
+              >
+                ⚠️ 匹配标记「片段有问题」待重新生成 ({pasteMatchAnalysis.matchedCount + (appendUnmatchedOnProblem ? pasteMatchAnalysis.unmatchedCount : 0)})
+              </Button>
+            </Tooltip>
+          ) : null,
+          rows.length > 0 ? (
+            <Tooltip
+              key="prob-start-tip"
+              title="匹配并标记这些有问题需修改的片段（同步更新修改后的描述词/图片），同时只勾选它们并立即开始重新生成！"
+            >
+              <Button
+                key="prob-start"
+                type="primary"
+                style={{ background: '#722ed1', borderColor: '#722ed1' }}
+                disabled={pasteMatchAnalysis.matchedCount === 0 && !appendUnmatchedOnProblem}
+                onClick={() => confirmMarkProblemRows(true)}
+              >
+                🚀 匹配并直接重新生成 ({pasteMatchAnalysis.matchedCount + (appendUnmatchedOnProblem ? pasteMatchAnalysis.unmatchedCount : 0)})
+              </Button>
+            </Tooltip>
+          ) : null,
         ]}
       >
+        {rows.length > 0 ? (
+          <div
+            style={{
+              marginBottom: 10,
+              padding: '8px 12px',
+              background: pasteMatchAnalysis.matchedCount > 0 ? '#fff7e6' : '#f8fafc',
+              border: `1px solid ${pasteMatchAnalysis.matchedCount > 0 ? '#ffd591' : '#e2e8f0'}`,
+              borderRadius: 6,
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 8,
+              alignItems: 'center',
+              justifyContent: 'space-between',
+            }}
+          >
+            <Space wrap size={6}>
+              <Text strong style={{ color: pasteMatchAnalysis.matchedCount > 0 ? '#d46b08' : undefined }}>
+                🎯 问题片段匹配识别：已在当前任务表（共 {rows.length} 条）中匹配到 {pasteMatchAnalysis.matchedCount} / {pastePreview?.rows.length || 0} 个任务
+              </Text>
+              {pasteMatchAnalysis.promptChangedCount > 0 ? (
+                <Tag color="blue">✏️ {pasteMatchAnalysis.promptChangedCount} 条修改了描述词（将同步更新）</Tag>
+              ) : null}
+              {pasteMatchAnalysis.imageChangedCount > 0 ? (
+                <Tag color="purple">🖼️ {pasteMatchAnalysis.imageChangedCount} 条更换了图片（将自动重找素材）</Tag>
+              ) : null}
+              {pasteMatchAnalysis.unmatchedCount > 0 ? (
+                <Tag color="default">🆕 {pasteMatchAnalysis.unmatchedCount} 条未在当前表中找到</Tag>
+              ) : null}
+            </Space>
+            {pasteMatchAnalysis.unmatchedCount > 0 ? (
+              <Checkbox
+                checked={appendUnmatchedOnProblem}
+                onChange={(e) => setAppendUnmatchedOnProblem(e.target.checked)}
+              >
+                未匹配到的 {pasteMatchAnalysis.unmatchedCount} 行同时作为新问题片段追加
+              </Checkbox>
+            ) : null}
+          </div>
+        ) : null}
         <Table
           size="small"
           rowKey={(_, i) => String(i)}
-          dataSource={pastePreview?.rows.slice(0, 200) || []}
+          dataSource={pasteMatchAnalysis.items.slice(0, 200)}
           pagination={false}
           scroll={{ y: 400 }}
           columns={[
-            { title: '图片名字', dataIndex: 'imageName', width: 200, ellipsis: true },
-            { title: '图片组名字', dataIndex: 'groupName', width: 220, ellipsis: true },
-            { title: '最终描述词', dataIndex: 'prompt', ellipsis: true },
+            ...(rows.length > 0
+              ? [
+                  {
+                    title: '匹配当前表状态',
+                    width: 185,
+                    render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => {
+                      if (!item.matched) {
+                        return <Tag>🆕 未匹配（新片段）</Tag>;
+                      }
+                      const st = item.matched.status;
+                      const stLabel =
+                        st === 'done' || st === 'generated' ? '已有成片' : st === 'failed' ? '原失败' : '待生成';
+                      return (
+                        <Space size={4} wrap>
+                          <Tag color="orange" style={{ margin: 0 }}>
+                            🎯 已匹配 ({stLabel})
+                          </Tag>
+                          {item.promptChanged ? (
+                            <Tag color="blue" style={{ margin: 0 }}>
+                              ✏️ 词已改
+                            </Tag>
+                          ) : null}
+                          {item.imageChanged ? (
+                            <Tag color="purple" style={{ margin: 0 }}>
+                              🖼️ 图已改
+                            </Tag>
+                          ) : null}
+                        </Space>
+                      );
+                    },
+                  },
+                ]
+              : []),
+            { title: '图片名字', width: 200, ellipsis: true, render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => item.p.imageName },
+            { title: '图片组名字', width: 220, ellipsis: true, render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => item.p.groupName },
+            { title: '最终描述词', ellipsis: true, render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => item.p.prompt || <Text type="secondary">（沿用原任务描述词）</Text> },
           ]}
         />
         {(pastePreview?.rows.length || 0) > 200 ? <Text type="secondary">只预览前 200 行</Text> : null}
@@ -1942,17 +3450,474 @@ export default function FlowPool() {
         <div style={{ whiteSpace: 'pre-wrap' }}>{state.alert?.message}</div>
       </Modal>
       <Modal
-        open={!!promptView}
-        title={promptView?.title || '最终描述词'}
-        onCancel={() => setPromptView(null)}
-        width={720}
-        footer={[
-          <Button key="copy" onClick={async () => { await navigator.clipboard.writeText(promptView?.text || ''); message.success('已复制描述词'); }}>复制</Button>,
-          <Button key="close" type="primary" onClick={() => setPromptView(null)}>关闭</Button>,
-        ]}
+        open={!!promptEdit}
+        title={
+          promptEdit?.isSplitNew
+            ? `✂️ 拆分新任务：${promptEdit.groupName}（可更换图片 · 自动更新图片名字 · 修改描述词）`
+            : `✏️ 查看 / 修改任务指令：${promptEdit?.groupName || '最终描述词'}`
+        }
+        onCancel={() => setPromptEdit(null)}
+        width={820}
+        footer={
+          promptEdit ? (
+            <Space wrap>
+              {promptEdit.isSplitNew ? (
+                <Button
+                  key="undo-split"
+                  danger
+                  onClick={async () => {
+                    const cur = promptEdit;
+                    setPromptEdit(null);
+                    await run(
+                      async () => {
+                        await IPC.send('flowPoolDeleteRows', [cur.rowId]);
+                        setSelectedRowKeys((prev) => prev.filter((k) => String(k) !== cur.rowId));
+                      },
+                      () => `已撤销拆分任务「${cur.groupName}」`,
+                    );
+                  }}
+                >
+                  🗑 撤销此次拆分
+                </Button>
+              ) : null}
+              <Button
+                key="copy-text"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(promptEdit.prompt || '');
+                  message.success('已复制描述词文本');
+                }}
+              >
+                📋 复制指令文本
+              </Button>
+              <Button
+                key="copy-row"
+                onClick={() =>
+                  copyRowsAsDeliveryTable(
+                    [
+                      {
+                        id: promptEdit.rowId,
+                        imageName: promptEdit.imageName,
+                        groupName: promptEdit.groupName,
+                        prompt: promptEdit.prompt,
+                        status: 'pending',
+                        attempts: 0,
+                      },
+                    ],
+                    `「${promptEdit.groupName}」`,
+                  )
+                }
+              >
+                📄 复制此条 4 列表格数据
+              </Button>
+              <Button key="cancel" onClick={() => setPromptEdit(null)}>
+                {promptEdit.isSplitNew ? '稍后再改（保留此行）' : '取 消'}
+              </Button>
+              <Button
+                key="save-only"
+                type={promptEdit.isSplitNew ? 'primary' : 'default'}
+                onClick={async () => {
+                  const cur = promptEdit;
+                  setPromptEdit(null);
+                  await run(
+                    () =>
+                      IPC.send('flowPoolUpdateRowFromReview', {
+                        rowId: cur.rowId,
+                        imageName: cur.imageName,
+                        imagePath: cur.imagePath,
+                        groupName: cur.groupName,
+                        prompt: cur.prompt,
+                        sourceRowId: cur.editSourcePrompt ? cur.sourceRowId : undefined,
+                        sourcePrompt: cur.editSourcePrompt ? cur.sourcePrompt : undefined,
+                        markRegen: false,
+                        autoStart: false,
+                      }),
+                    () =>
+                      cur.isSplitNew
+                        ? `✅ 已保存拆分新任务「${cur.groupName}」（图片：${cur.imageName}）`
+                        : `💾 已保存「${cur.groupName}」的修改`,
+                  );
+                }}
+              >
+                {promptEdit.isSplitNew ? '💾 确认保存新任务（待生成）' : '💾 保存修改'}
+              </Button>
+              {!promptEdit.isSplitNew ? (
+                <Button
+                  key="save-mark"
+                  style={{ background: '#fa8c16', borderColor: '#fa8c16', color: '#fff' }}
+                  onClick={async () => {
+                    const cur = promptEdit;
+                    setPromptEdit(null);
+                    await run(
+                      async () => {
+                        const res = await IPC.send('flowPoolUpdateRowFromReview', {
+                          rowId: cur.rowId,
+                          imageName: cur.imageName,
+                          imagePath: cur.imagePath,
+                          groupName: cur.groupName,
+                          prompt: cur.prompt,
+                          markRegen: true,
+                          autoStart: false,
+                        });
+                        setSelectedRowKeys([cur.rowId]);
+                        return res;
+                      },
+                      () => `⚠️ 已保存修改并将「${cur.groupName}」标为「待重新生成」`,
+                    );
+                  }}
+                >
+                  ⚠️ 保存并标为「待重新生成」
+                </Button>
+              ) : null}
+              <Button
+                key="save-run"
+                type="primary"
+                style={promptEdit.isSplitNew ? { background: '#ea580c', borderColor: '#ea580c' } : undefined}
+                onClick={async () => {
+                  const cur = promptEdit;
+                  setPromptEdit(null);
+                  await run(
+                    async () => {
+                      const res = await IPC.send('flowPoolUpdateRowFromReview', {
+                        rowId: cur.rowId,
+                        imageName: cur.imageName,
+                        imagePath: cur.imagePath,
+                        groupName: cur.groupName,
+                        prompt: cur.prompt,
+                        sourceRowId: cur.editSourcePrompt ? cur.sourceRowId : undefined,
+                        sourcePrompt: cur.editSourcePrompt ? cur.sourcePrompt : undefined,
+                        markRegen: true,
+                        autoStart: true,
+                      });
+                      setSelectedRowKeys((prev) => Array.from(new Set([...prev, cur.rowId])));
+                      return res;
+                    },
+                    () =>
+                      cur.isSplitNew
+                        ? `🚀 已保存并立即开始生成拆分任务「${cur.groupName}」`
+                        : `🚀 已保存修改并立即重新生成「${cur.groupName}」`,
+                  );
+                }}
+              >
+                {promptEdit.isSplitNew ? '🚀 保存并立即生成此新任务' : '🚀 保存并立即重新生成'}
+              </Button>
+            </Space>
+          ) : null
+        }
       >
-        <div style={{ whiteSpace: 'pre-wrap', maxHeight: '60vh', overflow: 'auto', lineHeight: 1.7, userSelect: 'text' }}>{promptView?.text}</div>
+        {promptEdit && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {promptEdit.isSplitNew ? (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  background: '#f5f3ff',
+                  border: '1px solid #c4b5fd',
+                  color: '#4c1d95',
+                  fontSize: 12,
+                }}
+              >
+                ✂️ 已在「<b>{promptEdit.sourceGroupName}</b>」正下方新增拆分任务「<b>{promptEdit.groupName}</b>」。
+                更换图片后<b>图片名字会自动同步为新图文件名</b>，修改下方描述词后即是一条独立的新任务。
+              </div>
+            ) : null}
+
+            {/* 图片预览 + 选择新图片按钮 + 同目录图片快捷点选 */}
+            <div
+              style={{
+                padding: 10,
+                borderRadius: 8,
+                background: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                {promptEdit.imagePath ? (
+                  <ImageThumb
+                    key={`${promptEdit.imagePath}|${promptEdit.imageName}`}
+                    path={promptEdit.imagePath}
+                    version={promptEdit.imageName}
+                    thumbHeight={86}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      width: 54,
+                      height: 86,
+                      borderRadius: 6,
+                      background: '#f1f5f9',
+                      border: '1px dashed #cbd5e1',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: 11,
+                      color: '#64748b',
+                      flex: 'none',
+                    }}
+                  >
+                    无图
+                  </div>
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                    <Text strong style={{ fontSize: 13 }}>
+                      任务图片（更换图片后自动更新「图片名字」）：
+                    </Text>
+                    <Button
+                      type="primary"
+                      size="small"
+                      onClick={async () => {
+                        const res = await IPC.send('flowPoolPickRowImage', {
+                          currentImagePath: promptEdit.imagePath,
+                        });
+                        if (!res?.canceled && res?.imagePath && res?.imageName) {
+                          setPromptEdit((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  imagePath: res.imagePath,
+                                  imageName: res.imageName!,
+                                }
+                              : null,
+                          );
+                          loadSiblingImagesFor(res.imagePath, promptEdit.groupName);
+                          message.success(`🖼 已选择新图片：${res.imageName}`);
+                        }
+                      }}
+                    >
+                      📂 从文件夹选择新图片…
+                    </Button>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                    <div>
+                      <Text type="secondary" style={{ display: 'block', marginBottom: 3, fontSize: 12 }}>
+                        图片名字（第 1 列 · 换图时自动同步）：
+                      </Text>
+                      <Input
+                        value={promptEdit.imageName}
+                        onChange={(e) => {
+                          const nextName = e.target.value;
+                          const matchedSibling = siblingImages.find(
+                            (img) => img.name.toLowerCase() === nextName.trim().toLowerCase(),
+                          );
+                          setPromptEdit({
+                            ...promptEdit,
+                            imageName: nextName,
+                            imagePath: matchedSibling ? matchedSibling.path : promptEdit.imagePath,
+                          });
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <Text type="secondary" style={{ display: 'block', marginBottom: 3, fontSize: 12 }}>
+                        图片组名字 / 导出文件名（第 3 列 · 默认加(2)）：
+                      </Text>
+                      <Input
+                        value={promptEdit.groupName}
+                        onChange={(e) => setPromptEdit({ ...promptEdit, groupName: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 同文件夹图片缩略图一键切换条（保持原图比例展示 + 悬浮看大图） */}
+              {siblingImages.length > 0 ? (
+                <div style={{ borderTop: '1px dashed #cbd5e1', paddingTop: 8 }}>
+                  <Text type="secondary" style={{ display: 'block', marginBottom: 6, fontSize: 12 }}>
+                    📸 同文件夹图片快速点选（共 {siblingImages.length} 张 · 原图比例展示 · 悬停可看大图 · 点击直接切换并自动更新「图片名字」）：
+                  </Text>
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: 10,
+                      overflowX: 'auto',
+                      paddingBottom: 6,
+                      alignItems: 'stretch',
+                    }}
+                  >
+                    {siblingImages.map((img) => {
+                      const isCurrent =
+                        img.path === promptEdit.imagePath ||
+                        img.name.toLowerCase() === (promptEdit.imageName || '').trim().toLowerCase();
+                      const src = mediaUrl(img.path, (img as any).mtimeMs || img.name);
+                      return (
+                        <Popover
+                          key={img.path}
+                          placement="top"
+                          mouseEnterDelay={0.2}
+                          mouseLeaveDelay={0.05}
+                          destroyTooltipOnHide
+                          overlayStyle={{ pointerEvents: 'none' }}
+                          overlayInnerStyle={{ padding: 6, pointerEvents: 'none' }}
+                          content={
+                            <div style={{ textAlign: 'center' }}>
+                              <img
+                                src={src}
+                                alt={img.name}
+                                style={{
+                                  display: 'block',
+                                  width: 'auto',
+                                  height: 'auto',
+                                  maxWidth: 'min(70vw, 560px)',
+                                  maxHeight: 'min(72vh, 640px)',
+                                  objectFit: 'contain',
+                                  background: '#0f172a',
+                                  borderRadius: 6,
+                                }}
+                              />
+                              <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>
+                                {img.name}
+                              </div>
+                            </div>
+                          }
+                        >
+                          <div
+                            onClick={() => {
+                              setPromptEdit({
+                                ...promptEdit,
+                                imagePath: img.path,
+                                imageName: img.name,
+                              });
+                            }}
+                            style={{
+                              flex: 'none',
+                              minWidth: 78,
+                              maxWidth: 196,
+                              padding: 5,
+                              borderRadius: 8,
+                              cursor: 'pointer',
+                              border: isCurrent ? '2px solid #7c3aed' : '1px solid #cbd5e1',
+                              background: isCurrent ? '#ede9fe' : '#ffffff',
+                              boxShadow: isCurrent ? '0 2px 6px rgba(124, 58, 237, 0.22)' : 'none',
+                              textAlign: 'center',
+                              transition: 'all .15s',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                            }}
+                          >
+                            <div
+                              style={{
+                                height: 116,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                background: '#f8fafc',
+                                borderRadius: 5,
+                                overflow: 'hidden',
+                                width: '100%',
+                              }}
+                            >
+                              <img
+                                src={src}
+                                alt={img.name}
+                                style={{
+                                  height: 116,
+                                  width: 'auto',
+                                  maxWidth: 184,
+                                  objectFit: 'contain',
+                                  borderRadius: 4,
+                                  display: 'block',
+                                }}
+                              />
+                            </div>
+                            <div
+                              style={{
+                                marginTop: 4,
+                                width: '100%',
+                                maxWidth: 170,
+                                fontSize: 11,
+                                fontWeight: isCurrent ? 700 : 400,
+                                color: isCurrent ? '#5b21b6' : '#334155',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {isCurrent ? '✓ ' : ''}
+                              {img.name}
+                            </div>
+                          </div>
+                        </Popover>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {promptEdit.isSplitNew && promptEdit.sourceRowId ? (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                }}
+              >
+                <Checkbox
+                  checked={!!promptEdit.editSourcePrompt}
+                  onChange={(e) =>
+                    setPromptEdit({ ...promptEdit, editSourcePrompt: e.target.checked })
+                  }
+                >
+                  <span style={{ fontSize: 12, fontWeight: 600, color: '#92400e' }}>
+                    同时修改原任务（第 1 段：{promptEdit.sourceGroupName}）的描述词
+                  </span>
+                </Checkbox>
+                {promptEdit.editSourcePrompt ? (
+                  <div style={{ marginTop: 6 }}>
+                    <Input.TextArea
+                      rows={4}
+                      value={promptEdit.sourcePrompt || ''}
+                      onChange={(e) =>
+                        setPromptEdit({ ...promptEdit, sourcePrompt: e.target.value })
+                      }
+                      style={{ fontSize: 12, lineHeight: 1.55 }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div>
+              <Text type="secondary" style={{ display: 'block', marginBottom: 4, fontSize: 12 }}>
+                {promptEdit.isSplitNew
+                  ? `新拆分任务（${promptEdit.groupName}）的最终描述词 / 生成指令（第 4 列，可直接编辑）：`
+                  : '最终描述词 / 生成指令（第 4 列，可直接编辑）：'}
+              </Text>
+              <Input.TextArea
+                rows={9}
+                autoFocus
+                value={promptEdit.prompt}
+                onChange={(e) => setPromptEdit({ ...promptEdit, prompt: e.target.value })}
+                style={{ fontSize: 13, lineHeight: 1.65 }}
+              />
+            </div>
+          </div>
+        )}
       </Modal>
+      <VisualReviewModal
+        open={visualReviewOpen}
+        onClose={() => {
+          setVisualReviewOpen(false);
+          refresh();
+        }}
+        outputDir={settings.outputDir || ''}
+        rows={rows}
+        running={running}
+        onSelectAndFocusRows={(ids) => {
+          setSelectedRowKeys((prev) =>
+            ids.length === 1 ? Array.from(new Set([...prev, ...ids])) : ids,
+          );
+        }}
+      />
     </div>
+    </ConfigProvider>
   );
 }

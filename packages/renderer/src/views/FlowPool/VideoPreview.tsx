@@ -85,8 +85,8 @@ function WithFileMenu({ path, kind, children }: { path: string; kind: '视频' |
   );
 }
 
-/** 表格里的成片缩略图，鼠标悬浮弹出自动播放的大窗口预览 */
-export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: string; rate: number; size: 'large' | 'original'; mtime?: number; sound?: boolean }) {
+/** 表格里的成片缩略图，鼠标悬浮弹出自动播放的大窗口预览（React.memo 防止轮询刷新时重复重绘视频节点造成卡顿） */
+export const VideoThumb = React.memo(function VideoThumb({ path, rate, size, mtime, sound = true }: { path: string; rate: number; size: 'large' | 'original'; mtime?: number; sound?: boolean }) {
   const src = mediaUrl(path, mtime);
   return (
     <WithFileMenu path={path} kind="视频">
@@ -110,13 +110,21 @@ export function VideoThumb({ path, rate, size, mtime, sound = true }: { path: st
     </Popover>
     </WithFileMenu>
   );
-}
+});
 
-/** 原始素材图缩略图，鼠标悬浮显示大图（带 version 防止同名替换图片后使用旧缓存） */
-export function ImageThumb({ path, version }: { path: string; version?: string | number }) {
+/** 原始素材图缩略图，鼠标悬浮显示大图（带 version 防止同名替换图片后使用旧缓存，保持原图比例不裁切） */
+export const ImageThumb = React.memo(function ImageThumb({
+  path,
+  version,
+  thumbHeight = 64,
+}: {
+  path: string;
+  version?: string | number;
+  thumbHeight?: number;
+}) {
   const src = mediaUrl(path, version);
-  const h = Math.floor(window.innerHeight * 0.78);
-  const w = Math.round(h * (9 / 16));
+  const maxH = Math.floor(window.innerHeight * 0.78);
+  const maxW = Math.floor(window.innerWidth * 0.75);
   return (
     <WithFileMenu path={path} kind="图片">
     <Popover
@@ -130,16 +138,39 @@ export function ImageThumb({ path, version }: { path: string; version?: string |
       content={
         <img
           src={src}
-          style={{ display: 'block', width: w, height: h, objectFit: 'contain', background: '#111', borderRadius: 6, pointerEvents: 'none' }}
+          style={{
+            display: 'block',
+            width: 'auto',
+            height: 'auto',
+            maxWidth: maxW,
+            maxHeight: maxH,
+            objectFit: 'contain',
+            background: '#111',
+            borderRadius: 6,
+            pointerEvents: 'none',
+          }}
         />
       }
     >
       <img
         src={src}
         loading="lazy"
-        style={{ width: 40, height: 64, objectFit: 'cover', background: '#f0f0f0', borderRadius: 4, display: 'block', cursor: 'zoom-in', flex: 'none' }}
+        decoding="async"
+        style={{
+          height: thumbHeight,
+          width: 'auto',
+          minWidth: 36,
+          maxWidth: Math.round(thumbHeight * 1.85),
+          objectFit: 'contain',
+          background: '#f8fafc',
+          border: '1px solid #e2e8f0',
+          borderRadius: 4,
+          display: 'block',
+          cursor: 'zoom-in',
+          flex: 'none',
+        }}
       />
     </Popover>
     </WithFileMenu>
   );
-}
+});

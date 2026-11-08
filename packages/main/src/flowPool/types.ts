@@ -26,6 +26,12 @@ export interface FlowRow {
   status: FlowRowStatus;
   /** 已尝试次数（生成失败一次 +1） */
   attempts: number;
+  /** 图片上传已尝试失败的次数 */
+  uploadAttempts?: number;
+  /** 图片上传测试失败过的不同账号 ID 列表（满 5 个不同账号失败才标记为 failed） */
+  uploadFailedAccountIds?: number[];
+  /** 生成失败过的不同账号 ID 列表（自动重试时换不同账号测试，避免同一账号重复失败） */
+  failedAccountIds?: number[];
   message?: string;
   /** 当前/最后一次执行它的账号 */
   accountId?: number;
@@ -41,6 +47,8 @@ export interface FlowRow {
   regenCount?: number;
   /** 已标记重新生成、还没生成成功 */
   forceRegenerate?: boolean;
+  /** 素材审核状态：pass=合格，usable=勉强可用，reject=淘汰/不合格（与 🎬 素材快速审核 实时双向同步） */
+  reviewStatus?: 'pass' | 'usable' | 'reject';
 }
 
 export interface FlowAccountBatchPreset {
@@ -57,8 +65,17 @@ export interface FlowAccountBatchPreset {
 export interface FlowPoolSettings {
   /** 素材文件夹（查找素材时会搜索全部子文件夹） */
   materialDir: string;
-  /** 视频保存文件夹 */
+  /** 视频保存文件夹（总根目录） */
   outputDir: string;
+  /**
+   * 视频保存目录分批结构：
+   * - 'date_batch'（默认）：先按日期分文件夹，日期文件夹下再按每批任务开始时间建批次文件夹（如 2026-11-07/第1批_19-25/...）
+   * - 'flat_date_batch'：外面直接用「日期-批次(开始时间)」分文件夹（如 2026-11-07_第1批_19-25/...）
+   * - 'none'：不额外分日期/批次，直接保存在 outputDir 下
+   */
+  outputBatchMode?: 'date_batch' | 'flat_date_batch' | 'none';
+  /** 当前这批任务对应的相对子目录（相对于 outputDir，如 "2026-11-07/第1批_19-25"）；每次覆盖粘贴新任务表时重置，点开始生成时按开始时间自动生成 */
+  currentBatchSubdir?: string;
   /** 每批开始前先清空当前 Flow 项目里的所有媒体（让选素材面板里只有本批图片） */
   clearBeforeBatch: boolean;
   /** 成片悬浮预览倍速 */
@@ -108,6 +125,7 @@ export interface FlowPoolSettings {
   autoDismissPopups?: boolean;
   /** 新开浏览器是否后台静默启动，不置顶/不抢焦点（默认 false） */
   backgroundLaunch?: boolean;
+  /** 生成完成后是否自动调起 VideoKit 素材快速审核并传入当前输出目录与生成资料（默认 true） */
   /** 账号池参与轮换的分组（记住选择，非空时只显示这些分组的账号） */
   enabledGroups?: string[];
   /** 账号池排除不参与的分组（记住选择，带这些标签的账号不显示也不参与） */

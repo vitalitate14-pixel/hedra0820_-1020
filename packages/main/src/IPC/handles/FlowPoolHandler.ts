@@ -1,5 +1,6 @@
 import { clipboard, dialog, shell } from 'electron';
 import { existsSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import { IPCMain } from '@main/IPC/IPCMain';
 import { MainMessage, RenderMessage } from '@main/IPC/messageType';
 import { flowPoolManager } from '@main/flowPool/manager';
@@ -25,7 +26,15 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   });
   IPC.on('flowPoolOpenFolder', async (kind) => {
     const st = flowPoolManager.getState();
-    let dir = kind === 'material' ? st.settings.materialDir : st.settings.outputDir;
+    let dir =
+      kind === 'material'
+        ? st.settings.materialDir
+        : kind === 'output_batch'
+          ? flowPoolManager.getEffectiveOutputDir(false) || st.settings.outputDir
+          : st.settings.outputDir;
+    if (kind === 'output_batch' && dir && !existsSync(dir)) {
+      dir = st.settings.outputDir;
+    }
     if (kind === 'material' && (!dir || !existsSync(dir))) {
       // 没填素材文件夹（全盘查找）时，打开第一张已匹配图片所在的文件夹
       const hit = st.rows.find((r) => r.imagePath && existsSync(r.imagePath));
@@ -39,6 +48,8 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     if (err) throw new Error(err);
     return dir;
   });
+  IPC.on('flowPoolNewBatchFolder', async () => flowPoolManager.createNewBatchFolder());
+  IPC.on('flowPoolOrganizeOutputDir', async () => flowPoolManager.organizeCurrentBatchToSubdir());
   IPC.on('flowPoolSetReplaceOld', async (ids, value) => flowPoolManager.setReplaceOld(Array.isArray(ids) ? ids : [], value !== false));
   IPC.on('flowPoolSetRows', async (rows, mode) => flowPoolManager.setRows(Array.isArray(rows) ? rows : [], mode === 'append' ? 'append' : 'replace'));
   IPC.on('flowPoolDeleteRows', async (ids) => flowPoolManager.deleteRows(Array.isArray(ids) ? ids : []));
@@ -61,8 +72,71 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolRefreshImages', async () => flowPoolManager.refreshImages());
   IPC.on('flowPoolCheckGenerated', async () => flowPoolManager.checkGenerated());
   IPC.on('flowPoolResetRows', async (ids, onlyFailed) => flowPoolManager.resetRows(ids, !!onlyFailed));
+  IPC.on('flowPoolCancelRegenerate', async (ids) => flowPoolManager.cancelRegenerate(Array.isArray(ids) ? ids : null));
+  IPC.on('flowPoolMarkProblemRows', async (rows, opts) =>
+    flowPoolManager.markProblemRowsFromPaste(Array.isArray(rows) ? rows : [], opts || {}),
+  );
+  IPC.on('flowPoolVisualReviewScan', async (customDir, onlyCurrentTasks) =>
+    flowPoolManager.visualReviewScan(customDir, onlyCurrentTasks !== false),
+  );
+  IPC.on('flowPoolPickReviewFolder', async (defaultDir) => {
+    const startDir = defaultDir || flowPoolManager.getState().settings.outputDir;
+    const res = await dialog.showOpenDialog({
+      properties: ['openDirectory'],
+      defaultPath: startDir && existsSync(startDir) ? startDir : undefined,
+      title: '选择素材快速审核文件夹（支持单套文件夹或总文件夹）',
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return res.filePaths[0];
+  });
+  IPC.on('flowPoolVisualReviewSave', async (payload) => flowPoolManager.visualReviewSave(payload || { statuses: {} }));
+  IPC.on('flowPoolVisualReviewMove', async (payload) => flowPoolManager.visualReviewMove(payload || { statuses: {}, mode: 'selected' }));
+  IPC.on('flowPoolUpdateRowFromReview', async (payload) => flowPoolManager.updateRowFromReview(payload));
+  IPC.on('flowPoolSplitRow', async (payload) => flowPoolManager.splitRow(payload));
+  IPC.on('flowPoolPickRowImage', async (payload) => {
+    const st = flowPoolManager.getState();
+    const row = payload?.rowId ? st.rows.find((r) => r.id === payload.rowId) : undefined;
+    const refImg = payload?.currentImagePath || row?.imagePath || '';
+    const refDir = refImg && existsSync(refImg) ? dirname(refImg) : st.settings.materialDir;
+    const res = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      defaultPath: refDir && existsSync(refDir) ? refDir : undefined,
+      title: '选择新图片（图片名字将自动同步更新为所选图片文件名）',
+      filters: [
+        { name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'avif', 'heic'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths.length) {
+      return { canceled: true };
+    }
+    const picked = res.filePaths[0];
+    if (payload?.rowId && row) {
+      const updated = flowPoolManager.setRowImage(payload.rowId, picked);
+      return { canceled: false, ...updated };
+    }
+    return {
+      canceled: false,
+      imagePath: picked,
+      imageName: basename(picked),
+    };
+  });
+  IPC.on('flowPoolListSiblingImages', async (payload) => flowPoolManager.listSiblingImages(payload));
+  IPC.on('flowPoolSetRowReviewStatus', async (rowIds, status) =>
+    flowPoolManager.setRowReviewStatus(
+      Array.isArray(rowIds) ? rowIds : [],
+      status === 'pass' || status === 'usable' || status === 'reject' ? status : undefined,
+    ),
+  );
+  IPC.on('flowPoolOpenAccountManual', async (payload) => flowPoolManager.openAccountManualOnly(payload || {}));
   IPC.on('flowPoolFlipRows', async (ids, flip, rerun) => flowPoolManager.flipRows(Array.isArray(ids) ? ids : [], flip !== false, !!rerun));
-  IPC.on('flowPoolStart', async (fromStart) => flowPoolManager.start(typeof fromStart === 'boolean' ? fromStart : undefined));
+  IPC.on('flowPoolStart', async (fromStart, targetRowIds) => flowPoolManager.start(typeof fromStart === 'boolean' ? fromStart : undefined, Array.isArray(targetRowIds) ? targetRowIds : null));
+  IPC.on('flowPoolStartSelected', async (ids, mode, fromStart) =>
+    flowPoolManager.startSelected(
+      Array.isArray(ids) ? ids : [],
+      mode === 'regenerate' ? 'regenerate' : 'supplement',
+      typeof fromStart === 'boolean' ? fromStart : undefined,
+    ),
+  );
   IPC.on('flowPoolPause', async () => flowPoolManager.pause());
   IPC.on('flowPoolResume', async () => flowPoolManager.resume());
   IPC.on('flowPoolStop', async () => flowPoolManager.stop());
@@ -76,4 +150,13 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     if (p && existsSync(p)) shell.showItemInFolder(p);
   });
   IPC.on('flowPoolReadClipboard', async () => ({ html: clipboard.readHTML() || '', text: clipboard.readText() || '' }));
+  IPC.on('flowPoolWriteClipboard', async (payload) => {
+    if (payload && typeof payload === 'object') {
+      clipboard.write({
+        text: String(payload.text || ''),
+        ...(payload.html ? { html: String(payload.html) } : {}),
+      });
+    }
+    return { ok: true };
+  });
 }

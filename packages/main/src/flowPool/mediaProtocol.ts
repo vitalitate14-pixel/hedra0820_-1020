@@ -12,7 +12,17 @@ const VIDEO_RE = /\.(mp4|mov|webm|m4v|png|jpe?g|webp|bmp|gif)$/i;
 /** 必须在 app ready 之前调用 */
 export function registerMediaSchemePrivileges() {
   protocol.registerSchemesAsPrivileged([
-    { scheme: MEDIA_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } },
+    {
+      scheme: MEDIA_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        stream: true,
+        bypassCSP: true,
+        corsEnabled: true,
+      },
+    },
   ]);
 }
 
@@ -23,7 +33,15 @@ export function registerMediaProtocol() {
       const u = new URL(request.url);
       const p = decodeURIComponent(u.pathname.replace(/^\/+/, '/'));
       if (VIDEO_RE.test(p) && existsSync(p) && statSync(p).isFile()) {
-        callback({ path: p, headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' } });
+        callback({
+          path: p,
+          headers: {
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS, HEAD',
+            'Access-Control-Allow-Headers': '*',
+          },
+        });
         return;
       }
     } catch { }

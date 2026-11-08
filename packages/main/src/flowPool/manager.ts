@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
-import { existsSync, readlinkSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, join, relative } from 'node:path';
 import { homedir } from 'node:os';
 import { Notification, shell } from 'electron';
 import getPort from 'get-port';
@@ -12,7 +12,7 @@ import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAliv
 import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { clickNewProjectExpression, dismissFlowOnboardingExpression, evaluate, extractProjectId, isFlowUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, refreshExistingImages, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { ensureSilentDownloadPrefs, findAssets, findDownloadedByName, flipImage, makeUploadCopy, refreshExistingImages, refreshRowImageMeta, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import type {
   FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
@@ -120,6 +120,80 @@ function singletonPid(userDataDir: string): number | null {
   }
 }
 
+function normalizeSegmentKey(raw: string): string {
+  const stem = String(raw || '')
+    .split(/[/\\]/)
+    .pop()!
+    .replace(/\.(mp4|mov|mkv|webm|avi|m4v|png|jpe?g|webp|gif|bmp)$/i, '')
+    .replace(/(?:\s+[(（]\s*\d+\s*[)）]|[_-]v\d+|[_-]副本\d*)+$/gi, '')
+    .trim();
+  return stem.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+function normalizeSuiteSegmentKey(raw: string): string {
+  const stem = String(raw || '')
+    .split(/[/\\]/)
+    .pop()!
+    .replace(/\.(mp4|mov|mkv|webm|avi|m4v|png|jpe?g|webp|gif|bmp)$/i, '')
+    .replace(/(?:\s+[(（]\s*\d+\s*[)）]|[_-]v\d+|[_-]副本\d*)+$/gi, '')
+    .trim();
+  const segMatch = stem.match(/^(.*?)(?:[-_—\s]*片段\s*(\d+)(?:[(（](\d+)[)）])?)$/i);
+  if (!segMatch || !segMatch[1]?.trim()) return '';
+  const suitePrefix = segMatch[1].trim();
+  const normSuite = suitePrefix.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const segTag = segMatch[3] ? `${Number(segMatch[2])}(${Number(segMatch[3])})` : `${Number(segMatch[2])}`;
+  return normSuite ? `${normSuite}#seg=${segTag}` : '';
+}
+
+function cleanImageBase(raw: string): string {
+  const v = String(raw || '').replace(/[\r\n]+/g, '').trim();
+  if (!v) return '';
+  return v.replace(/\\/g, '/').split('/').pop()!.trim();
+}
+
+function matchPastedRowToExisting(
+  p: { imageName?: string; groupName?: string; prompt?: string },
+  existingRows: FlowRow[],
+  usedIds: Set<string>,
+): FlowRow | null {
+  const pool = existingRows.filter((r) => !usedIds.has(r.id));
+  if (!pool.length) return null;
+
+  const pGroupKey = normalizeSegmentKey(p.groupName || '');
+  const pImg = cleanImageBase(p.imageName || '').toLowerCase();
+
+  if (pGroupKey && !/^任务\d+$/.test(pGroupKey)) {
+    const exactCandidates = pool.filter((r) => normalizeSegmentKey(r.groupName) === pGroupKey);
+    if (exactCandidates.length === 1) return exactCandidates[0];
+    if (exactCandidates.length > 1) {
+      const byImg = pImg ? exactCandidates.find((r) => cleanImageBase(r.imageName).toLowerCase() === pImg) : null;
+      return byImg || exactCandidates[0];
+    }
+  }
+
+  const pSuiteSegKey = normalizeSuiteSegmentKey(p.groupName || '');
+  if (pSuiteSegKey) {
+    const suiteCandidates = pool.filter((r) => normalizeSuiteSegmentKey(r.groupName) === pSuiteSegKey);
+    if (suiteCandidates.length === 1) return suiteCandidates[0];
+    if (suiteCandidates.length > 1) {
+      const byImg = pImg ? suiteCandidates.find((r) => cleanImageBase(r.imageName).toLowerCase() === pImg) : null;
+      return suiteCandidates[0] || byImg;
+    }
+  }
+
+  const pPrompt = String(p.prompt || '').trim();
+  if (pPrompt) {
+    const promptCandidates = pool.filter((r) => String(r.prompt || '').trim() === pPrompt);
+    if (promptCandidates.length === 1) return promptCandidates[0];
+    if (promptCandidates.length > 1 && pImg) {
+      const byImg = promptCandidates.find((r) => cleanImageBase(r.imageName).toLowerCase() === pImg);
+      if (byImg) return byImg;
+    }
+  }
+
+  return null;
+}
+
 export class FlowPoolManager {
   private data: FlowPoolPersisted;
   private server = new FlowPluginServer();
@@ -133,21 +207,22 @@ export class FlowPoolManager {
   private logs: FlowLogItem[] = [];
   private tickTimer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private launching = false;
   private lastBatchLaunchAt = 0;
   private lastLaunchedAccountId = 0;
   private emitTimer: NodeJS.Timeout | null = null;
   private clientAccount = new Map<string, number>();
   private resolving = new Set<string>();
+  /** 当前轮次限定只生成的选中任务行 ID 集合（null 表示不限定；非 null 时没勾选的任务绝不生成） */
+  private activeTargetRowIds: Set<string> | null = null;
 
   constructor() {
     this.data = loadFlowPoolState();
     // 上次异常退出时残留的「已分配/生成中」状态恢复为待生成
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
-      // 修复旧版本 bug 留下的数据：已标记重新生成、却被改回「已生成」的行 → 恢复为待重新生成
-      if (r.forceRegenerate && (r.status === 'generated' || r.status === 'done')) {
-        r.status = 'pending';
-        r.message = '已标记重新生成（会替换已有视频）';
+      if (r.status === 'generated' || r.status === 'done') {
+        r.forceRegenerate = false;
       }
       if (r.imagePath && existsSync(r.imagePath)) {
         try { r.uploadName = r.flippedPath && existsSync(r.flippedPath) ? basename(r.flippedPath) : uploadNameFor(r.imagePath); } catch { }
@@ -159,6 +234,11 @@ export class FlowPoolManager {
       this.save(true);
     }
     if (this.data.rows.length && this.settings.outputDir) {
+      try {
+        this.autoOrganizeIfScattered();
+      } catch (e) {
+        console.warn('[FlowPool] autoOrganizeIfScattered error:', e);
+      }
       this.refreshGenerated();
       this.save(true);
     }
@@ -236,16 +316,345 @@ export class FlowPoolManager {
     };
   }
 
+  // ───────────────────────────── 批次保存目录管理（日期 / 批次(开始时间)）
+
+  private getBatchMode(): 'date_batch' | 'flat_date_batch' | 'none' {
+    return this.settings.outputBatchMode || 'date_batch';
+  }
+
+  /** 根据时间戳生成新的批次相对路径，如 "2026-11-07/第1批_19-25" 或 "2026-11-07_第1批_19-25" */
+  private buildNewBatchSubdir(ts = Date.now(), customDateStr?: string, customTimeStr?: string): string {
+    const mode = this.getBatchMode();
+    const base = (this.settings.outputDir || '').trim();
+    if (mode === 'none' || !base) return '';
+
+    const d = new Date(ts);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const dateStr = customDateStr || `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const timeStr = customTimeStr || `${pad(d.getHours())}-${pad(d.getMinutes())}`;
+
+    if (mode === 'date_batch') {
+      const dateDir = join(base, dateStr);
+      let maxIdx = 0;
+      if (existsSync(dateDir)) {
+        try {
+          for (const ent of readdirSync(dateDir, { withFileTypes: true })) {
+            if (!ent.isDirectory()) continue;
+            const m = ent.name.match(/^第(\d+)批/);
+            if (m) maxIdx = Math.max(maxIdx, Number(m[1]) || 0);
+          }
+        } catch { }
+      }
+      return `${dateStr}/第${maxIdx + 1}批_${timeStr}`;
+    } else {
+      let maxIdx = 0;
+      if (existsSync(base)) {
+        try {
+          const prefixRe = new RegExp(`^${dateStr}[_-]第(\\d+)批`);
+          for (const ent of readdirSync(base, { withFileTypes: true })) {
+            if (!ent.isDirectory()) continue;
+            const m = ent.name.match(prefixRe);
+            if (m) maxIdx = Math.max(maxIdx, Number(m[1]) || 0);
+          }
+        } catch { }
+      }
+      return `${dateStr}_第${maxIdx + 1}批_${timeStr}`;
+    }
+  }
+
+  /** 获取当前任务批次实际使用的保存目录（ensureBatch=true 时若尚未分配批次目录则按当前开始时间立即创建） */
+  getEffectiveOutputDir(ensureBatch = false): string {
+    const base = (this.settings.outputDir || '').trim();
+    if (!base) return '';
+    const mode = this.getBatchMode();
+    if (mode === 'none') return base;
+    if (ensureBatch && !this.settings.currentBatchSubdir) {
+      this.ensureActiveBatchDir();
+    }
+    if (this.settings.currentBatchSubdir) {
+      return join(base, this.settings.currentBatchSubdir);
+    }
+    return base;
+  }
+
+  /** 手动新建下一个批次文件夹（以当前时间为新批次号） */
+  createNewBatchFolder(): { batchSubdir: string; fullPath: string } {
+    const base = (this.settings.outputDir || '').trim();
+    if (!base) throw new Error('请先选择视频保存文件夹');
+    if (this.getBatchMode() === 'none') {
+      this.settings.currentBatchSubdir = 'date_batch';
+      this.data.settings.outputBatchMode = 'date_batch';
+    }
+    const sub = this.buildNewBatchSubdir();
+    this.settings.currentBatchSubdir = sub;
+    const fullPath = sub ? join(base, sub) : base;
+    mkdirSync(fullPath, { recursive: true });
+    this.save(true);
+    this.log(`🆕 已新建任务批次目录：${sub || base}`, 'success');
+    this.emit();
+    return { batchSubdir: sub, fullPath };
+  }
+
+  /** 当用户切换「日期/批次（双层）」与「日期-批次（单层）」模式时，自动将当前批次文件夹同步迁移为对应层级结构 */
+  private convertCurrentBatchSubdirForMode(nextMode: 'date_batch' | 'flat_date_batch' | 'none') {
+    const base = (this.settings.outputDir || '').trim();
+    const curSub = (this.settings.currentBatchSubdir || '').trim();
+    if (!base || !curSub || nextMode === 'none') return;
+    const oldFull = join(base, curSub);
+    if (!existsSync(oldFull)) {
+      this.settings.currentBatchSubdir = '';
+      return;
+    }
+    let nextSub = curSub;
+    if (nextMode === 'flat_date_batch' && curSub.includes('/')) {
+      nextSub = curSub.replace(/\//g, '_');
+    } else if (nextMode === 'date_batch' && !curSub.includes('/')) {
+      const m = curSub.match(/^(\d{4}-\d{2}-\d{2})[_-](.+)$/);
+      if (m) nextSub = `${m[1]}/${m[2]}`;
+    }
+    if (nextSub === curSub) return;
+    const newFull = join(base, nextSub);
+    try {
+      mkdirSync(dirname(newFull), { recursive: true });
+      renameSync(oldFull, newFull);
+      // 若原日期父目录已空则顺手清理
+      if (curSub.includes('/')) {
+        const oldParent = dirname(oldFull);
+        try {
+          if (oldParent !== base && readdirSync(oldParent).filter((n) => !n.startsWith('.')).length === 0) {
+            rmdirSync(oldParent);
+          }
+        } catch { }
+      }
+      this.rewriteBatchPaths(oldFull, newFull);
+      this.settings.currentBatchSubdir = nextSub;
+      this.log(`📂 已将当前批次目录结构切换为：${nextSub}`, 'success');
+    } catch (e) {
+      console.warn('[FlowPool] convertCurrentBatchSubdirForMode error:', e);
+    }
+  }
+
+  /** 更新任务表 row.outputPath 以及批次内 review.json 的路径前缀 */
+  private rewriteBatchPaths(oldPrefixDir: string, newPrefixDir: string) {
+    const normOld = oldPrefixDir.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+    const normNew = newPrefixDir.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+    for (const r of this.data.rows) {
+      if (r.outputPath) {
+        const p = r.outputPath.replace(/\\/g, '/');
+        if (p.startsWith(normOld)) {
+          r.outputPath = normNew + p.slice(normOld.length);
+        }
+      }
+    }
+    // 同步更新该批次下所有 审核批次_*/review.json 的文件路径 key
+    try {
+      for (const ent of readdirSync(newPrefixDir, { withFileTypes: true })) {
+        if (ent.isDirectory() && /^审核批次[_-]/u.test(ent.name)) {
+          const revFile = join(newPrefixDir, ent.name, 'review.json');
+          if (existsSync(revFile)) {
+            const raw = JSON.parse(readFileSync(revFile, 'utf-8'));
+            if (raw && typeof raw === 'object') {
+              raw.root = newPrefixDir;
+              if (raw.statuses && typeof raw.statuses === 'object') {
+                const nextSt: Record<string, any> = {};
+                for (const [k, v] of Object.entries(raw.statuses)) {
+                  const nk = k.replace(/\\/g, '/');
+                  nextSt[nk.startsWith(normOld) ? normNew + nk.slice(normOld.length) : k] = v;
+                }
+                raw.statuses = nextSt;
+              }
+              writeFileSync(revFile, JSON.stringify(raw, null, 2), 'utf-8');
+            }
+          }
+        }
+      }
+    } catch { }
+  }
+
+  /**
+   * 将总保存目录（outputDir）根下散落的当前任务套文件夹（及 _旧视频回收站、审核批次_*）
+   * 自动整理归入「日期/批次（按开始时间）」文件夹中，并同步更新 row.outputPath 与审核记录路径
+   */
+  organizeCurrentBatchToSubdir(targetSubdir?: string): { movedFolders: number; batchSubdir: string; fullPath: string } {
+    const base = (this.settings.outputDir || '').trim();
+    if (!base || !existsSync(base)) throw new Error('请先选择有效的视频保存文件夹');
+    if (this.getBatchMode() === 'none') {
+      return { movedFolders: 0, batchSubdir: '', fullPath: base };
+    }
+
+    const normSuite = (s: string) =>
+      String(s || '')
+        .trim()
+        .toLowerCase();
+
+    const activeSuiteFolders = new Set<string>();
+    const activeNormSuites = new Set<string>();
+    for (const r of this.data.rows) {
+      const folder = groupFolderName(r.groupName);
+      if (folder) {
+        activeSuiteFolders.add(folder);
+        activeNormSuites.add(normSuite(folder));
+      }
+      if (r.outputPath) {
+        const outParent = basename(dirname(r.outputPath));
+        if (outParent && outParent !== basename(base)) {
+          activeSuiteFolders.add(outParent);
+          activeNormSuites.add(normSuite(outParent));
+        }
+      }
+    }
+
+    // 扫描根目录，看看是否有散落的当前任务套文件夹或审核批次文件夹
+    let entries: import('node:fs').Dirent[] = [];
+    try {
+      entries = readdirSync(base, { withFileTypes: true });
+    } catch {
+      return { movedFolders: 0, batchSubdir: this.settings.currentBatchSubdir || '', fullPath: this.getEffectiveOutputDir(false) };
+    }
+
+    // 如果还没有指定批次号，优先从根目录已有的 审核批次_YYYY-MM-DD-HH-mm 提取开始时间作为第1批时间
+    let inferredDate: string | undefined;
+    let inferredTime: string | undefined;
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        const m = ent.name.match(/^审核批次[_-](\d{4}-\d{2}-\d{2})[_-](\d{2}-\d{2})/);
+        if (m) {
+          inferredDate = m[1];
+          inferredTime = m[2];
+          break;
+        }
+      }
+    }
+
+    const sub =
+      targetSubdir ||
+      this.settings.currentBatchSubdir ||
+      this.buildNewBatchSubdir(Date.now(), inferredDate, inferredTime);
+    this.settings.currentBatchSubdir = sub;
+    const batchFullDir = join(base, sub);
+    mkdirSync(batchFullDir, { recursive: true });
+
+    const topProtectedSegment = sub.split('/')[0];
+    const foldersToMove: string[] = [];
+
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      if (ent.name === topProtectedSegment) continue;
+      // 跳过已经是日期文件夹（如 2026-11-07）或单层日期-批次文件夹（如 2026-11-07_第1批_09-22）
+      if (/^\d{4}-\d{2}-\d{2}$/.test(ent.name) || /^\d{4}-\d{2}-\d{2}[_-]第\d+批/.test(ent.name)) continue;
+
+      const isTaskSuite =
+        activeSuiteFolders.has(ent.name) || activeNormSuites.has(normSuite(ent.name));
+      const isAuxFolder =
+        ent.name === '_旧视频回收站' ||
+        ent.name === '已选素材' ||
+        /^审核批次[_-]/u.test(ent.name);
+
+      if (isTaskSuite || isAuxFolder) {
+        foldersToMove.push(ent.name);
+      }
+    }
+
+    let movedFolders = 0;
+    for (const folderName of foldersToMove) {
+      const srcDir = join(base, folderName);
+      const dstDir = join(batchFullDir, folderName);
+      if (srcDir === dstDir) continue;
+      try {
+        if (!existsSync(dstDir)) {
+          renameSync(srcDir, dstDir);
+        } else {
+          // 如果目标批次下已有同名文件夹，把里面的文件合并过去
+          for (const child of readdirSync(srcDir)) {
+            const cSrc = join(srcDir, child);
+            const cDst = join(dstDir, child);
+            if (!existsSync(cDst)) renameSync(cSrc, cDst);
+          }
+          try {
+            if (readdirSync(srcDir).length === 0) rmdirSync(srcDir);
+          } catch { }
+        }
+        movedFolders++;
+      } catch (e) {
+        console.warn('[FlowPool] move folder to batch dir failed:', srcDir, e);
+      }
+    }
+
+    if (movedFolders > 0) {
+      this.rewriteBatchPaths(base, batchFullDir);
+      this.save(true);
+      this.log(`🧹 已将根目录 ${movedFolders} 个文件夹整理归入批次目录：${sub}`, 'success');
+      this.emit();
+    } else {
+      this.save(true);
+    }
+
+    return { movedFolders, batchSubdir: sub, fullPath: batchFullDir };
+  }
+
+  /** 启动时自动检查：若根目录存在当前任务表散落的套文件夹，自动归入日期/批次目录 */
+  private autoOrganizeIfScattered() {
+    const base = (this.settings.outputDir || '').trim();
+    if (!base || !existsSync(base) || this.getBatchMode() === 'none' || !this.data.rows.length) return;
+    const normSuite = (s: string) =>
+      String(s || '')
+        .trim()
+        .toLowerCase();
+    const activeSuiteFolders = new Set<string>();
+    const activeNormSuites = new Set<string>();
+    for (const r of this.data.rows) {
+      const f = groupFolderName(r.groupName);
+      if (f) {
+        activeSuiteFolders.add(f);
+        activeNormSuites.add(normSuite(f));
+      }
+    }
+    const entries = readdirSync(base, { withFileTypes: true });
+    const hasScatteredSuite = entries.some(
+      (e) =>
+        e.isDirectory() &&
+        !/^\d{4}-\d{2}-\d{2}/.test(e.name) &&
+        (activeSuiteFolders.has(e.name) || activeNormSuites.has(normSuite(e.name))),
+    );
+    if (hasScatteredSuite) {
+      this.organizeCurrentBatchToSubdir();
+    }
+  }
+
+  /** 确保当前任务批次已拥有「日期/批次」保存目录（开始生成任务时自动调用） */
+  private ensureActiveBatchDir(): string {
+    const base = (this.settings.outputDir || '').trim();
+    if (!base || this.getBatchMode() === 'none') return base;
+    this.autoOrganizeIfScattered();
+    if (!this.settings.currentBatchSubdir) {
+      this.settings.currentBatchSubdir = this.buildNewBatchSubdir();
+      this.save(true);
+      this.log(`📂 已按开始时间创建本批任务保存目录：${this.settings.currentBatchSubdir}`, 'success');
+    }
+    const full = join(base, this.settings.currentBatchSubdir);
+    mkdirSync(full, { recursive: true });
+    return full;
+  }
+
   // ───────────────────────────── 表格 / 设置操作（供 IPC 调用）
 
   updateSettings(patch: Partial<FlowPoolSettings>) {
     const prevMaterialDir = this.settings.materialDir;
     const prevOutputDir = this.settings.outputDir;
+    const prevBatchMode = this.getBatchMode();
     this.data.settings = { ...DEFAULT_FLOW_POOL_SETTINGS, ...this.settings, ...patch };
+    if ((this.data.settings.maxRetries || 0) < 3) {
+      this.data.settings.maxRetries = 3;
+    }
+    if (patch.outputBatchMode && patch.outputBatchMode !== prevBatchMode) {
+      this.convertCurrentBatchSubdirForMode(patch.outputBatchMode);
+    }
     if (patch.materialDir !== undefined && patch.materialDir !== prevMaterialDir && this.data.rows.length) {
       findAssets(this.data.rows, this.settings.materialDir);
     }
     if (patch.outputDir !== undefined && patch.outputDir !== prevOutputDir && this.data.rows.length) {
+      this.settings.currentBatchSubdir = '';
+      this.autoOrganizeIfScattered();
       this.refreshGenerated();
     }
     if (this.running && Array.isArray(patch.accountIds)) {
@@ -278,6 +687,10 @@ export class FlowPoolManager {
   /** 粘贴表格：mode=replace 覆盖，append 追加（粘贴后自动全盘查找素材 + 检测已生成） */
   setRows(rows: Array<Pick<FlowRow, 'imageName' | 'groupName' | 'prompt'>>, mode: 'replace' | 'append') {
     if (this.running && mode === 'replace') throw new Error('运行中不能覆盖表格，请先停止');
+    if (mode === 'replace' && this.getBatchMode() !== 'none') {
+      // 覆盖粘贴新的一批任务时，清空上一批的批次子目录，待点击「开始」时按新批次开始时间创建新文件夹
+      this.settings.currentBatchSubdir = '';
+    }
     const stamp = now().toString(36);
     const fresh: FlowRow[] = rows.map((r, i) => ({
       id: `${stamp}_${i}_${Math.random().toString(36).slice(2, 6)}`,
@@ -289,7 +702,9 @@ export class FlowPoolManager {
     }));
     this.data.rows = mode === 'replace' ? fresh : [...this.data.rows, ...fresh];
     findAssets(fresh, this.settings.materialDir);
-    this.refreshGenerated(fresh);
+    if (mode !== 'replace' || this.getBatchMode() === 'none' || this.settings.currentBatchSubdir) {
+      this.refreshGenerated(fresh);
+    }
     this.save();
     this.emit();
     return { added: fresh.length, total: this.data.rows.length };
@@ -322,46 +737,62 @@ export class FlowPoolManager {
     return { updated };
   }
 
-  private refreshGenerated(rows = this.data.rows) {
+  private refreshGenerated(rows = this.data.rows, clearForceOnFound = false) {
     let n = 0;
     const dlDirs = [join(homedir(), 'Downloads')];
+    const outDir = this.getEffectiveOutputDir(false);
     for (const r of rows) {
       if (r.status === 'assigned' || r.status === 'running') continue;
-      // 已标记「重新生成」的行保持待生成，不因为旧视频还在就改回「已生成」
-      if (r.forceRegenerate && r.status === 'pending') continue;
+      // 已标记「重新生成」的行保持待生成，不因为旧视频还在就改回「已生成」（手动点「检测已生成」时除外）
+      if (!clearForceOnFound && r.forceRegenerate && r.status === 'pending') continue;
       // 找回：插件已经下载完、但还没移到保存目录的视频（比如中途重启了 Hedra）
-      if (this.settings.outputDir && !r.forceRegenerate && !isGenerated(this.settings.outputDir, r.groupName)) {
+      const existingOut =
+        (r.outputPath && existsSync(r.outputPath))
+          ? r.outputPath
+          : (outDir ? isGenerated(outDir, r.groupName) : null);
+      if (outDir && (!r.forceRegenerate || clearForceOnFound) && !existingOut) {
         const stray = findDownloadedByName(dlDirs, outputFileName(r.groupName));
         if (stray) {
           try {
-            moveToOutput(stray, this.settings.outputDir, r.groupName);
+            const targetDir = this.getEffectiveOutputDir(true);
+            moveToOutput(stray, targetDir, r.groupName);
             this.log(`♻️ 找回已下载的视频：${outputFileName(r.groupName)}`, 'success');
           } catch { }
         }
       }
-      const p = isGenerated(this.settings.outputDir, r.groupName);
+      const p =
+        (r.outputPath && existsSync(r.outputPath))
+          ? r.outputPath
+          : (this.getEffectiveOutputDir(false) ? isGenerated(this.getEffectiveOutputDir(false), r.groupName) : null);
       if (p) {
         if (r.status !== 'done') r.status = 'generated';
         if (!(r.outputPath && existsSync(r.outputPath))) r.outputPath = p;
+        r.forceRegenerate = false;
+        if (/已标记重新生成/.test(r.message || '')) r.message = '';
         n++;
       } else if (r.status === 'generated' || r.status === 'done') {
         // 文件被删掉了 → 重新待生成
         r.status = 'pending';
         r.outputPath = undefined;
+        r.reviewStatus = undefined;
       }
     }
+    try {
+      this.syncRowsReviewStatus();
+    } catch { }
     return n;
   }
 
   checkGenerated() {
     if (!this.settings.outputDir) throw new Error('请先选择视频保存文件夹');
-    const n = this.refreshGenerated();
+    this.autoOrganizeIfScattered();
+    const n = this.refreshGenerated(this.data.rows, true);
     this.save();
     this.log(`📁 检测成片：输出目录里已存在 ${n} 个视频，启动时会自动跳过`);
     return { generated: n };
   }
 
-  /** 重新生成：onlyFailed=true 时只重置失败行；否则重置指定行（会忽略已存在的视频文件检测） */
+  /** 重新生成：onlyFailed=true 时只重置失败行（同时自动把已有成片却被误标为待重新生成的行恢复为已完成）；否则重置指定行 */
   setReplaceOld(ids: string[], value: boolean) {
     const set = new Set(ids);
     for (const r of this.data.rows) if (set.has(r.id)) r.replaceOld = value;
@@ -372,21 +803,965 @@ export class FlowPoolManager {
   resetRows(ids: string[] | null, onlyFailed: boolean) {
     const set = ids ? new Set(ids) : null;
     let n = 0;
+    const outDir = this.getEffectiveOutputDir(false);
     for (const r of this.data.rows) {
       if (set && !set.has(r.id)) continue;
       if (r.status === 'assigned' || r.status === 'running') continue;
-      if (onlyFailed && r.status !== 'failed') continue;
-      r.status = 'pending';
-      r.attempts = 0;
-      r.message = set && !onlyFailed ? '已标记重新生成（会覆盖已有视频）' : '';
-      r.accountId = undefined;
-      r.accountEmail = undefined;
-      r.forceRegenerate = !!(set && !onlyFailed);
-      n++;
+      const existingVideo =
+        (r.outputPath && existsSync(r.outputPath))
+          ? r.outputPath
+          : (outDir ? isGenerated(outDir, r.groupName) : null);
+      if (onlyFailed) {
+        // 如果某行上一轮已经生成成功（硬盘已有成片），却被误标成了「待重新生成」，点「只重跑失败」时自动恢复为已完成，绝不重复重跑！
+        if (r.status === 'pending' && r.forceRegenerate && existingVideo) {
+          r.status = 'done';
+          r.outputPath = existingVideo;
+          r.forceRegenerate = false;
+          r.message = '';
+          continue;
+        }
+        if (r.status !== 'failed') continue;
+        r.status = 'pending';
+        r.attempts = 0;
+        r.uploadAttempts = 0;
+        r.uploadFailedAccountIds = [];
+        r.failedAccountIds = [];
+        r.message = '';
+        r.forceRegenerate = false;
+        n++;
+      } else {
+        const hasVideo = r.status === 'done' || r.status === 'generated' || !!existingVideo;
+        r.status = 'pending';
+        r.attempts = 0;
+        r.uploadAttempts = 0;
+        r.uploadFailedAccountIds = [];
+        r.failedAccountIds = [];
+        r.message = hasVideo ? '已标记重新生成（会覆盖已有视频）' : '';
+        r.forceRegenerate = hasVideo;
+        n++;
+      }
     }
     this.save();
     this.emit();
     return { reset: n };
+  }
+
+  /** 取消「待重新生成」标记：若本地已有成片则直接恢复为「已完成」，否则仅清除强制重跑标记 */
+  cancelRegenerate(ids: string[] | null) {
+    const set = ids && ids.length ? new Set(ids) : null;
+    let restored = 0;
+    const outDir = this.getEffectiveOutputDir(false);
+    for (const r of this.data.rows) {
+      if (set && !set.has(r.id)) continue;
+      if (r.status === 'assigned' || r.status === 'running') continue;
+      const isMarkedRegen = !!r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || '');
+      if (!isMarkedRegen) continue;
+      const existingVideo =
+        (r.outputPath && existsSync(r.outputPath))
+          ? r.outputPath
+          : (outDir ? isGenerated(outDir, r.groupName) : null);
+      r.forceRegenerate = false;
+      r.message = '';
+      if (existingVideo) {
+        r.status = 'done';
+        r.outputPath = existingVideo;
+      }
+      restored++;
+    }
+    if (restored > 0) {
+      this.save();
+      this.emit();
+    }
+    return { restored };
+  }
+
+  /**
+   * 粘贴问题片段表格 → 自动匹配当前表格中的任务并标记为「⚠️ 片段有问题，待重新生成」
+   * （如果粘贴的数据中修改了图片名字或最终描述词，自动同步更新到对应任务，并支持一键直接开始重跑）
+   */
+  async markProblemRowsFromPaste(
+    pastedRows: Array<{ imageName?: string; groupName?: string; prompt?: string }>,
+    opts?: { appendUnmatched?: boolean; autoStart?: boolean; fromStart?: boolean },
+  ) {
+    const usedIds = new Set<string>();
+    const matchedIds: string[] = [];
+    const addedIds: string[] = [];
+    const rowsNeedAssetRefresh: FlowRow[] = [];
+    let updatedPromptCount = 0;
+    let updatedImageCount = 0;
+    let unmatchedCount = 0;
+    const stamp = now().toString(36);
+
+    for (let i = 0; i < pastedRows.length; i++) {
+      const p = pastedRows[i] || {};
+      const matched = matchPastedRowToExisting(p, this.data.rows, usedIds);
+      if (matched) {
+        usedIds.add(matched.id);
+        matchedIds.push(matched.id);
+
+        const nextImg = cleanImageBase(p.imageName || '');
+        if (nextImg && /\.(png|jpe?g|webp|gif|bmp|avif|heic)$/i.test(nextImg) && nextImg !== matched.imageName) {
+          matched.imageName = nextImg;
+          matched.imagePath = undefined;
+          matched.flippedPath = undefined;
+          matched.uploadName = undefined;
+          rowsNeedAssetRefresh.push(matched);
+          updatedImageCount++;
+        }
+
+        const nextGroup = String(p.groupName || '').replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '').trim();
+        if (nextGroup && !/^任务_\d+$/.test(nextGroup) && !/\{\{counter\}\}/i.test(nextGroup) && nextGroup !== matched.groupName) {
+          matched.groupName = nextGroup;
+        }
+
+        const nextPrompt = String(p.prompt || '').trim();
+        if (nextPrompt && nextPrompt !== matched.prompt) {
+          matched.prompt = nextPrompt;
+          updatedPromptCount++;
+        }
+
+        if (matched.status !== 'assigned' && matched.status !== 'running') {
+          matched.status = 'pending';
+          matched.forceRegenerate = true;
+          matched.attempts = 0;
+          matched.uploadAttempts = 0;
+          matched.uploadFailedAccountIds = [];
+          matched.failedAccountIds = [];
+          matched.accountId = undefined;
+          matched.accountEmail = undefined;
+          const changeTags = [
+            updatedPromptCount ? '已更新描述词' : '',
+            updatedImageCount ? '已更新图片' : '',
+          ].filter(Boolean);
+          matched.message = `⚠️ 片段有问题，待重新生成（会覆盖已有视频${changeTags.length ? ` · ${changeTags.join('/')}` : ''}）`;
+        }
+      } else {
+        unmatchedCount++;
+        if (opts?.appendUnmatched && (p.groupName || p.prompt)) {
+          const freshRow: FlowRow = {
+            id: `${stamp}_prob_${i}_${Math.random().toString(36).slice(2, 6)}`,
+            imageName: cleanImageBase(p.imageName || ''),
+            groupName: String(p.groupName || '').replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '').trim() || `问题片段_${i + 1}`,
+            prompt: String(p.prompt || '').trim(),
+            status: 'pending',
+            attempts: 0,
+            forceRegenerate: true,
+            message: '⚠️ 新增问题片段，待生成',
+          };
+          this.data.rows.push(freshRow);
+          addedIds.push(freshRow.id);
+          rowsNeedAssetRefresh.push(freshRow);
+        }
+      }
+    }
+
+    if (rowsNeedAssetRefresh.length && this.settings.materialDir) {
+      findAssets(rowsNeedAssetRefresh, this.settings.materialDir);
+    }
+
+    const allTargetIds = [...matchedIds, ...addedIds];
+    this.save();
+    this.emit();
+
+    this.log(
+      `⚠️ 问题片段匹配完成：共匹配 ${matchedIds.length} 条任务标记为「待重新生成」` +
+        (updatedPromptCount ? `（更新描述词 ${updatedPromptCount} 条）` : '') +
+        (updatedImageCount ? `（更新图片 ${updatedImageCount} 条）` : '') +
+        (addedIds.length ? `，新增 ${addedIds.length} 条` : '') +
+        (unmatchedCount && !addedIds.length ? `，未匹配 ${unmatchedCount} 条` : ''),
+      matchedIds.length || addedIds.length ? 'warn' : 'info',
+    );
+
+    if (opts?.autoStart && allTargetIds.length > 0) {
+      await this.startSelected(allTargetIds, 'regenerate', opts?.fromStart);
+    }
+
+    return {
+      matchedIds,
+      addedIds,
+      matchedCount: matchedIds.length,
+      addedCount: addedIds.length,
+      updatedPromptCount,
+      updatedImageCount,
+      unmatchedCount,
+    };
+  }
+
+  /**
+   * 内置「素材快速审核」：扫描当前视频保存目录（outputDir）中的所有视频候选，并合并读取历史审核批次目录中的 review.json 标记
+   */
+  visualReviewScan(customDir?: string, onlyCurrentTasks = true) {
+    try {
+      this.autoOrganizeIfScattered();
+    } catch { }
+    const rawCustom = String(customDir || '').trim();
+    const effectiveBatchDir = this.getEffectiveOutputDir(false);
+    const rootDir =
+      (!rawCustom || rawCustom === this.settings.outputDir) &&
+      onlyCurrentTasks &&
+      effectiveBatchDir &&
+      existsSync(effectiveBatchDir)
+        ? effectiveBatchDir
+        : rawCustom && existsSync(rawCustom)
+          ? rawCustom
+          : effectiveBatchDir && existsSync(effectiveBatchDir)
+            ? effectiveBatchDir
+            : String(this.settings.outputDir || '').trim();
+    if (!rootDir || !existsSync(rootDir)) {
+      throw new Error('请先选择有效的「视频保存到」文件夹');
+    }
+
+    const VIDEO_RE = /\.(mp4|mov|mkv|webm|avi|m4v)$/i;
+    const EXCLUDED_DIRS = new Set([
+      '_旧视频回收站',
+      '_auto_edit',
+      'backup_clips',
+      '已排除素材',
+      '已废除素材',
+      '不合格',
+    ]);
+
+    const normSuite = (s: string) =>
+      String(s || '')
+        .trim()
+        .toLowerCase();
+
+    const activeSuiteFolders = new Set<string>();
+    const activeNormSuites = new Set<string>();
+    const activeSegKeys = new Set<string>();
+    for (const r of this.data.rows) {
+      const folder = groupFolderName(r.groupName);
+      if (folder) {
+        activeSuiteFolders.add(folder);
+        activeNormSuites.add(normSuite(folder));
+      }
+      if (r.outputPath) {
+        const outParent = basename(dirname(r.outputPath));
+        if (outParent) {
+          activeSuiteFolders.add(outParent);
+          activeNormSuites.add(normSuite(outParent));
+        }
+      }
+      const sk = normalizeSegmentKey(r.groupName);
+      if (sk) activeSegKeys.add(sk);
+    }
+
+    // 如果用户直接选择了一个具体的单套子文件夹作为 rootDir，则该文件夹本身就是一套
+    const rootBaseName = basename(rootDir);
+    const rootIsSingleSuite =
+      activeSuiteFolders.has(rootBaseName) || activeNormSuites.has(normSuite(rootBaseName));
+
+    type ScannedItem = {
+      path: string;
+      name: string;
+      relativePath: string;
+      suiteName: string;
+      segmentKey: string;
+      mtimeMs: number;
+      size: number;
+      inSelectedFolder?: boolean;
+      matchesCurrentTask?: boolean;
+    };
+
+    const allFiles: ScannedItem[] = [];
+
+    const walk = (dir: string, depth: number) => {
+      if (depth > 5) return;
+      let entries: import('node:fs').Dirent[] = [];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (!ent.name || ent.name.startsWith('.')) continue;
+        if (ent.isDirectory()) {
+          if (EXCLUDED_DIRS.has(ent.name) || /^审核批次[_-]/u.test(ent.name)) continue;
+          walk(join(dir, ent.name), depth + 1);
+        } else if (VIDEO_RE.test(ent.name)) {
+          const full = join(dir, ent.name);
+          try {
+            const st = statSync(full);
+            if (!st.isFile() || st.size <= 0) continue;
+            const rel = relative(rootDir, full).replace(/\\/g, '/');
+            const parts = rel.split('/').filter(Boolean);
+            const inSelectedFolder = parts.includes('已选素材');
+            const filteredParts = parts.filter(
+              (p) =>
+                p !== '已选素材' &&
+                !/^\d{4}-\d{2}-\d{2}$/.test(p) &&
+                !/^第\d+批[_-]/.test(p) &&
+                !/^\d{4}-\d{2}-\d{2}[_-]第\d+批/.test(p),
+            );
+            const suiteName =
+              filteredParts.length > 1
+                ? filteredParts[0]
+                : rootIsSingleSuite
+                  ? rootBaseName
+                  : groupFolderName(ent.name);
+            const segKey = normalizeSegmentKey(ent.name);
+            const matchesCurrentTask =
+              rootIsSingleSuite ||
+              activeSuiteFolders.has(suiteName) ||
+              activeNormSuites.has(normSuite(suiteName)) ||
+              activeNormSuites.has(normSuite(groupFolderName(ent.name))) ||
+              Boolean(segKey && activeSegKeys.has(segKey));
+            allFiles.push({
+              path: full,
+              name: ent.name,
+              relativePath: rel,
+              suiteName,
+              segmentKey: segKey,
+              mtimeMs: st.mtimeMs,
+              size: st.size,
+              inSelectedFolder,
+              matchesCurrentTask,
+            });
+          } catch { }
+        }
+      }
+    };
+
+    walk(rootDir, 0);
+
+    const matchedTaskFiles = allFiles.filter((f) => f.matchesCurrentTask);
+    // 默认仅展示本次任务对应的文件夹素材；但如果当前任务表还没生成任何视频（matchedTaskFiles 为空），则自动展示该目录下的现有素材，避免打开一片空白看不到任何视频画面
+    const files =
+      onlyCurrentTasks && matchedTaskFiles.length > 0 ? matchedTaskFiles : allFiles;
+    const filteredToCurrentTasks = onlyCurrentTasks && matchedTaskFiles.length > 0;
+
+    // 读取并按时间从旧到新合并审核批次记录
+    const scanReviewCandidates = (dir: string) => {
+      try {
+        return readdirSync(dir, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && /^审核批次[_-]/u.test(e.name))
+          .map((e) => {
+            const reviewPath = join(dir, e.name, 'review.json');
+            try {
+              const st = statSync(reviewPath);
+              return st.isFile() ? { reviewPath, mtimeMs: st.mtimeMs, batchName: e.name } : null;
+            } catch {
+              return null;
+            }
+          })
+          .filter((x): x is { reviewPath: string; mtimeMs: number; batchName: string } => Boolean(x));
+      } catch {
+        return [];
+      }
+    };
+
+    let candidates = scanReviewCandidates(rootDir).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (!candidates.length) {
+      try {
+        for (const sub of readdirSync(rootDir, { withFileTypes: true })) {
+          if (sub.isDirectory() && !sub.name.startsWith('.')) {
+            candidates.push(...scanReviewCandidates(join(rootDir, sub.name)));
+          }
+        }
+        candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      } catch { }
+    }
+
+    const mergedStatuses: Record<string, 'pass' | 'usable' | 'reject'> = {};
+    let latestBatchName = '';
+    for (const cand of [...candidates].reverse()) {
+      try {
+        const session = JSON.parse(readFileSync(cand.reviewPath, 'utf-8'));
+        if (session && typeof session === 'object') {
+          if (session.statuses && typeof session.statuses === 'object') {
+            for (const [k, v] of Object.entries(session.statuses)) {
+              if (v === 'pass' || v === 'usable' || v === 'reject') {
+                mergedStatuses[k] = v;
+              }
+            }
+          }
+          if (session.batchName) latestBatchName = String(session.batchName);
+          else latestBatchName = cand.batchName;
+        }
+      } catch { }
+    }
+
+    // 位于「已选素材」目录中且无显式状态的视频，默认标为 pass
+    for (const f of files) {
+      if (f.inSelectedFolder && !mergedStatuses[f.path]) {
+        mergedStatuses[f.path] = 'pass';
+      }
+    }
+
+    if (!latestBatchName) {
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      latestBatchName = `审核批次_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    }
+
+    if (this.syncRowsReviewStatus(mergedStatuses)) {
+      this.save();
+      this.emit();
+    }
+
+    return {
+      rootDir,
+      batchName: latestBatchName,
+      files,
+      statuses: mergedStatuses,
+      filteredToCurrentTasks,
+      matchedTaskCount: matchedTaskFiles.length,
+      totalInDirCount: allFiles.length,
+    };
+  }
+
+  /** 读取当前批次保存目录下的合并审核记录（statuses + latestBatchName） */
+  private loadMergedReviewStatuses(customRootDir?: string): {
+    rootDir: string;
+    latestBatchName: string;
+    statuses: Record<string, 'pass' | 'usable' | 'reject'>;
+  } {
+    const rootDir = String(
+      customRootDir || this.getEffectiveOutputDir(false) || this.settings.outputDir || '',
+    ).trim();
+    if (!rootDir || !existsSync(rootDir)) {
+      return { rootDir, latestBatchName: '', statuses: {} };
+    }
+    const scanReviewCandidates = (dir: string) => {
+      try {
+        return readdirSync(dir, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && /^审核批次[_-]/u.test(e.name))
+          .map((e) => {
+            const reviewPath = join(dir, e.name, 'review.json');
+            try {
+              const st = statSync(reviewPath);
+              return st.isFile() ? { reviewPath, mtimeMs: st.mtimeMs, batchName: e.name } : null;
+            } catch {
+              return null;
+            }
+          })
+          .filter((x): x is { reviewPath: string; mtimeMs: number; batchName: string } => Boolean(x));
+      } catch {
+        return [];
+      }
+    };
+    let candidates = scanReviewCandidates(rootDir).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (!candidates.length) {
+      try {
+        for (const sub of readdirSync(rootDir, { withFileTypes: true })) {
+          if (sub.isDirectory() && !sub.name.startsWith('.')) {
+            candidates.push(...scanReviewCandidates(join(rootDir, sub.name)));
+          }
+        }
+        candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      } catch { }
+    }
+    const statuses: Record<string, 'pass' | 'usable' | 'reject'> = {};
+    let latestBatchName = '';
+    for (const cand of [...candidates].reverse()) {
+      try {
+        const session = JSON.parse(readFileSync(cand.reviewPath, 'utf-8'));
+        if (session && typeof session === 'object') {
+          if (session.statuses && typeof session.statuses === 'object') {
+            for (const [k, v] of Object.entries(session.statuses)) {
+              if (v === 'pass' || v === 'usable' || v === 'reject') {
+                statuses[k] = v;
+              }
+            }
+          }
+          if (session.batchName) latestBatchName = String(session.batchName);
+          else latestBatchName = cand.batchName;
+        }
+      } catch { }
+    }
+    return { rootDir, latestBatchName, statuses };
+  }
+
+  /** 将审核批次中的 statuses 同步回写到任务表每一行的 row.reviewStatus（多候选优先级：pass > usable > reject） */
+  private syncRowsReviewStatus(
+    overrideStatuses?: Record<string, 'pass' | 'usable' | 'reject'>,
+    customRootDir?: string,
+  ): boolean {
+    const statuses = overrideStatuses ?? this.loadMergedReviewStatuses(customRootDir).statuses;
+    const rank = { pass: 3, usable: 2, reject: 1 } as const;
+    const bySuiteSeg = new Map<string, 'pass' | 'usable' | 'reject'>();
+    const bySeg = new Map<string, 'pass' | 'usable' | 'reject'>();
+
+    for (const [filePath, st] of Object.entries(statuses)) {
+      if (st !== 'pass' && st !== 'usable' && st !== 'reject') continue;
+      const ssk = normalizeSuiteSegmentKey(filePath);
+      if (ssk) {
+        const prev = bySuiteSeg.get(ssk);
+        if (!prev || rank[st] > rank[prev]) bySuiteSeg.set(ssk, st);
+      }
+      const sk = normalizeSegmentKey(filePath);
+      if (sk) {
+        const prev = bySeg.get(sk);
+        if (!prev || rank[st] > rank[prev]) bySeg.set(sk, st);
+      }
+    }
+
+    let changed = false;
+    for (const r of this.data.rows) {
+      const hasVideo = !!(r.outputPath || r.status === 'done' || r.status === 'generated');
+      if (!hasVideo) {
+        if (r.reviewStatus !== undefined) {
+          r.reviewStatus = undefined;
+          changed = true;
+        }
+        continue;
+      }
+      const direct = r.outputPath ? statuses[r.outputPath] : undefined;
+      const ssk = normalizeSuiteSegmentKey(r.groupName);
+      const sk = normalizeSegmentKey(r.groupName);
+      const byGroup = (ssk ? bySuiteSeg.get(ssk) : undefined) || (sk ? bySeg.get(sk) : undefined);
+      let next: 'pass' | 'usable' | 'reject' | undefined;
+      if (direct && byGroup) {
+        next = rank[direct] >= rank[byGroup] ? direct : byGroup;
+      } else {
+        next = direct || byGroup;
+      }
+      if (!next && r.outputPath && r.outputPath.replace(/\\/g, '/').includes('/已选素材/')) {
+        next = 'pass';
+      }
+      if (r.reviewStatus !== next) {
+        r.reviewStatus = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /** 在主任务表格中直接设置指定任务行的审核状态（pass/usable/reject/清除），并实时双向同步写入 review.json */
+  setRowReviewStatus(rowIds: string[], status?: 'pass' | 'usable' | 'reject') {
+    const idSet = new Set(rowIds.filter(Boolean));
+    if (!idSet.size) return { updated: 0 };
+    const { rootDir, latestBatchName, statuses } = this.loadMergedReviewStatuses();
+    let updated = 0;
+
+    for (const r of this.data.rows) {
+      if (!idSet.has(r.id)) continue;
+      r.reviewStatus = status;
+      updated++;
+      if (r.outputPath) {
+        if (status) statuses[r.outputPath] = status;
+        else delete statuses[r.outputPath];
+      }
+    }
+
+    if (rootDir && existsSync(rootDir)) {
+      this.visualReviewSave({
+        rootDir,
+        batchName: latestBatchName || undefined,
+        statuses,
+      });
+    } else {
+      this.save();
+      this.emit();
+    }
+    return { updated };
+  }
+
+  /**
+   * 内置「素材快速审核」：保存审核状态到 `<outputDir>/审核批次_<batchName>/review.json`（与 VideoKit 完全兼容）
+   */
+  visualReviewSave(payload: {
+    rootDir?: string;
+    batchName?: string;
+    statuses: Record<string, string>;
+  }) {
+    const rootDir = String(payload?.rootDir || this.getEffectiveOutputDir(false) || this.settings.outputDir || '').trim();
+    if (!rootDir || !existsSync(rootDir)) {
+      throw new Error('保存目录不存在');
+    }
+    const rawBatch = String(payload?.batchName || '').trim();
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const safeBatch = (
+      rawBatch ||
+      `审核批次_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+    ).replace(/[\\/:*?"<>|]/g, '_');
+
+    const reviewDir = join(rootDir, safeBatch);
+    const reviewPath = join(reviewDir, 'review.json');
+    const cleanStatuses: Record<string, 'pass' | 'usable' | 'reject'> = {};
+    for (const [k, v] of Object.entries(payload?.statuses || {})) {
+      if (v === 'pass' || v === 'usable' || v === 'reject') {
+        cleanStatuses[k] = v;
+      }
+    }
+    const hasStatus = Object.keys(cleanStatuses).length > 0;
+    if (!hasStatus && !existsSync(reviewPath)) {
+      if (this.syncRowsReviewStatus(cleanStatuses, rootDir)) {
+        this.save();
+        this.emit();
+      }
+      return { reviewPath, batchName: safeBatch, skipped: true };
+    }
+    mkdirSync(reviewDir, { recursive: true });
+    const session = {
+      root: rootDir,
+      batchName: safeBatch,
+      updatedAt: new Date().toISOString(),
+      statuses: cleanStatuses,
+    };
+    writeFileSync(reviewPath, JSON.stringify(session, null, 2), 'utf-8');
+    if (this.syncRowsReviewStatus(cleanStatuses, rootDir)) {
+      this.save();
+    }
+    this.emit();
+    return { reviewPath, batchName: safeBatch };
+  }
+
+  /**
+   * 内置「素材快速审核」：整理归档已选素材（合格+勉强 → 已选素材）或淘汰素材（不合格 → 审核批次_xxx/不合格）
+   */
+  visualReviewMove(payload: {
+    rootDir?: string;
+    batchName?: string;
+    statuses: Record<string, string>;
+    mode: 'selected' | 'reject';
+    preserveHierarchy?: boolean;
+  }) {
+    const rootDir = String(payload?.rootDir || this.getEffectiveOutputDir(false) || this.settings.outputDir || '').trim();
+    if (!rootDir || !existsSync(rootDir)) {
+      throw new Error('保存目录不存在');
+    }
+    const nextStatuses: Record<string, 'pass' | 'usable' | 'reject'> = {};
+    for (const [k, v] of Object.entries(payload?.statuses || {})) {
+      if (v === 'pass' || v === 'usable' || v === 'reject') {
+        nextStatuses[k] = v;
+      }
+    }
+
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const safeBatch = String(
+      payload?.batchName ||
+        `审核批次_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`,
+    ).replace(/[\\/:*?"<>|]/g, '_');
+
+    const safeMove = (src: string, targetDir: string): string => {
+      mkdirSync(targetDir, { recursive: true });
+      const ext = extname(src);
+      const base = basename(src, ext);
+      let dst = join(targetDir, `${base}${ext}`);
+      if (dst === src) return src;
+      for (let i = 1; existsSync(dst) && dst !== src; i++) {
+        dst = join(targetDir, `${base}_${i}${ext}`);
+      }
+      try {
+        renameSync(src, dst);
+      } catch {
+        copyFileSync(src, dst);
+        try { unlinkSync(src); } catch { }
+      }
+      return dst;
+    };
+
+    let movedCount = 0;
+    const movedPairs: Array<{ from: string; to: string }> = [];
+
+    for (const [filePath, st] of Object.entries({ ...nextStatuses })) {
+      if (!existsSync(filePath)) continue;
+      if (payload.mode === 'selected') {
+        if (st !== 'pass' && st !== 'usable') continue;
+        const rel = relative(rootDir, filePath).replace(/\\/g, '/');
+        const parts = rel.split('/').filter(Boolean);
+        if (parts.includes('已选素材')) continue;
+        const targetDir =
+          payload.preserveHierarchy !== false && parts.length > 1
+            ? join(rootDir, parts[0], '已选素材', ...parts.slice(1, -1))
+            : join(rootDir, '已选素材');
+        const dst = safeMove(filePath, targetDir);
+        if (dst !== filePath) {
+          delete nextStatuses[filePath];
+          nextStatuses[dst] = st;
+          movedPairs.push({ from: filePath, to: dst });
+          movedCount++;
+        }
+      } else if (payload.mode === 'reject') {
+        if (st !== 'reject') continue;
+        const rel = relative(rootDir, filePath).replace(/\\/g, '/');
+        const parts = rel.split('/').filter(Boolean);
+        if (parts.includes('不合格')) continue;
+        const targetDir =
+          payload.preserveHierarchy !== false && parts.length > 1
+            ? join(rootDir, safeBatch, '不合格', ...parts.slice(0, -1))
+            : join(rootDir, safeBatch, '不合格');
+        const dst = safeMove(filePath, targetDir);
+        if (dst !== filePath) {
+          delete nextStatuses[filePath];
+          nextStatuses[dst] = st;
+          movedPairs.push({ from: filePath, to: dst });
+          movedCount++;
+        }
+      }
+    }
+
+    // 同步更新表格中引用了被移动文件的 row.outputPath
+    if (movedPairs.length > 0) {
+      const moveMap = new Map(movedPairs.map((m) => [m.from, m.to]));
+      for (const r of this.data.rows) {
+        if (r.outputPath && moveMap.has(r.outputPath)) {
+          if (payload.mode === 'selected') {
+            r.outputPath = moveMap.get(r.outputPath);
+          } else {
+            const alt = isGenerated(rootDir, r.groupName);
+            r.outputPath = alt || undefined;
+          }
+        }
+      }
+      this.save();
+      this.emit();
+    }
+
+    this.visualReviewSave({ rootDir, batchName: safeBatch, statuses: nextStatuses });
+    this.log(
+      payload.mode === 'selected'
+        ? `📦 素材快速审核：已将 ${movedCount} 个合格/勉强视频移入「已选素材」文件夹`
+        : `🗑️ 素材快速审核：已将 ${movedCount} 个淘汰视频移入「${safeBatch}/不合格」文件夹`,
+      'success',
+    );
+    return { movedCount, statuses: nextStatuses, batchName: safeBatch };
+  }
+
+  /**
+   * 内置「素材快速审核」：在审核面板内直接修改某个片段任务的描述词/图片名，并可选标记重跑或立即重跑
+   */
+  async updateRowFromReview(payload: {
+    rowId: string;
+    prompt?: string;
+    imageName?: string;
+    imagePath?: string;
+    groupName?: string;
+    sourceRowId?: string;
+    sourcePrompt?: string;
+    markRegen?: boolean;
+    autoStart?: boolean;
+    fromStart?: boolean;
+  }) {
+    const row = this.rowById(payload.rowId);
+    if (!row) throw new Error('未找到对应的任务行');
+
+    if (payload.sourceRowId && payload.sourcePrompt !== undefined) {
+      const srcRow = this.rowById(payload.sourceRowId);
+      const nextSrcPrompt = String(payload.sourcePrompt).trim();
+      if (srcRow && nextSrcPrompt && nextSrcPrompt !== srcRow.prompt) {
+        srcRow.prompt = nextSrcPrompt;
+      }
+    }
+
+    const prevImgDir = row.imagePath ? dirname(row.imagePath) : '';
+    let changedImg = false;
+    const directPath = String(payload.imagePath || '').trim();
+    if (directPath && existsSync(directPath)) {
+      row.imagePath = directPath;
+      row.imageName = basename(directPath);
+      row.flippedPath = undefined;
+      refreshRowImageMeta(row, true);
+      row.updatedAt = Date.now();
+    } else if (payload.imageName !== undefined) {
+      const nextImg = cleanImageBase(payload.imageName);
+      if (nextImg && nextImg !== row.imageName) {
+        row.imageName = nextImg;
+        row.imagePath = undefined;
+        row.flippedPath = undefined;
+        row.uploadName = undefined;
+        changedImg = true;
+      }
+    }
+    if (payload.groupName !== undefined) {
+      const nextGroup = String(payload.groupName).replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '').trim();
+      if (nextGroup && nextGroup !== row.groupName) {
+        row.groupName = nextGroup;
+      }
+    }
+    if (payload.prompt !== undefined) {
+      const nextPrompt = String(payload.prompt).trim();
+      if (nextPrompt && nextPrompt !== row.prompt) {
+        row.prompt = nextPrompt;
+      }
+    }
+    if (changedImg) {
+      const siblingCandidate = prevImgDir ? join(prevImgDir, row.imageName) : '';
+      if (siblingCandidate && existsSync(siblingCandidate)) {
+        row.imagePath = siblingCandidate;
+        refreshRowImageMeta(row, true);
+        row.updatedAt = Date.now();
+      } else if (this.settings.materialDir || prevImgDir) {
+        findAssets([row], this.settings.materialDir || prevImgDir);
+      }
+    }
+
+    if ((payload.markRegen || payload.autoStart) && row.status !== 'assigned' && row.status !== 'running') {
+      row.status = 'pending';
+      row.forceRegenerate = true;
+      row.attempts = 0;
+      row.uploadAttempts = 0;
+      row.uploadFailedAccountIds = [];
+      row.failedAccountIds = [];
+      row.accountId = undefined;
+      row.accountEmail = undefined;
+      row.message = '⚠️ 审核修改描述词/标记重跑，待重新生成（会覆盖已有视频）';
+    }
+
+    this.save();
+    this.emit();
+
+    if (payload.autoStart) {
+      await this.startSelected([row.id], 'regenerate', payload.fromStart);
+    }
+
+    return { ok: true, row };
+  }
+
+  /** 直接为指定行更换图片文件，并自动将「图片名字」同步更新为新图片的文件名 */
+  setRowImage(rowId: string, imagePath: string) {
+    const row = this.rowById(rowId);
+    if (!row) throw new Error('未找到对应的任务行');
+    const cleanPath = String(imagePath || '').trim();
+    if (!cleanPath || !existsSync(cleanPath)) throw new Error('所选图片文件不存在');
+    row.imagePath = cleanPath;
+    row.imageName = basename(cleanPath);
+    row.flippedPath = undefined;
+    refreshRowImageMeta(row, true);
+    row.updatedAt = Date.now();
+    this.save();
+    this.emit();
+    this.log(`🖼 已更换任务「${row.groupName}」的图片为：${row.imageName}`, 'success');
+    return { imagePath: row.imagePath, imageName: row.imageName, uploadName: row.uploadName };
+  }
+
+  /** 列出当前图片所在文件夹（或同套文件夹）下的全部图片，供拆分/换图弹窗内一键点选 */
+  listSiblingImages(payload?: { imagePath?: string; groupName?: string }): Array<{ path: string; name: string }> {
+    let dir = '';
+    const refPath = String(payload?.imagePath || '').trim();
+    if (refPath && existsSync(refPath)) {
+      dir = dirname(refPath);
+    }
+    if (!dir && payload?.groupName) {
+      const targetSuite = groupFolderName(payload.groupName);
+      const sameSuiteRow = this.data.rows.find(
+        (r) => r.imagePath && existsSync(r.imagePath) && groupFolderName(r.groupName) === targetSuite,
+      );
+      if (sameSuiteRow?.imagePath) {
+        dir = dirname(sameSuiteRow.imagePath);
+      }
+    }
+    if (!dir && this.settings.materialDir && existsSync(this.settings.materialDir)) {
+      dir = this.settings.materialDir;
+    }
+    if (!dir || !existsSync(dir)) return [];
+
+    const IMG_RE = /\.(png|jpe?g|webp|bmp|gif|avif|heic)$/i;
+    try {
+      return readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isFile() && !e.name.startsWith('.') && IMG_RE.test(e.name))
+        .map((e) => ({ path: join(dir, e.name), name: e.name }))
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }))
+        .slice(0, 300);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 拆分任务：基于当前任务复制插入一条新的子任务行（紧挨在当前任务下方）
+   * - 默认图片组名字为「原组名(2)」（若已有 (2) 则自动递增为 (3)、(4)…）
+   * - 支持更换图片（图片名字自动同步为新图片的文件名）与修改描述词
+   */
+  async splitRow(payload: {
+    sourceRowId: string;
+    imagePath?: string;
+    imageName?: string;
+    groupName?: string;
+    prompt?: string;
+    sourcePrompt?: string;
+    autoStart?: boolean;
+    fromStart?: boolean;
+  }) {
+    const srcIdx = this.data.rows.findIndex((r) => r.id === payload.sourceRowId);
+    if (srcIdx < 0) throw new Error('未找到要拆分的原任务行');
+    const srcRow = this.data.rows[srcIdx];
+
+    if (payload.sourcePrompt !== undefined) {
+      const nextSrcPrompt = String(payload.sourcePrompt).trim();
+      if (nextSrcPrompt && nextSrcPrompt !== srcRow.prompt) {
+        srcRow.prompt = nextSrcPrompt;
+      }
+    }
+
+    const baseGroup = String(srcRow.groupName || '')
+      .replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '')
+      .replace(/[(（]\d+[)）]$/, '')
+      .trim();
+    const existingGroups = new Set(
+      this.data.rows.map((r) => String(r.groupName || '').replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '').trim()),
+    );
+    let suffixNum = 2;
+    while (existingGroups.has(`${baseGroup}(${suffixNum})`)) {
+      suffixNum++;
+    }
+    const finalGroupName =
+      String(payload.groupName || '').replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '').trim() ||
+      `${baseGroup}(${suffixNum})`;
+
+    const stamp = now().toString(36);
+    const newRow: FlowRow = {
+      id: `${stamp}_split_${Math.random().toString(36).slice(2, 6)}`,
+      imageName: srcRow.imageName,
+      imagePath: srcRow.imagePath,
+      uploadName: srcRow.uploadName,
+      groupName: finalGroupName,
+      prompt: payload.prompt !== undefined ? String(payload.prompt).trim() : srcRow.prompt,
+      status: 'pending',
+      attempts: 0,
+      replaceOld: srcRow.replaceOld,
+      updatedAt: Date.now(),
+      message: `✂️ 拆分自「${srcRow.groupName}」`,
+    };
+
+    const pickedPath = String(payload.imagePath || '').trim();
+    if (pickedPath && existsSync(pickedPath)) {
+      newRow.imagePath = pickedPath;
+      newRow.imageName = basename(pickedPath);
+      newRow.flippedPath = undefined;
+      refreshRowImageMeta(newRow, true);
+    } else if (payload.imageName !== undefined) {
+      const nextImg = cleanImageBase(payload.imageName);
+      if (nextImg && nextImg !== srcRow.imageName) {
+        newRow.imageName = nextImg;
+        newRow.imagePath = undefined;
+        newRow.flippedPath = undefined;
+        newRow.uploadName = undefined;
+        const srcImgDir = srcRow.imagePath ? dirname(srcRow.imagePath) : '';
+        const siblingCandidate = srcImgDir ? join(srcImgDir, nextImg) : '';
+        if (siblingCandidate && existsSync(siblingCandidate)) {
+          newRow.imagePath = siblingCandidate;
+          refreshRowImageMeta(newRow, true);
+        } else {
+          findAssets([newRow], this.settings.materialDir || srcImgDir);
+        }
+      }
+    }
+
+    let insertAt = srcIdx + 1;
+    while (
+      insertAt < this.data.rows.length &&
+      String(this.data.rows[insertAt].groupName || '')
+        .replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '')
+        .replace(/[(（]\d+[)）]$/, '')
+        .trim() === baseGroup
+    ) {
+      insertAt++;
+    }
+    this.data.rows.splice(insertAt, 0, newRow);
+
+    this.save();
+    this.emit();
+    this.log(`✂️ 已拆分新增任务：「${newRow.groupName}」（图片：${newRow.imageName || '待选'}）`, 'success');
+
+    if (payload.autoStart) {
+      await this.startSelected([newRow.id], 'supplement', payload.fromStart);
+    }
+
+    return { ok: true, newRow, sourceRow: srcRow };
   }
 
   /** 手动切换指定行的图片水平翻转（flip=true 水平翻转，flip=false 恢复原图），可选 rerun 同时标记重新生成 */
@@ -404,6 +1779,9 @@ export class FlowPoolManager {
         if (rerun) {
           r.status = 'pending';
           r.attempts = 0;
+          r.uploadAttempts = 0;
+          r.uploadFailedAccountIds = [];
+          r.failedAccountIds = [];
           r.accountId = undefined;
           r.accountEmail = undefined;
           r.message = '已手动水平翻转，待重新生成';
@@ -415,6 +1793,9 @@ export class FlowPoolManager {
         if (rerun) {
           r.status = 'pending';
           r.attempts = 0;
+          r.uploadAttempts = 0;
+          r.uploadFailedAccountIds = [];
+          r.failedAccountIds = [];
           r.accountId = undefined;
           r.accountEmail = undefined;
           r.message = '已恢复原图，待重新生成';
@@ -429,7 +1810,96 @@ export class FlowPoolManager {
 
   // ───────────────────────────── 运行控制
 
-  async start(fromStart?: boolean) {
+  /**
+   * 针对已勾选的任务直接启动生成（没勾选的任务绝不生成）：
+   * - mode='supplement'（补生成选中的任务）：只生成选中任务里「未完成（待生成 + 失败）」的，已完成的保持已完成不重跑；
+   * - mode='regenerate'（重新生成选中的任务）：将选中的任务全部重新生成（包括覆盖已完成视频）。
+   */
+  async startSelected(ids: string[], mode: 'supplement' | 'regenerate', fromStart?: boolean) {
+    const cleanIds = Array.isArray(ids) ? ids.filter(Boolean) : [];
+    if (!cleanIds.length) throw new Error('请先勾选要生成的任务（默认全选）');
+    const targetSet = new Set(cleanIds);
+    const activeOutDir = this.ensureActiveBatchDir();
+
+    let count = 0;
+    for (const r of this.data.rows) {
+      if (!targetSet.has(r.id)) continue;
+      if (r.status === 'assigned' || r.status === 'running') {
+        count++;
+        continue;
+      }
+      const existingVideo =
+        (r.outputPath && existsSync(r.outputPath))
+          ? r.outputPath
+          : (activeOutDir ? isGenerated(activeOutDir, r.groupName) : null);
+
+      if (mode === 'supplement') {
+        // 补生成：只要已经有成片（且当前不是失败态），就恢复/保持为已完成，绝不重跑已成功的视频
+        if (existingVideo && r.status !== 'failed') {
+          if (r.status !== 'done') r.status = 'generated';
+          r.outputPath = existingVideo;
+          r.forceRegenerate = false;
+          r.message = '';
+          continue;
+        }
+        const wasFailed = r.status === 'failed';
+        r.status = 'pending';
+        r.forceRegenerate = false;
+        if (wasFailed) {
+          r.attempts = 0;
+          r.uploadAttempts = 0;
+          r.uploadFailedAccountIds = [];
+          r.failedAccountIds = [];
+          r.message = '';
+        } else if (r.message === '已手动停止' || /已标记重新生成/.test(r.message || '')) {
+          r.message = '';
+        }
+        r.accountId = undefined;
+        r.accountEmail = undefined;
+        count++;
+      } else {
+        // 重新生成选中的任务：选中的全部重跑（已有成片的标记 forceRegenerate 覆盖）
+        const hasVideo = r.status === 'done' || r.status === 'generated' || !!existingVideo;
+        r.status = 'pending';
+        r.forceRegenerate = hasVideo;
+        r.attempts = 0;
+        r.uploadAttempts = 0;
+        r.uploadFailedAccountIds = [];
+        r.failedAccountIds = [];
+        r.accountId = undefined;
+        r.accountEmail = undefined;
+        r.message = hasVideo ? '已标记重新生成（会覆盖已有视频）' : '';
+        count++;
+      }
+    }
+
+    if (this.running && this.activeTargetRowIds) {
+      for (const id of cleanIds) this.activeTargetRowIds.add(id);
+    } else {
+      this.activeTargetRowIds = targetSet;
+    }
+    this.save();
+    this.emit();
+
+    if (count === 0) {
+      throw new Error(mode === 'supplement' ? '选中的任务已全部生成完成，没有需要补生成的任务' : '选中的任务中没有可重新生成的行');
+    }
+
+    if (this.running) {
+      if (this.paused) this.resume();
+      this.log(
+        `🚀 ${mode === 'supplement' ? '补生成选中任务' : '重新生成选中任务'}：已加入本次执行队列（当前待执行 ${this.dispatchable().length} 条）`,
+        'success',
+      );
+      this.tick();
+      return { ok: true, count: this.dispatchable().length };
+    }
+
+    await this.start(fromStart, cleanIds);
+    return { ok: true, count: this.dispatchable().length };
+  }
+
+  async start(fromStart?: boolean, targetRowIds?: string[] | null) {
     if (this.running) return { ok: true };
     const s = this.settings;
     if (!this.data.rows.length) throw new Error('表格是空的，请先粘贴任务');
@@ -439,6 +1909,9 @@ export class FlowPoolManager {
     const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
     if (!chrome) throw new Error('没有找到 Chrome，请在「设置」里配置浏览器路径');
 
+    this.activeTargetRowIds = Array.isArray(targetRowIds) && targetRowIds.length > 0 ? new Set(targetRowIds) : null;
+    const activeOutDir = this.ensureActiveBatchDir();
+
     refreshExistingImages(this.data.rows);
     const missingRows = this.data.rows.filter((r) => !r.imagePath || !existsSync(r.imagePath));
     if (missingRows.length && s.materialDir) findAssets(missingRows, s.materialDir);
@@ -446,13 +1919,14 @@ export class FlowPoolManager {
     this.refreshGenerated();
     for (const r of this.data.rows) {
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
-      // 修复旧版本 bug 留下的数据：已标记重新生成、却被改回「已生成」的行 → 恢复为待重新生成
-      if (r.forceRegenerate && (r.status === 'generated' || r.status === 'done')) {
-        r.status = 'pending';
-        r.message = '已标记重新生成（会替换已有视频）';
+      if (r.status === 'generated' || r.status === 'done') {
+        r.forceRegenerate = false;
       }
       if (!r.forceRegenerate) {
-        const p = isGenerated(s.outputDir, r.groupName);
+        const p =
+          (r.outputPath && existsSync(r.outputPath))
+            ? r.outputPath
+            : isGenerated(activeOutDir, r.groupName);
         if (p && r.status !== 'done') {
           r.status = 'generated';
           r.outputPath = p;
@@ -460,7 +1934,7 @@ export class FlowPoolManager {
       }
     }
     const ready = this.dispatchable().length;
-    if (!ready) throw new Error('没有可生成的行（都已生成 / 失败 / 未找到素材）');
+    if (!ready) throw new Error('选中的任务中没有可生成的行（都已生成 / 失败 / 未找到素材）');
 
     const res = await this.server.start();
     if (!res.ok) {
@@ -531,6 +2005,7 @@ export class FlowPoolManager {
     }
     this.running = false;
     this.paused = false;
+    this.activeTargetRowIds = null;
     this.log('⏹ 正在停止：通知插件停止并关闭轮换池打开的浏览器…', 'warn');
     const slots = [...this.slots.values()];
     for (const s of slots) {
@@ -752,23 +2227,95 @@ export class FlowPoolManager {
 
   // ───────────────────────────── 行状态
 
-  private dispatchable() {
-    return this.data.rows.filter((r) => r.status === 'pending' && !!r.imagePath && !!r.prompt && !!r.groupName);
+  /** 获取当前所有正在任意浏览器中执行或正在落盘保存的行 ID 集合，严防自动重试行被重复分配 */
+  private getInFlightRowIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const s of this.slots.values()) {
+      for (const id of s.chunkRowIds) ids.add(id);
+      for (const id of s.finalizing.keys()) ids.add(id);
+    }
+    return ids;
+  }
+
+  /** 判断某一行是否已在该账号上测试失败过（上传失败或生成失败均需换不同账号重试） */
+  private isRowBlockedForAccount(r: FlowRow, accountId: number): boolean {
+    const uploadFailed = Array.isArray(r.uploadFailedAccountIds) && r.uploadFailedAccountIds.includes(accountId);
+    const genFailed = Array.isArray(r.failedAccountIds) && r.failedAccountIds.includes(accountId);
+    if (!uploadFailed && !genFailed) return false;
+    // 若用户勾选的账号池里还有其他未测过该行的账号，严格禁止重复分配给已失败过的同一账号
+    const poolIds = this.settings.accountIds || [];
+    const hasUntestedInPool = poolIds.some(
+      (id) => !r.uploadFailedAccountIds?.includes(id) && !r.failedAccountIds?.includes(id),
+    );
+    if (hasUntestedInPool) return true;
+    // 若勾选的账号总数较少（如不足 5 个）且池内所有账号都已测过一轮，则至少避免连续分配给刚失败的同一个账号
+    if (poolIds.length > 1) {
+      const lastUp = r.uploadFailedAccountIds?.[r.uploadFailedAccountIds.length - 1];
+      const lastGen = r.failedAccountIds?.[r.failedAccountIds.length - 1];
+      if (lastUp === accountId || lastGen === accountId) return true;
+    }
+    return false;
+  }
+
+  private dispatchable(forAccountId?: number) {
+    const inFlight = this.getInFlightRowIds();
+    return this.data.rows.filter((r) => {
+      if (r.status !== 'pending' || !r.imagePath || !r.prompt || !r.groupName) return false;
+      if (this.activeTargetRowIds && !this.activeTargetRowIds.has(r.id)) return false;
+      if (inFlight.has(r.id)) return false;
+      if (forAccountId != null && this.isRowBlockedForAccount(r, forAccountId)) return false;
+      return true;
+    });
   }
 
   private rowById(id: string) {
     return this.data.rows.find((r) => r.id === id);
   }
 
-  private failRow(row: FlowRow, reason: string, countAttempt = true) {
-    if (countAttempt) row.attempts = (row.attempts || 0) + 1;
-    row.message = reason;
+  /** 生成失败：记录失败账号并换其他账号重新生成，最低重试 3 次才标记为 failed */
+  private failRow(row: FlowRow, reason: string, countAttempt = true, failedAccountId?: number) {
+    if (countAttempt) {
+      row.attempts = (row.attempts || 0) + 1;
+      if (failedAccountId != null) {
+        if (!Array.isArray(row.failedAccountIds)) row.failedAccountIds = [];
+        if (!row.failedAccountIds.includes(failedAccountId)) {
+          row.failedAccountIds.push(failedAccountId);
+        }
+      }
+    }
     row.updatedAt = now();
-    if (countAttempt && (row.attempts || 0) > this.settings.maxRetries) {
+    const minRetries = Math.max(3, this.settings.maxRetries || 3);
+    if (countAttempt && (row.attempts || 0) > minRetries) {
       row.status = 'failed';
+      row.message = `${reason}（已换号重试 ${minRetries} 次仍失败）`;
     } else {
       row.status = 'pending';
       row.accountId = undefined;
+      row.accountEmail = undefined;
+      row.message = countAttempt
+        ? `${reason}（第 ${row.attempts} 次失败，正换账号重试 ${row.attempts}/${minRetries}）`
+        : reason;
+    }
+  }
+
+  /** 图片上传失败/被拒：保持原图换不同账号重试，必须在 5 个不同账号测试均失败后才标记为上传失败 */
+  private failUploadRow(row: FlowRow, accountId: number, reason: string) {
+    if (!Array.isArray(row.uploadFailedAccountIds)) row.uploadFailedAccountIds = [];
+    if (accountId != null && !row.uploadFailedAccountIds.includes(accountId)) {
+      row.uploadFailedAccountIds.push(accountId);
+    }
+    row.uploadAttempts = Math.max((row.uploadAttempts || 0) + 1, row.uploadFailedAccountIds.length);
+    row.updatedAt = now();
+    const requiredAccounts = 5;
+    const testedCount = Math.max(row.uploadFailedAccountIds.length, row.uploadAttempts || 0);
+    if (testedCount >= requiredAccounts) {
+      row.status = 'failed';
+      row.message = `${reason}（已用原图在 ${testedCount} 个不同账号测试均失败）`;
+    } else {
+      row.status = 'pending';
+      row.accountId = undefined;
+      row.accountEmail = undefined;
+      row.message = `图片上传失败/被拒（已用原图测 ${testedCount}/${requiredAccounts} 个不同账号，正换号重试）`;
     }
   }
 
@@ -808,9 +2355,9 @@ export class FlowPoolManager {
     let runningReleased = 0;
     for (const id of slot.chunkRowIds) {
       const r = this.rowById(id);
-      if (r && (r.status === 'assigned' || r.status === 'running')) {
+      if (r && (r.status === 'assigned' || r.status === 'running') && !slot.finalizing.has(r.id)) {
         if (r.status === 'running') runningReleased++;
-        this.failRow(r, reason, countAttempt);
+        this.failRow(r, reason, countAttempt, countAttempt ? slot.accountId : undefined);
       }
     }
     if (runningReleased > 0) {
@@ -920,10 +2467,21 @@ export class FlowPoolManager {
     const other = [...this.clientAccount.entries()].find(([cid, aid]) => aid === accountId && this.server.clients.has(cid));
     slot.clientId = other ? other[0] : undefined;
     if (!slot.clientId && (slot.phase === 'running' || slot.phase === 'uploading')) {
-      this.log(`⚠️ ${slot.email} 插件连接断开（页面正在刷新或被关闭），未完成的任务将在重连后继续`, 'warn');
-      this.releaseChunk(slot, '页面刷新重连中，已退回队列', false, true);
-      slot.phase = 'waiting_plugin';
-      slot.busy = false;
+      const lostChunkId = slot.chunkId;
+      this.log(`⚠️ ${slot.email} 插件连接暂时断开，等待 5 秒确认是否自动重连…`, 'warn');
+      setTimeout(() => {
+        const curSlot = this.slots.get(accountId);
+        if (!curSlot || curSlot.clientId || curSlot.chunkId !== lostChunkId) return;
+        if (curSlot.phase === 'running' || curSlot.phase === 'uploading') {
+          const wasRunning = curSlot.phase === 'running';
+          this.log(`⚠️ ${curSlot.email} 插件连接断开超过 5 秒（页面刷新或被关闭），未完成的任务退回队列`, 'warn');
+          this.releaseChunk(curSlot, '页面刷新重连中，已退回队列', false, true);
+          curSlot.phase = 'waiting_plugin';
+          // 仅在 running 阶段手动重置 busy；uploading 阶段由正在执行的 advance() finally 块统一复位，防止并发重入导致图与任务错位
+          if (wasRunning) curSlot.busy = false;
+          this.emit();
+        }
+      }, 5000);
     }
     this.emit();
   }
@@ -967,28 +2525,35 @@ export class FlowPoolManager {
       const isPtsErr = (m: any) => /积分不足|点数不足|點數不足|生成按钮尚未就绪/.test(String(m || ''));
       const batchExhausted = results.some((r) => r.status !== 'success' && isPtsErr(r.message));
       let returnedCount = 0;
+      const resultMap = new Map<string, any>();
       for (const r of results) {
         const rowId = slot.chunkRowIds[Number(r.row)];
         const row = rowId ? this.rowById(rowId) : undefined;
-        if (!row || row.status !== 'running' || slot.finalizing.has(row.id)) continue;
+        if (!row) continue;
+        resultMap.set(row.id, r);
+        if (row.status !== 'running' || slot.finalizing.has(row.id)) continue;
         if (r.status === 'success') this.startFinalize(slot, row, String(r.download_path || ''));
-        else if (batchExhausted && (isPtsErr(r.message) || !r.message || r.message === '未完成')) {
-          returnedCount++;
-          slot.returnedCount++;
-          this.failRow(row, '账号积分不足，已退回队列换下一个账号', false);
-        } else {
-          slot.chunkFail++;
-          slot.failCount++;
-          const cleanReason = String(r.message || '未完成').replace(/^(提交失败:\s*|未提交生成：\s*)/, '');
-          this.addSlotFailReason(slot, `${row.groupName}：${cleanReason}`);
-          this.failRow(row, `生成失败：${cleanReason}`);
-        }
       }
+      // 先等待所有成功视频落盘保存完成，再统一处理失败/退回并清空 chunkRowIds，杜绝等待期间被其他浏览器重复分配
       await Promise.all([...slot.finalizing.values()]);
-      // 插件没有汇报到的行
       for (const id of slot.chunkRowIds) {
         const row = this.rowById(id);
-        if (row && row.status === 'running') {
+        if (!row || row.status !== 'running') continue;
+        const r = resultMap.get(id);
+        if (r) {
+          if (batchExhausted && (isPtsErr(r.message) || !r.message || r.message === '未完成')) {
+            returnedCount++;
+            slot.returnedCount++;
+            this.failRow(row, '账号积分不足，已退回队列换下一个账号', false);
+          } else {
+            slot.chunkFail++;
+            slot.failCount++;
+            const cleanReason = String(r.message || '未完成').replace(/^(提交失败:\s*|未提交生成：\s*)/, '');
+            this.addSlotFailReason(slot, `${row.groupName}：${cleanReason}`);
+            this.failRow(row, `生成失败：${cleanReason}`, true, slot.accountId);
+          }
+        } else {
+          // 插件没有汇报到的行
           if (batchExhausted) {
             returnedCount++;
             slot.returnedCount++;
@@ -997,7 +2562,7 @@ export class FlowPoolManager {
             slot.chunkFail++;
             slot.failCount++;
             this.addSlotFailReason(slot, `${row.groupName}：插件未汇报结果`);
-            this.failRow(row, '生成失败：插件未汇报结果');
+            this.failRow(row, '生成失败：插件未汇报结果', true, slot.accountId);
           }
         }
       }
@@ -1042,9 +2607,10 @@ export class FlowPoolManager {
     if (row.status !== 'running') return;
     row.message = '下载完成，正在保存视频…';
     const rel = downloadPath || `HedraFlow/${groupFolderName(row.groupName)}/${outputFileName(row.groupName)}`;
+    const targetOutDir = this.getEffectiveOutputDir(true);
     let src: string | null = null;
     for (let i = 0; i < 45 && !src; i++) {
-      const dirs = getProfileDownloadDirs(slot.profileRoot, this.settings.outputDir);
+      const dirs = getProfileDownloadDirs(slot.profileRoot, targetOutDir);
       src = locateDownloaded(dirs, rel);
       if (!src) await new Promise((r) => setTimeout(r, 2000));
     }
@@ -1052,7 +2618,7 @@ export class FlowPoolManager {
       slot.chunkFail++;
       slot.failCount++;
       this.addSlotFailReason(slot, `${row.groupName}：下载目录未找到视频`);
-      this.failRow(row, `插件报告成功，但在下载目录里没找到视频：${join(slot.downloadDir, rel)}`);
+      this.failRow(row, `插件报告成功，但在下载目录里没找到视频：${join(slot.downloadDir, rel)}`, true, slot.accountId);
       this.log(`⚠️ ${row.groupName} 下载文件没找到（${slot.downloadDir}）`, 'warn');
       this.syncSlotProgress(slot);
       this.save();
@@ -1061,12 +2627,16 @@ export class FlowPoolManager {
     }
     try {
       const keepOld = !!row.forceRegenerate && row.replaceOld === false;
-      const dst = moveToOutput(src, this.settings.outputDir, row.groupName, keepOld ? 'keep' : 'replace');
+      const dst = moveToOutput(src, targetOutDir, row.groupName, keepOld ? 'keep' : 'replace');
       row.status = 'done';
       row.outputPath = dst;
       row.message = '';
+      row.uploadAttempts = 0;
+      row.uploadFailedAccountIds = [];
+      row.failedAccountIds = [];
       row.updatedAt = now();
       if (row.forceRegenerate) row.regenCount = (row.regenCount || 0) + 1;
+      if (row.forceRegenerate || row.reviewStatus === 'reject') row.reviewStatus = undefined;
       row.forceRegenerate = false;
       slot.chunkSuccess++;
       slot.doneCount++;
@@ -1092,7 +2662,7 @@ export class FlowPoolManager {
       slot.chunkFail++;
       slot.failCount++;
       this.addSlotFailReason(slot, `${row.groupName}：移动视频失败（${e?.message || e}）`);
-      this.failRow(row, `移动视频失败：${e?.message || e}`);
+      this.failRow(row, `移动视频失败：${e?.message || e}`, true, slot.accountId);
       this.syncSlotProgress(slot);
     }
     this.save();
@@ -1101,6 +2671,10 @@ export class FlowPoolManager {
 
   private async onAlarm(c: FlowPluginClient, message: string, msg?: any) {
     const slot = this.slotOfClient(c);
+    // 如果不是轮换池打开的 slot（例如用户点击「🌐 仅打开」手动查看的浏览器），且不是用户主动点击标记按钮，不自动关闭浏览器
+    if (!slot && !msg?.manual_mark) {
+      return;
+    }
     let accountId = slot?.accountId;
     let email = slot?.email || c.email || String(msg?.email || '').trim().toLowerCase();
     if (accountId == null && email) {
@@ -1147,6 +2721,96 @@ export class FlowPoolManager {
   }
 
   // ───────────────────────────── 浏览器启动 / 关闭
+
+  /**
+   * 单纯打开指定账号的浏览器（纯查看模式）：
+   * - 直接打开该账号上次的 Flow 项目页面（若有）
+   * - 绝不加入轮换池 slots、绝不触发「清空 Flow 项目 (clear_project_media)」、绝不自动上传/生成或自动关闭浏览器
+   */
+  async openAccountManualOnly(payload: {
+    accountId?: number;
+    email?: string;
+  }): Promise<{ ok: boolean; email: string; alreadyOpen?: boolean; message: string }> {
+    const all = await db.Account.getAllAccounts().catch(() => [] as any[]);
+    let acc: any = null;
+    if (payload?.accountId != null) {
+      acc = all.find((a: any) => Number(a.id) === Number(payload.accountId));
+    }
+    if (!acc && payload?.email) {
+      const targetEmail = String(payload.email).trim().toLowerCase();
+      acc = all.find((a: any) => String(a.email || '').trim().toLowerCase() === targetEmail);
+    }
+    if (!acc || !acc.email) {
+      throw new Error(`未在账号库中找到对应账号（${payload?.email || payload?.accountId || ''}）`);
+    }
+
+    const accountId = Number(acc.id);
+    const email = String(acc.email).trim();
+    const profileRoot = getStableProfilePath(email);
+    if (!existsSync(join(profileRoot, 'Default', 'Preferences'))) {
+      throw new Error(`账号 ${email} 尚未创建本地浏览器配置，请先在账号管理中登录一次`);
+    }
+
+    // 如果该账号碰巧正在轮换池 slot 中但尚未进入生成阶段，立即从轮换池脱离，严防触发 clearBeforeBatch 删除项目内容
+    const activeSlot = this.slots.get(accountId);
+    if (activeSlot && activeSlot.phase !== 'running' && activeSlot.phase !== 'uploading') {
+      if (activeSlot.clientId) {
+        this.server.notify(activeSlot.clientId, 'stop_tasks', {});
+      }
+      this.releaseChunk(activeSlot, '已转为手动单纯查看模式', false);
+      for (const [cid, aid] of [...this.clientAccount.entries()]) {
+        if (aid === accountId) this.clientAccount.delete(cid);
+      }
+      this.slots.delete(accountId);
+      this.accountStates[accountId] = { state: 'skipped', message: '已手动打开查看（脱离自动轮换）' };
+      this.emit();
+    }
+
+    const existingPid = singletonPid(profileRoot);
+    if (existingPid) {
+      if (process.platform === 'darwin') {
+        await execText('/usr/bin/osascript', [
+          '-e',
+          `tell application "System Events" to set frontmost of (every process whose unix id is ${existingPid}) to true`,
+        ]).catch(() => {});
+      }
+      const msg = `账号 ${email} 的浏览器已在运行，已为您切到前台（纯查看模式，不执行任何删除或生成操作）`;
+      this.log(`👀 ${msg}`);
+      return { ok: true, email, alreadyOpen: true, message: msg };
+    }
+
+    const settings = await db.Settings.getSettings().catch(() => null as any);
+    const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
+    if (!chrome) throw new Error('没有找到 Chrome，请在「设置」里配置浏览器路径');
+
+    const rec = this.record(accountId);
+    const url = toChineseFlowUrl(rec.lastProjectUrl);
+    const port = await getPort();
+    const autoPopups = Boolean(this.settings.autoDismissPopups);
+    ensureSilentDownloadPrefs(profileRoot, autoPopups);
+
+    const pid = await launchChromeWithExtensions(chrome, profileRoot, url, 'Default', port, undefined, {
+      background: false,
+      extraArgs: ['--lang=zh-CN'],
+    });
+    if (!pid) {
+      throw new Error(`启动账号 ${email} 的浏览器失败`);
+    }
+
+    try { taskManager.registerExternalBrowser(acc, pid); } catch { }
+    try { emailToPidMap.set(email, pid); } catch { }
+    try { await db.Account.updateAccount(accountId, { lastOpenedTimestamp: Date.now() } as any); } catch { }
+    if (settings?.enableNoteWidget !== false) {
+      import('@main/helpers/noteWidgetManager').then((m) => m.createNoteWidget(pid, { email }, { noFocus: false })).catch(() => { });
+    }
+    if (this.settings.showSwitcher !== false) {
+      import('@main/helpers/browserSwitcherManager').then((m) => m.openBrowserSwitcher()).catch(() => { });
+    }
+
+    const msg = `已单纯打开 ${email}（进入上次 Flow 项目页，不执行任何自动操作、不会清空或删除任何内容）`;
+    this.log(`👀 ${msg}`, 'success');
+    return { ok: true, email, alreadyOpen: false, message: msg };
+  }
 
   private async launchAccount(accountId: number): Promise<boolean> {
     const recCheck = this.record(accountId);
@@ -1254,8 +2918,9 @@ export class FlowPoolManager {
   private async closeSlot(slot: Slot, state: FlowAccountRunState, message?: string) {
     if (!this.slots.has(slot.accountId)) return;
     const pid = slot.pid;
-    // 关闭浏览器前，先确保所有正在落盘或正在下载中的视频文件全部完成（仅在非手动停止且浏览器存活时执行）
-    if (this.running && slot.worked && pid && isPidAlive(pid)) {
+    const actuallyWorked = slot.worked && slot.assignedTotal > 0;
+    // 关闭浏览器前，先确保所有正在落盘或正在下载中的视频文件全部完成（仅在真正提交过任务、非手动停止且浏览器存活时执行）
+    if (this.running && actuallyWorked && pid && isPidAlive(pid)) {
       if (slot.finalizing.size > 0) {
         slot.phase = 'probing';
         slot.message = '⏳ 正在等待视频保存完成后再关闭浏览器…';
@@ -1270,7 +2935,7 @@ export class FlowPoolManager {
             activeCount = Number(dlRes?.data?.count) || 0;
           } catch { }
         }
-        const dirs = getProfileDownloadDirs(slot.profileRoot, this.settings.outputDir);
+        const dirs = getProfileDownloadDirs(slot.profileRoot, this.getEffectiveOutputDir(false));
         const hasCr = hasActiveCrdownload(dirs);
         if (activeCount <= 0 && !hasCr && slot.finalizing.size === 0) break;
         if (waitIdx === 0) {
@@ -1285,8 +2950,8 @@ export class FlowPoolManager {
         }
       }
     }
-    // 关闭浏览器前，再读取一次最终剩余积分（仅在已工作过且插件连接存活、非手动停止时执行）
-    if (this.running && slot.worked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
+    // 关闭浏览器前，再读取一次最终剩余积分（仅在真正提交过任务且插件连接存活、非手动停止时执行）
+    if (this.running && actuallyWorked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
       slot.phase = 'probing';
       slot.message = '关闭前读取最终剩余积分…';
       this.emit();
@@ -1309,21 +2974,11 @@ export class FlowPoolManager {
       }
     }
     slot.phase = 'closing';
-    this.emit();
-    if (pid && isPidAlive(pid)) {
-      try {
-        await Promise.race([closeChromeProcess(pid), new Promise((r) => setTimeout(r, 20000))]);
-      } catch { }
-      if (isPidAlive(pid)) {
-        try { process.kill(pid, 'SIGTERM'); } catch { }
-      }
-    }
-    try { taskManager.unregisterExternalBrowser(slot.accountId, pid); } catch { }
-    try { if (emailToPidMap.get(slot.email) === pid) emailToPidMap.delete(slot.email); } catch { }
+    // 先释放槽位并立即唤醒下一个账号浏览器启动，避免等待旧 Chrome 进程退出期间卡住无新浏览器打开
     for (const [cid, aid] of [...this.clientAccount.entries()]) if (aid === slot.accountId) this.clientAccount.delete(cid);
     this.slots.delete(slot.accountId);
     const rec = this.record(slot.accountId);
-    if (slot.worked) rec.lastUsedAt = now();
+    if (actuallyWorked) rec.lastUsedAt = now();
     const finalPts = slot.points ?? rec.lastPoints ?? null;
     const parts: string[] = [];
     if (message) parts.push(message);
@@ -1350,6 +3005,20 @@ export class FlowPoolManager {
     };
     this.save();
     this.emit();
+    if (this.running && !this.paused && !this.alert) {
+      this.lastBatchLaunchAt = 0;
+      void this.maybeLaunch();
+    }
+    if (pid && isPidAlive(pid)) {
+      try {
+        await Promise.race([closeChromeProcess(pid), new Promise((r) => setTimeout(r, 20000))]);
+      } catch { }
+      if (isPidAlive(pid)) {
+        try { process.kill(pid, 'SIGTERM'); } catch { }
+      }
+    }
+    try { taskManager.unregisterExternalBrowser(slot.accountId, pid); } catch { }
+    try { if (emailToPidMap.get(slot.email) === pid) emailToPidMap.delete(slot.email); } catch { }
   }
 
   // ───────────────────────────── 主循环
@@ -1485,16 +3154,31 @@ export class FlowPoolManager {
       return;
     }
 
-    const pending = this.dispatchable();
+    // 若有待生成行的素材路径缺失或文件被移动/替换，自动在已选素材文件夹中重新匹配
+    const missingAssetRows = this.data.rows.filter(
+      (r) => r.status === 'pending' && (!r.imagePath || !existsSync(r.imagePath)),
+    );
+    if (missingAssetRows.length && this.settings.materialDir) {
+      findAssets(missingAssetRows, this.settings.materialDir);
+    }
+
+    const allPending = this.dispatchable();
+    const pending = this.dispatchable(slot.accountId);
     if (!pending.length) {
       if (slot.finalizing.size) {
         slot.phase = 'idle';
         slot.message = '等视频保存完再关闭浏览器…';
         return;
       }
-      slot.phase = 'idle';
-      slot.message = '没有待生成的任务了';
-      if (!this.hasRunningWork()) await this.closeSlot(slot, 'finished', '任务已全部完成');
+      if (!allPending.length) {
+        slot.phase = 'idle';
+        slot.message = '没有待生成的任务了';
+        if (!this.hasRunningWork()) await this.closeSlot(slot, 'finished', '任务已全部完成');
+        return;
+      }
+      // 全局还有待重试任务，但当前账号已测试失败过这些任务，必须换其他账号测试 → 关闭当前浏览器腾出槽位
+      this.log(`🔄 ${slot.email} 剩余 ${allPending.length} 条待重试任务需换其他账号测试，关闭当前浏览器切换新账号`);
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', '剩余重试任务需换其他账号');
       return;
     }
 
@@ -1555,18 +3239,30 @@ export class FlowPoolManager {
       slot.phase = 'probing';
       slot.message = '清空当前项目里的旧内容…';
       this.emit();
+      let clearRemain = 0;
       try {
         const r = await this.server.call(slot.clientId!, 'clear_media', {}, 40_000);
         const d = r?.data || {};
+        clearRemain = Number(d.after ?? 0);
         if (d.before) this.log(`🧹 ${slot.email} 已清空项目旧内容（${d.before} → ${d.after ?? '?'} 个）${r?.success ? '' : '，部分没删掉'}`, r?.success ? 'info' : 'warn');
       } catch (e: any) {
+        clearRemain = 1;
         this.log(`⚠️ ${slot.email} 清空项目失败：${e?.message || e}（继续生成）`, 'warn');
       }
       if (!this.slots.has(slot.accountId) || !this.running) return;
+      // 如果本浏览器已经跑过上一批任务，且旧项目里的媒体未能清空，自动新建一个干净项目，防止上一批的旧图与下一批任务串图
+      if (slot.worked && clearRemain > 0 && slot.newProjectTries < 3) {
+        this.log(`🗂 ${slot.email} 上一批旧素材未能清空（剩 ${clearRemain} 个），自动新建干净项目隔离批次…`);
+        rec.lastProjectUrl = undefined;
+        rec.projectGenerated = 0;
+        this.save();
+        await this.ensureProject(slot);
+        return;
+      }
     }
 
-    // 5) 领取任务
-    const chunk = this.dispatchable().slice(0, want);
+    // 5) 领取任务（严格按当前账号过滤已失败行，并排除任何正在其他槽位运行的行，杜绝自动重试时重复分配）
+    const chunk = this.dispatchable(slot.accountId).slice(0, want);
     if (!chunk.length) {
       slot.phase = 'idle';
       return;
@@ -1577,13 +3273,18 @@ export class FlowPoolManager {
     slot.chunkPaths = {};
     slot.chunkSuccess = 0;
     slot.chunkFail = 0;
-    slot.worked = true;
     for (const r of chunk) {
       r.status = 'assigned';
       r.accountId = slot.accountId;
       r.accountEmail = slot.email;
-      r.message = `已分配给 ${slot.email}`;
-      // 上传短名字副本（HFxxxxxxxx.jpg），避免 Flow 资源面板把长名字截断后选不上
+      const upTry = (r.uploadAttempts || 0) + 1;
+      r.message = (r.uploadAttempts || 0) > 0
+        ? `📤 正在用 ${slot.email} 测试上传原图（第 ${upTry}/5 个账号）…`
+        : `📤 正在用 ${slot.email} 上传图片到 Flow…`;
+      if ((!r.imagePath || !existsSync(r.imagePath)) && this.settings.materialDir) {
+        findAssets([r], this.settings.materialDir);
+      }
+      // 上传短名字副本（HF005_xxxxxx.jpg），避免 Flow 资源面板把长名字截断后选不上，且同一张图名字固定不变
       if (r.flippedPath && existsSync(r.flippedPath)) slot.chunkPaths[r.id] = r.flippedPath;
       else {
         try { slot.chunkPaths[r.id] = makeUploadCopy(r.imagePath!, getFlowPoolDir()); } catch { slot.chunkPaths[r.id] = r.imagePath!; }
@@ -1616,25 +3317,21 @@ export class FlowPoolManager {
     }
     const okRows = chunk.filter((r) => !failedRows.includes(r));
     for (const r of failedRows) {
-      r.status = 'failed';
-      r.attempts = (r.attempts || 0) + 1;
-      r.message = this.settings.autoFlipOnReject
-        ? '图片上传被拒（已自动水平翻转重传，仍然失败）'
-        : '图片上传被拒（默认不自动翻转，可点「翻转重跑」手动翻转后再试）';
+      const rejectMsg = this.settings.autoFlipOnReject
+        ? '图片上传被拒/超时（已自动水平翻转重传，仍然失败）'
+        : '图片上传被拒/超时（可点「翻转」手动翻转后再试）';
+      this.failUploadRow(r, slot.accountId, rejectMsg);
       slot.chunkFail++;
       slot.failCount++;
-      // 图片上传阶段被拒并未消耗账号积分，不计入 assignedTotal 额度（除非连续失败过多防死循环），让该号可继续领下一张图
-      if (slot.failCount >= Math.max(8, cap * 2)) {
-        slot.assignedTotal++;
-      }
-      this.addSlotFailReason(slot, `${r.groupName}：图片上传被拒`);
+      this.addSlotFailReason(slot, `${r.groupName}：图片上传被拒/超时`);
     }
     slot.chunkRowIds = okRows.map((r) => r.id);
     if (!okRows.length) {
       slot.chunkId = undefined;
-      slot.phase = 'idle';
       this.syncSlotProgress(slot);
       this.save();
+      this.log(`⏭ ${slot.email} 本批图片全部上传失败/超时，关闭当前浏览器并换下一个账号（防止残留图片与后续任务串图）`, 'warn');
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'error', '本批图片上传未成功，已关闭换号');
       return;
     }
 
@@ -1682,6 +3379,7 @@ export class FlowPoolManager {
       await this.failAccount(slot, `插件拒绝任务：${err}`);
       return;
     }
+    slot.worked = true;
     slot.assignedTotal += okRows.length;
     for (const r of okRows) {
       r.status = 'running';
@@ -1941,62 +3639,102 @@ export class FlowPoolManager {
   }
 
   private async maybeLaunch() {
+    if (this.launching) return;
     if (!this.running || this.paused || this.alert) return;
-    this.refreshCooldownAccounts();
-    const s = this.settings;
-    const pendingCount = this.dispatchable().length;
-    if (!pendingCount) return;
-    const active = this.slots.size;
-    const capacity = Math.max(0, Math.min(10, s.maxConcurrent) - active);
-    if (!capacity) return;
-    if ([...this.slots.values()].some((x) => x.phase === 'launching')) return;
-    if (this.lastBatchLaunchAt && now() - this.lastBatchLaunchAt < Math.max(5, s.batchIntervalSec) * 1000) return;
+    this.launching = true;
+    try {
+      this.refreshCooldownAccounts();
+      const s = this.settings;
+      const pendingRows = this.dispatchable();
+      const pendingCount = pendingRows.length;
+      if (!pendingCount) return;
+      const activeSlots = [...this.slots.values()].filter((x) => x.phase !== 'closing');
+      const active = activeSlots.length;
+      const capacity = Math.max(0, Math.min(10, s.maxConcurrent) - active);
+      if (!capacity) return;
+      if (activeSlots.some((x) => x.phase === 'launching')) return;
 
-    // 已开但还没领到任务的浏览器，也算能分担一批
-    const idleSlots = [...this.slots.values()].filter((x) => !x.chunkRowIds.length).length;
-    const needed = Math.ceil(pendingCount / Math.max(1, s.maxPerChunk)) - idleSlots;
-    const want = Math.min(Math.max(1, s.batchSize), capacity, needed);
-    if (want <= 0) return;
-
-    const rawQueue = s.accountIds.filter((id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id));
-    if (!rawQueue.length) return;
-    // 如果上一轮/刚才已经轮换到了某个账号，接着上次的位置往后选，到底部后再折返开头
-    let queue = rawQueue;
-    if (this.lastLaunchedAccountId) {
-      const lastIdxInAll = s.accountIds.indexOf(this.lastLaunchedAccountId);
-      if (lastIdxInAll >= 0) {
-        const afterIds = new Set(s.accountIds.slice(lastIdxInAll + 1));
-        const after = rawQueue.filter((id) => afterIds.has(id));
-        const before = rawQueue.filter((id) => !afterIds.has(id));
-        queue = [...after, ...before];
+      // 已开但还没领到任务的浏览器：仅当该浏览器能执行当前待生成任务时，才算能分担一批
+      const idleSlots = activeSlots.filter(
+        (x) => !x.chunkRowIds.length && this.dispatchable(x.accountId).length > 0,
+      ).length;
+      const hasRetryWaitingForNewAccount =
+        idleSlots === 0 && pendingRows.some((r) => (r.uploadAttempts || 0) > 0 || (r.attempts || 0) > 0);
+      // 当场上没有任何运行中浏览器（active === 0），或有重试任务正等待换新号且当前无可用空闲浏览器时，不等待 batchIntervalSec，立即开启新浏览器！
+      if (
+        active > 0 &&
+        !hasRetryWaitingForNewAccount &&
+        this.lastBatchLaunchAt &&
+        now() - this.lastBatchLaunchAt < Math.max(5, s.batchIntervalSec) * 1000
+      ) {
+        return;
       }
-    }
-    this.lastBatchLaunchAt = now();
-    let launched = 0;
-    for (const id of queue) {
-      if (launched >= want || !this.running) break;
-      try {
-        if (await this.launchAccount(id)) {
-          this.lastLaunchedAccountId = id;
-          this.data.settings.lastLaunchedAccountId = id;
-          this.save();
-          launched++;
+
+      const needed = Math.ceil(pendingCount / Math.max(1, s.maxPerChunk)) - idleSlots;
+      const want = Math.min(Math.max(1, s.batchSize), capacity, needed);
+      if (want <= 0) return;
+
+      const rawQueue = s.accountIds.filter(
+        (id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id) && this.dispatchable(id).length > 0,
+      );
+      if (!rawQueue.length) return;
+      // 如果上一轮/刚才已经轮换到了某个账号，接着上次的位置往后选，到底部后再折返开头
+      let queue = rawQueue;
+      if (this.lastLaunchedAccountId) {
+        const lastIdxInAll = s.accountIds.indexOf(this.lastLaunchedAccountId);
+        if (lastIdxInAll >= 0) {
+          const afterIds = new Set(s.accountIds.slice(lastIdxInAll + 1));
+          const after = rawQueue.filter((id) => afterIds.has(id));
+          const before = rawQueue.filter((id) => !afterIds.has(id));
+          queue = [...after, ...before];
         }
-      } catch (e: any) {
-        this.log(`❌ 启动账号 #${id} 失败：${e?.message || e}`, 'error');
       }
+      this.lastBatchLaunchAt = now();
+      let launched = 0;
+      for (const id of queue) {
+        if (launched >= want || !this.running) break;
+        try {
+          if (await this.launchAccount(id)) {
+            this.lastLaunchedAccountId = id;
+            this.data.settings.lastLaunchedAccountId = id;
+            const launchedSlot = this.slots.get(id);
+            if (launchedSlot) {
+              // 让等待换号重试的行立刻在表格中显示已启动的新账号，不再看起来像卡住
+              const waitingRetry = this.dispatchable(id).slice(0, Math.max(1, s.maxPerChunk));
+              for (const r of waitingRetry) {
+                if ((r.uploadAttempts || 0) > 0) {
+                  r.message = `图片上传失败/被拒（已测 ${r.uploadAttempts}/5 个号，已启动新浏览器 ${launchedSlot.email} 准备第 ${(r.uploadAttempts || 0) + 1}/5 次测试…）`;
+                } else if ((r.attempts || 0) > 0) {
+                  const minRetries = Math.max(3, s.maxRetries || 3);
+                  r.message = `第 ${r.attempts}/${minRetries} 次重试：已启动新浏览器 ${launchedSlot.email} 准备生成…`;
+                }
+              }
+            }
+            this.save();
+            this.emit();
+            launched++;
+          }
+        } catch (e: any) {
+          this.log(`❌ 启动账号 #${id} 失败：${e?.message || e}`, 'error');
+        }
+      }
+      if (launched) this.log(`🚀 本批启动 ${launched} 个浏览器（运行中 ${this.slots.size}/${Math.min(10, s.maxConcurrent)}）`);
+    } finally {
+      this.launching = false;
     }
-    if (launched) this.log(`🚀 本批启动 ${launched} 个浏览器（运行中 ${this.slots.size}/${Math.min(10, s.maxConcurrent)}）`);
   }
 
   private maybeFinish() {
     if (!this.running || this.slots.size) return;
     const pending = this.dispatchable().length;
-    const queue = this.settings.accountIds.filter((id) => this.accountStates[id]?.state === 'queued');
+    const queue = this.settings.accountIds.filter(
+      (id) => this.accountStates[id]?.state === 'queued' && this.dispatchable(id).length > 0,
+    );
     if (pending && queue.length) return;
     if (pending && this.paused) return;
     this.running = false;
     this.paused = false;
+    this.activeTargetRowIds = null;
     if (this.tickTimer) clearInterval(this.tickTimer);
     this.tickTimer = null;
     this.server.stop();

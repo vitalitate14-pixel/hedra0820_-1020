@@ -11,6 +11,8 @@ import type { FlowAccountRecord, FlowPoolSettings, FlowRow } from './types';
 export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   materialDir: '',
   outputDir: '',
+  outputBatchMode: 'date_batch',
+  currentBatchSubdir: '',
   clearBeforeBatch: true,
   previewRate: 3,
   previewSize: 'large',
@@ -27,9 +29,9 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   maxPerChunk: 4,
   fallbackChunk: 4,
   batchSize: 4,
-  maxConcurrent: 6,
+  maxConcurrent: 10,
   batchIntervalSec: 30,
-  maxRetries: 2,
+  maxRetries: 3,
   stuckMinutes: 15,
   alertThreshold: 5,
   exhaustedCooldownHours: 24,
@@ -58,7 +60,7 @@ export interface FlowPoolPersisted {
   defaultsVersion?: number;
 }
 
-const DEFAULTS_VERSION = 3;
+const DEFAULTS_VERSION = 4;
 
 export function getFlowPoolDir() {
   const dir = join(app.getPath('userData'), 'flow-pool');
@@ -85,6 +87,10 @@ export function loadFlowPoolState(): FlowPoolPersisted {
     if ((raw?.defaultsVersion || 0) < 3) {
       // v3：读不到积分时也按 4 条
       settings.fallbackChunk = 4;
+    }
+    if ((raw?.defaultsVersion || 0) < 4 || (settings.maxRetries || 0) < 3) {
+      // v4：生成失败最低重试 3 次
+      settings.maxRetries = Math.max(3, Number(settings.maxRetries) || 3);
     }
     // 自动迁移老的 enabledGroups 到「第一批账号」，并默认准备好「第二批账号」
     if (!Array.isArray(raw?.settings?.accountBatches) || raw.settings.accountBatches.length === 0) {

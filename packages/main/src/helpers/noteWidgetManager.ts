@@ -1428,6 +1428,9 @@ export function createNoteWidget(pid: number, identifier: { email?: string; syst
   const key = identifier.email || `sys:${identifier.systemDir}`;
   if (!key) return;
 
+  // 后台打开的浏览器不弹置顶备注窗（它是 alwaysOnTop 的，会挡住屏幕）；用户切到该浏览器时再手动打开即可
+  if (opts?.noFocus) return;
+
   lastCheckedPid = 0;
 
   if (!unifiedNoteWindow || unifiedNoteWindow.isDestroyed()) {

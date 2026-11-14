@@ -1,4 +1,4 @@
-import { HomeOutlined, SettingOutlined, BookOutlined, VideoCameraOutlined } from '@ant-design/icons';
+import { HomeOutlined, SettingOutlined, BookOutlined, VideoCameraOutlined, MessageOutlined } from '@ant-design/icons';
 import { RouterNameEnum } from '@renderer/enums';
 import { MenuProps } from 'antd';
 
@@ -19,6 +19,11 @@ export default [
     key: RouterNameEnum.FLOW_POOL,
     icon: <VideoCameraOutlined />,
     label: 'Flow 批量',
+  },
+  {
+    key: RouterNameEnum.MUSE_POOL,
+    icon: <MessageOutlined />,
+    label: 'Muse 群控',
   },
   {
     key: RouterNameEnum.SETTINGS,

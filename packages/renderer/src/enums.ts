@@ -4,4 +4,5 @@ export enum RouterNameEnum {
   SYSTEM_PROFILES = 'SYSTEM_PROFILES',
   BOOKMARKS = 'BOOKMARKS',
   FLOW_POOL = 'FLOW_POOL',
+  MUSE_POOL = 'MUSE_POOL',
 }

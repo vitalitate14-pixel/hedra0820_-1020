@@ -25,7 +25,7 @@ function isAccountChooserUrl(url: string): boolean {
   return /accountchooser|signin\/(?:v2\/)?chooser/i.test(url);
 }
 
-async function performGoogleAccountLogin(
+export async function performGoogleAccountLogin(
   page: Page,
   browser: Browser,
   accountInfo: AccountInfo,

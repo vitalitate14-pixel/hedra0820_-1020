@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import { stripOrdTags, isHiddenOrdTag } from '@renderer/utils/tags';
+import { IPC } from '@renderer/IPC';
 import type { AccountMeta } from '@main/helpers/metaStore';
 
 export interface GroupManagerOptions {
@@ -29,8 +30,10 @@ export function useGroupManager(
 
   const writeGroups = useCallback(
     (arr: string[]) => {
+      const clean = (arr || []).filter(tag => tag && !isHiddenOrdTag(tag)).map(String);
       try {
-        localStorage.setItem(storageKey, JSON.stringify(arr));
+        localStorage.setItem(storageKey, JSON.stringify(clean));
+        IPC.send('syncGroups', clean);
       } catch {}
       setGroupsVersion((v) => v + 1);
     },

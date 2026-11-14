@@ -4,11 +4,12 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { runBrowserWindowNative } from './browserWindowNative';
-import { browserProfilePath, filterOwnedBrowserWindows, collapseDedicatedBrowserWindows, parseBrowserProcesses, OwnedWindowRecord } from './browserWindowScope';
-import { getProfilesRoot } from './bookmarksTemplate';
+import { browserProfilePath, filterOwnedBrowserWindows, collapseDedicatedBrowserWindows, parseBrowserProcesses, OwnedWindowRecord, BrowserProcessInfo } from './browserWindowScope';
+import { ensureBaseDataPath, getProfilesRoot } from './bookmarksTemplate';
 const run = promisify(execFile);
 const registryFile = () => path.join(app.getPath('userData'), 'hedra-owned-browser-windows.json');
 let records: OwnedWindowRecord[] | undefined;
+let lastProcessSnapshot: { at: number; list: BrowserProcessInfo[] } | undefined;
 function readRegistry() {
   if (!records) {
     try {
@@ -22,17 +23,39 @@ function saveRegistry() {
   try { fs.writeFileSync(registryFile(), JSON.stringify(readRegistry())); } catch {}
 }
 async function processes() {
-  const { stdout } = await run('ps', ['-axo', 'pid=,lstart=,command='], { timeout: 4000, maxBuffer: 8 * 1024 * 1024 });
-  return parseBrowserProcesses(stdout);
+  try {
+    const { stdout } = await run('ps', ['-axo', 'pid=,lstart=,command='], { timeout: 8000, maxBuffer: 12 * 1024 * 1024 });
+    const parsed = parseBrowserProcesses(stdout);
+    lastProcessSnapshot = { at: Date.now(), list: parsed };
+    return parsed;
+  } catch (err) {
+    // 批量拉起多个浏览器瞬间若 ps 偶发超时，短暂复用最近一次进程快照，防止 Mini 悬浮窗图标整排闪烁消失
+    if (lastProcessSnapshot && Date.now() - lastProcessSnapshot.at < 12000) {
+      return lastProcessSnapshot.list;
+    }
+    throw err;
+  }
 }
 function canonical(directory: string) {
   try { return fs.realpathSync(directory); } catch { return path.resolve(directory); }
 }
+function isDedicatedAccountProfile(profile: string, baseRoot: string, profilesRoot: string): boolean {
+  if (profile.startsWith(profilesRoot + path.sep) && profile !== profilesRoot) return true;
+  for (const sub of ['UserData', 'ChromeProfiles']) {
+    const subRoot = path.join(baseRoot, sub);
+    if (profile.startsWith(subRoot + path.sep) && profile !== subRoot) return true;
+  }
+  if (path.dirname(profile) === baseRoot && !['Profiles', 'UserData', 'ChromeProfiles', 'BookmarksTemplate'].includes(path.basename(profile))) {
+    return true;
+  }
+  return false;
+}
 export async function scopedBrowserWindowList() {
-  const raw = await runBrowserWindowNative();
-  if (raw.error || process.platform !== 'darwin') return raw;
+  if (process.platform !== 'darwin') return runBrowserWindowNative();
   try {
-    const running = await processes();
+    const [raw, running] = await Promise.all([runBrowserWindowNative(), processes()]);
+    if (raw.error) return raw;
+    const baseRoot = canonical(ensureBaseDataPath());
     const root = canonical(getProfilesRoot());
     const privatePids = new Map<number, string>();
     for (const process of running) {
@@ -40,7 +63,7 @@ export async function scopedBrowserWindowList() {
       if (!directory) continue;
       const profile = canonical(directory);
       // Dedicated account profiles created by Hedra. Normal system Chrome roots never qualify.
-      if (profile.startsWith(root + path.sep) && profile !== root) privatePids.set(process.pid, path.basename(profile));
+      if (isDedicatedAccountProfile(profile, baseRoot, root)) privatePids.set(process.pid, path.basename(profile));
     }
     const stamps = new Map(running.map(process => [process.pid, process.started]));
     const current = readRegistry().filter(record => stamps.get(record.pid) === record.started);
@@ -52,7 +75,7 @@ export async function scopedBrowserWindowList() {
     return { ...raw, windows };
   } catch {
     // Fail closed: a failed ownership check must never expose unrelated browser windows.
-    return { trusted: raw.trusted, windows: [], error: '暂时无法确认 Hedra 浏览器归属，请稍后重试。' };
+    return { windows: [], error: '暂时无法确认 Hedra 浏览器归属，请稍后重试。' };
   }
 }
 

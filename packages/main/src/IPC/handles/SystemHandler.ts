@@ -13,7 +13,8 @@ import {
   launchChromeWithExtensions,
   sysDirToPidMap,
 } from '@main/helpers/chromeOperator';
-import { openBrowserSwitcher } from '@main/helpers/browserSwitcherManager';
+import { autoOpenBrowserSwitcher } from '@main/helpers/browserSwitcherManager';
+import { getFocusGuardStatus, pauseFocusGuard } from '@main/helpers/focusGuard';
 import { createNoteWidget, toggleNoteWidget } from '@main/helpers/noteWidgetManager';
 
 import {
@@ -33,6 +34,17 @@ import {
 
 import { getAccountMeta, setAccountMeta, removeAccountMeta } from '@main/helpers/metaStore';
 import { lowDb } from '@main/lowdb';
+import {
+  getMuseInvitePoolState,
+  addMuseInviteCodes,
+  removeMuseInviteCode,
+  updateMuseInviteMaxUses,
+  clearExhaustedMuseInviteCodes,
+  resetMuseAccountRedemptions,
+  removeCollectedMuseInviteCode,
+  clearCollectedMuseInviteCodes,
+  transferCollectedCodesToRedeemPool,
+} from '@main/modules/MuseInviteStore';
 
 const localOpenMap: Record<number, number> = {};
 
@@ -217,6 +229,10 @@ function findExtensionsInSystemProfile(profileRoot: string): SystemProfileExtens
 }
 
 export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
+  // 焦点保安
+  IPC.on('focusGuardStatus', async () => getFocusGuardStatus());
+  IPC.on('focusGuardPause', async (minutes) => pauseFocusGuard(Number(minutes) || 0));
+
   // 基础
   IPC.on('openLink', async (link) => {
     if (/^(https?):\/\//i.test(String(link))) await shell.openExternal(String(link));
@@ -473,7 +489,7 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
           }
         } catch { }
       }
-      if (Object.values(out).some(pid => pid > 0)) openBrowserSwitcher();
+      if (Object.values(out).some(pid => pid > 0)) autoOpenBrowserSwitcher();
       return out;
     } catch (e) {
       console.error(e);
@@ -686,21 +702,65 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   });
 
   // 全局分组同步
+  IPC.on('renameAccountGroup', async (oldName, newName) => {
+    if (typeof oldName !== 'string' || !oldName || typeof newName !== 'string' || !newName.trim() || newName !== newName.trim() || oldName === newName || ['全部', '未分组'].includes(newName)) throw new Error('分组名称无效。');
+    const groups = (lowDb.get('groups').value() as string[]) || [];
+    if (!groups.includes(oldName)) throw new Error('原分组不存在，请刷新后重试。');
+    if (groups.includes(newName)) throw new Error('新分组名称已存在。');
+    const previous = (lowDb.get('accountMeta').value() as Record<string, any>) || {};
+    const next = { ...previous };
+    let count = 0;
+    for (const [key, meta] of Object.entries(previous)) {
+      if (!meta || typeof meta !== 'object') continue;
+      const tags = Array.isArray(meta.tags) ? meta.tags : [];
+      const running = Array.isArray(meta.runningGroups) ? meta.runningGroups : undefined;
+      const times = meta.lastOpenTimeByGroup && typeof meta.lastOpenTimeByGroup === 'object' ? meta.lastOpenTimeByGroup : undefined;
+      if (!tags.includes(oldName) && !running?.includes(oldName) && !(times && Object.prototype.hasOwnProperty.call(times, oldName))) continue;
+      const updated = { ...meta };
+      if (tags.includes(oldName)) { updated.tags = [...new Set(tags.map(tag => tag === oldName ? newName : tag))]; count++; }
+      if (running?.includes(oldName)) updated.runningGroups = [...new Set(running.map(group => group === oldName ? newName : group))];
+      if (times && Object.prototype.hasOwnProperty.call(times, oldName)) {
+        updated.lastOpenTimeByGroup = { ...times, [newName]: times[oldName] };
+        delete updated.lastOpenTimeByGroup[oldName];
+      }
+      next[key] = updated;
+    }
+    lowDb.set('accountMeta', next).set('groups', groups.map(group => group === oldName ? newName : group)).write();
+    void IPC.send('accountMetaChange');
+    void IPC.send('accountDataChange');
+    return { count };
+  });
   IPC.on('syncGroups', async (groups) => {
-    if (Array.isArray(groups)) {
+    if (Array.isArray(groups) && groups.length > 0) {
       lowDb.set('groups', groups).write();
       return true;
     }
     return false;
   });
   IPC.on('getGroups', async () => {
-    return (lowDb.get('groups').value() as string[]) || [];
+    const saved = (lowDb.get('groups').value() as string[]) || [];
+    if (saved.length > 0) return saved;
+    // 兜底：若 lowDb.groups 为空，从 accountMeta 的 tags 中自动提取所有非隐藏分组标签
+    const metaMap = (lowDb.get('accountMeta').value() as Record<string, { tags?: string[] }>) || {};
+    const inferred = new Set<string>();
+    for (const m of Object.values(metaMap)) {
+      for (const t of m?.tags || []) {
+        if (t && typeof t === 'string' && !/^[\s\u200B]*ord:/i.test(t) && !t.startsWith('__ord_')) {
+          inferred.add(t);
+        }
+      }
+    }
+    return [...inferred];
   });
 
   // 全局分组网址同步
   IPC.on('syncGroupUrls', async (map) => {
     if (map && typeof map === 'object') {
-      lowDb.set('groupUrls', map).write();
+      const existing = (lowDb.get('groupUrls').value() as Record<string, string>) || {};
+      if (Object.keys(map).length === 0 && Object.keys(existing).length > 0) {
+        return false;
+      }
+      lowDb.set('groupUrls', { ...existing, ...map }).write();
       IPC.send('widgetLinksChange');
       return true;
     }
@@ -708,16 +768,24 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   });
   IPC.on('syncPresetOpenLinks', async (links) => {
     if (!Array.isArray(links)) return false;
-    lowDb.set('presetOpenLinks', links.filter(link => link && typeof link.name === 'string' && typeof link.url === 'string')).write();
+    const valid = links.filter(link => link && typeof link.name === 'string' && typeof link.url === 'string');
+    const existing = (lowDb.get('presetOpenLinks').value() as any[]) || [];
+    if (valid.length <= 7 && existing.length > valid.length) {
+      return false;
+    }
+    lowDb.set('presetOpenLinks', valid).write();
     IPC.send('widgetLinksChange');
     return true;
+  });
+  IPC.on('getPresetOpenLinks', async () => {
+    return (lowDb.get('presetOpenLinks').value() as any[]) || [];
   });
   IPC.on('getGroupUrls', async () => {
     return (lowDb.get('groupUrls').value() as Record<string, string>) || {};
   });
 
   // 运行：仅创建“稳定目录”，然后把模板写到“已有候选目录”（不新建）
-  IPC.on('runAccountsByIDs', async (ids, type, targetUrl) => {
+  IPC.on('runAccountsByIDs', async (ids, type, targetUrl, runOptions) => {
     try {
       const list = normIds(ids);
       const { db } = await import('@main/db/DBServer');
@@ -744,8 +812,27 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
         writeFileSync(dst, JSON.stringify(tmpl.data, null, 2), 'utf-8');
       }
     } catch { }
-    taskManager.run(ids, type, targetUrl);
+    taskManager.run(ids, type, targetUrl, runOptions);
   });
+
+  // Muse 批量邀请码池管理
+  IPC.on('museInviteGetState', async () => getMuseInvitePoolState());
+  IPC.on('museInviteAddCodes', async (payload) =>
+    addMuseInviteCodes(payload?.rawText || '', payload?.maxUses),
+  );
+  IPC.on('museInviteRemoveCode', async (code) => removeMuseInviteCode(code));
+  IPC.on('museInviteUpdateMaxUses', async (payload) =>
+    updateMuseInviteMaxUses({ code: payload?.code, maxUses: Number(payload?.maxUses) || 30 }),
+  );
+  IPC.on('museInviteClearExhausted', async () => clearExhaustedMuseInviteCodes());
+  IPC.on('museInviteResetAccounts', async (emails) =>
+    resetMuseAccountRedemptions(Array.isArray(emails) ? emails : []),
+  );
+  IPC.on('museInviteRemoveCollected', async (code) => removeCollectedMuseInviteCode(code));
+  IPC.on('museInviteClearCollected', async () => clearCollectedMuseInviteCodes());
+  IPC.on('museInviteTransferCollectedToPool', async (payload) =>
+    transferCollectedCodesToRedeemPool(payload?.maxUses),
+  );
 
   // 打开：taskManager → 延迟校验 → 兜底 spawn
   IPC.on('openBrowsersByIds', async (ids, urlMap) => {
@@ -815,7 +902,7 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       console.error(error);
       return notRegistered;
     }
-    if (canOpen.some(id => localOpenMap[id] && isPidAlive(localOpenMap[id]))) openBrowserSwitcher();
+    if (canOpen.some(id => localOpenMap[id] && isPidAlive(localOpenMap[id]))) autoOpenBrowserSwitcher();
     return notRegistered;
   });
 

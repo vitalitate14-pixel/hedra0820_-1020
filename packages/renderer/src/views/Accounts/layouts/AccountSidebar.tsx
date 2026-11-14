@@ -257,6 +257,20 @@ export default function AccountSidebar({
             <div className="nv-sidebar-section">
                 <div className="nv-sidebar-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <span>分组</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    {onReorderGroups && (
+                        <Dropdown trigger={['click']} menu={{ items: [
+                            { key: 'asc', label: '按名称升序' },
+                            { key: 'desc', label: '按名称降序' },
+                        ], onClick: ({ key }) => {
+                            const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+                            onReorderGroups([...groupList].sort((a, b) => (key === 'desc' ? -1 : 1) * collator.compare(a, b)));
+                        } }}>
+                            <button className="nv-sidebar-title-btn" aria-label="按名称排序分组" title="按名称排序分组">
+                                <Icon icon="mdi:sort-alphabetical-ascending" width={16} />
+                            </button>
+                        </Dropdown>
+                    )}
                     {onManageGroups && (
                         <Tooltip title="管理分组">
                             <button
@@ -267,6 +281,7 @@ export default function AccountSidebar({
                             </button>
                         </Tooltip>
                     )}
+                    </span>
                 </div>
                 <div
                     className={`nv-sidebar-item ${selectedGroup === 'ungrouped' ? 'nv-sidebar-item--active' : ''}`}

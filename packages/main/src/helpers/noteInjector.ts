@@ -858,15 +858,28 @@ export async function injectNoteHelperToContext(context: any, identifier: { emai
     });
 
     // 4. 监听新页面诞生事件，保证手动开启的新 tab 页面一定也能挂载注入初始化脚本并动态追补注入
+    const isSkippableInternalUrl = (u: string) =>
+      !u ||
+      u === 'about:blank' ||
+      u.startsWith('chrome:') ||
+      u.startsWith('chrome-untrusted:') ||
+      u.startsWith('chrome-extension:') ||
+      u.startsWith('devtools:');
+
     context.on('page', (page: any) => {
-      // 尝试在页面初始化阶段注入脚本
-      page.addInitScript(INJECTED_NOTE_SCRIPT).catch(() => {});
+      // 跳过 Chrome 内部 WebUI 弹窗页（如 chrome://sync-confirmation），避免脚本挂载干扰原生对话框
+      try {
+        const initialUrl = String(page.url?.() || '');
+        if (!initialUrl || (!initialUrl.startsWith('chrome:') && !initialUrl.startsWith('chrome-untrusted:') && !initialUrl.startsWith('chrome-extension:') && !initialUrl.startsWith('devtools:'))) {
+          page.addInitScript(INJECTED_NOTE_SCRIPT).catch(() => {});
+        }
+      } catch {}
 
       // 实时动态评估函数注入（用于兜底，防范 Chrome 手动创建新标签页导航时没赶上 page.addInitScript）
       const injectToPage = async () => {
         try {
-          const url = page.url();
-          if (url !== 'about:blank' && !url.startsWith('chrome:') && !url.startsWith('chrome-extension:')) {
+          const url = String(page.url?.() || '');
+          if (!isSkippableInternalUrl(url)) {
             await page.evaluate(INJECTED_NOTE_SCRIPT).catch(() => {});
           }
         } catch {}
@@ -884,7 +897,8 @@ export async function injectNoteHelperToContext(context: any, identifier: { emai
     const pages = context.pages();
     for (const page of pages) {
       try {
-        if (page.url() !== 'about:blank' && !page.url().startsWith('chrome:')) {
+        const u = String(page.url?.() || '');
+        if (!isSkippableInternalUrl(u)) {
           await page.evaluate(INJECTED_NOTE_SCRIPT).catch(() => {});
         }
       } catch {}

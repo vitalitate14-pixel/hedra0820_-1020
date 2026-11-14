@@ -15,6 +15,7 @@ import { initNoteWidgetIPCHandlers } from './helpers/noteWidgetManager';
 import { openBrowserSwitcher } from './helpers/browserSwitcherManager';
 import { optimizeOversizedInlineNoteImages } from './helpers/metaMigration';
 import { registerMediaProtocol, registerMediaSchemePrivileges } from './flowPool/mediaProtocol';
+import { startFocusGuard } from './helpers/focusGuard';
 
 registerMediaSchemePrivileges();
 
@@ -68,6 +69,7 @@ app
     return DBServer.init(path.join(app.getPath('userData'), 'db.sqlite')).then(() => {
       InitIPCHandler(IPC);
       initNoteWidgetIPCHandlers();
+      try { startFocusGuard(); } catch (e) { console.error('[FocusGuard]', e); }
       const migration = optimizeOversizedInlineNoteImages();
       if (migration.optimized > 0) {
         console.log(`[MetaMigration] Optimized ${migration.optimized} inline image(s), saved ${Math.round(migration.savedBytes / 1024)} KB`);

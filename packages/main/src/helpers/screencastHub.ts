@@ -12,6 +12,7 @@ import { request } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { desktopCapturer, powerMonitor, systemPreferences } from 'electron';
+import { dismissChromeSigninModals, isChromeSigninModalUrl } from '../flowPool/cdp';
 
 const run = promisify(execFile);
 
@@ -70,6 +71,16 @@ async function debugPortOf(pid: number): Promise<number | null> {
   } catch {}
   portCache.set(pid, { port, at: Date.now() });
   return port;
+}
+
+/** 读取当前标签页地址，供重启时恢复；读取失败时由调用方决定是否继续。 */
+export async function currentBrowserUrl(pid: number): Promise<string | undefined> {
+  const port = await debugPortOf(pid);
+  if (!port) return undefined;
+  const list = await httpJson(port, '/json/list').catch(() => null);
+  if (!Array.isArray(list)) return undefined;
+  const page = list.find(item => item.type === 'page' && !/^devtools:\/\//i.test(item.url || ''));
+  return typeof page?.url === 'string' && /^(https?:\/\/|chrome:\/\/|about:blank(?:$|[?#]))/i.test(page.url) ? page.url : undefined;
 }
 
 class CdpConnection {
@@ -199,7 +210,22 @@ class PreviewSession {
     if (!this.conn?.open) return;
     const list = await httpJson(this.port, '/json/list').catch(() => null);
     if (!Array.isArray(list)) return;
-    const page = list.find(item => item.type === 'page' && !/^devtools:\/\//i.test(item.url || ''));
+    // 若用户误触「以 XX 的身份继续」弹出了 Chrome 原生云同步模态白框（448×392），自动关闭该内部弹窗并绝不把预览切上去
+    const signinModals = list.filter((item) => item?.id && isChromeSigninModalUrl(item.url));
+    if (signinModals.length > 0) {
+      for (const m of signinModals) {
+        this.conn.send('Target.closeTarget', { targetId: m.id }, undefined, 1500).catch(() => {});
+      }
+      void dismissChromeSigninModals(this.port, 1200).catch(() => {});
+    }
+    const page = list.find(
+      (item) =>
+        item.type === 'page' &&
+        !/^devtools:\/\//i.test(item.url || '') &&
+        !/^chrome-untrusted:\/\//i.test(item.url || '') &&
+        !/^chrome:\/\/[a-z0-9-]+\.top-chrome(\/|$|\?)/i.test(item.url || '') &&
+        !isChromeSigninModalUrl(item.url),
+    );
     if (!page) { this.state = 'error'; this.error = '没有可显示的标签页'; return; }
     this.url = page.url; this.title = page.title;
     const params = this.effectiveParams();

@@ -19,8 +19,9 @@ function PreviewPlayer({ src, rate, size, sound }: { src: string; rate: number; 
   useEffect(applyRate, [rate]);
 
   const maxW = Math.floor(window.innerWidth * 0.85);
-  const maxH = Math.floor(window.innerHeight * 0.85);
-  const defaultH = Math.min(maxH, Math.floor(window.innerHeight * 0.78));
+  // 为弹层内边距和底部文字留出空间，避免贴近窗口边缘时溢出。
+  const maxH = Math.max(100, Math.min(Math.floor(window.innerHeight * 0.78), window.innerHeight - 80));
+  const defaultH = maxH;
   let style: React.CSSProperties;
   if (size === 'original' && nat) {
     // 原始尺寸（按物理像素换算成屏幕上的真实大小），超出屏幕时等比缩小
@@ -94,7 +95,7 @@ export const VideoThumb = React.memo(function VideoThumb({ path, rate, size, mti
       placement="right"
       mouseEnterDelay={0.2}
       mouseLeaveDelay={0.05}
-      autoAdjustOverflow={false}
+      autoAdjustOverflow
       destroyTooltipOnHide
       overlayStyle={{ pointerEvents: 'none' }}
       overlayInnerStyle={{ padding: 6, pointerEvents: 'none' }}
@@ -131,7 +132,7 @@ export const ImageThumb = React.memo(function ImageThumb({
       placement="right"
       mouseEnterDelay={0.2}
       mouseLeaveDelay={0.05}
-      autoAdjustOverflow={false}
+      autoAdjustOverflow
       destroyTooltipOnHide
       overlayStyle={{ pointerEvents: 'none' }}
       overlayInnerStyle={{ padding: 6, pointerEvents: 'none' }}

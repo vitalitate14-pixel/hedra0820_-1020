@@ -35,6 +35,83 @@ export function listPages(port: number, timeoutMs = 3000): Promise<CdpPage[]> {
   });
 }
 
+/**
+ * 识别 Chrome 浏览器原生「开启云同步 / 以 XX 的身份继续」模态子窗口（SigninViewController，448px 圆角白框）：
+ * 仅精确匹配 Chrome 自身的个人资料同步/重认证内部模态框，绝不匹配网页端正常的 Google OAuth 登录页。
+ */
+export function isChromeSigninModalUrl(url?: string): boolean {
+  const u = String(url || '').trim();
+  if (!u) return false;
+  if (
+    /^chrome:\/\/(sync-confirmation|history-sync-optin|managed-user-profile-notice|enterprise-profile-welcome|signin-email-confirmation|signin-error|signin-reauth|profile-customization)(\/|$|\?)/i.test(
+      u,
+    )
+  ) {
+    return true;
+  }
+  if (/^https:\/\/accounts\.google\.com\/embedded\/xreauth\/chrome(\/|$|\?)/i.test(u)) {
+    return true;
+  }
+  return false;
+}
+
+function closeCdpTargetHttp(port: number, targetId: string, timeoutMs = 1500): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = request(
+      { host: '127.0.0.1', port, path: `/json/close/${encodeURIComponent(targetId)}`, method: 'GET', timeout: timeoutMs },
+      (res) => {
+        res.resume();
+        resolve((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300);
+      },
+    );
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.end();
+  });
+}
+
+/**
+ * 自动检测并关闭 Chrome 原生卡死白框（如点击右上角「以 XX 的身份继续」弹出的 448×392 空白同步框）：
+ * 同时检查 type='page' 与 type='other' 的 WebContents，仅销毁该内部模态框，不关闭浏览器或任何网页标签页。
+ */
+export async function dismissChromeSigninModals(port: number, timeoutMs = 1500): Promise<number> {
+  const allTargets: CdpPage[] = await new Promise((resolve) => {
+    const req = request({ host: '127.0.0.1', port, path: '/json/list', method: 'GET', timeout: timeoutMs }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => (body += c));
+      res.on('end', () => {
+        try {
+          const arr = JSON.parse(body);
+          resolve(Array.isArray(arr) ? arr.filter((p: any) => p && p.id) : []);
+        } catch {
+          resolve([]);
+        }
+      });
+    });
+    req.on('error', () => resolve([]));
+    req.on('timeout', () => { req.destroy(); resolve([]); });
+    req.end();
+  });
+
+  const modals = allTargets.filter((t) => isChromeSigninModalUrl(t.url));
+  if (!modals.length) return 0;
+
+  let closed = 0;
+  for (const m of modals) {
+    if (m.webSocketDebuggerUrl) {
+      await evaluate(
+        m.webSocketDebuggerUrl,
+        `(() => { try { chrome?.send?.('undo'); chrome?.send?.('cancel'); window.close(); } catch {} return true; })()`,
+        700,
+      ).catch(() => {});
+    }
+    const ok = await closeCdpTargetHttp(port, m.id, 1500);
+    if (ok) closed++;
+  }
+  return closed;
+}
+
 /** 在指定页面上执行一条 CDP 指令 */
 export function cdpSend(wsUrl: string, method: string, params: any = {}, timeoutMs = 15000): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -75,9 +152,54 @@ export function navigate(wsUrl: string, url: string) {
 }
 
 const FLOW_HOST_RE = /^https?:\/\/([a-z0-9-]+\.)*(flow\.google\.com|labs\.google)\//i;
+const GOOGLE_AUTH_HOST_RE = /^https?:\/\/([a-z0-9-]+\.)*(accounts\.google\.com|gds\.google\.com|myaccount\.google\.com)\//i;
 
 export function isFlowUrl(url?: string) {
   return !!url && FLOW_HOST_RE.test(url);
+}
+
+export function isGoogleAuthUrl(url?: string) {
+  return !!url && GOOGLE_AUTH_HOST_RE.test(url);
+}
+
+/**
+ * 根据 URL 识别是否停留在谷歌登录 / 身份验证 / 安全拦截 / 账号停用页面。
+ * 保留数秒启动宽限期，避免把正常静默 Cookie 刷新重定向（CheckCookie / passive=true）误判为失效。
+ */
+export function classifyAuthOrBlockedUrl(
+  url?: string,
+  ageMs = 0,
+): { blocked: boolean; kind?: string; reason?: string } {
+  if (!url || !GOOGLE_AUTH_HOST_RE.test(url)) return { blocked: false };
+  if (
+    /\/signin\/challenge|\/v3\/signin\/challenge|\/challenge\/|\/speedbump\/|\/disabled|\/signin\/rejected|\/RecoverAccount|\/Interstitial|\/restrictions/i.test(
+      url,
+    )
+  ) {
+    if (ageMs < 6_000) return { blocked: false };
+    return {
+      blocked: true,
+      kind: 'verify_account',
+      reason: '账号需要谷歌安全验证或已被停用/受限',
+    };
+  }
+  if (/signin|ServiceLogin|v3\/signin|InteractiveLogin|AccountChooser|AddSession/i.test(url)) {
+    if (/passive=true/i.test(url) && ageMs < 15_000) return { blocked: false };
+    if (ageMs < 8_000) return { blocked: false };
+    return {
+      blocked: true,
+      kind: 'login_required',
+      reason: '登录已失效或需验证（停留在谷歌登录/选号页）',
+    };
+  }
+  if (ageMs >= 16_000) {
+    return {
+      blocked: true,
+      kind: 'verify_account',
+      reason: '卡在谷歌账号验证/跳转页无法进入 Flow',
+    };
+  }
+  return { blocked: false };
 }
 
 export function extractProjectId(url?: string): string | null {
@@ -112,6 +234,85 @@ export const dismissFlowOnboardingExpression = `(() => {
   return 'none';
 })()`;
 
+/**
+ * 检测 Flow 项目工作区界面是否已真正打开并渲染完成：
+ * - 位于 /project/<id>
+ * - 底部提示词富文本框 (.ProseMirror / flow-prompt-box) 与生成按钮已可见
+ * - 画布区域（拖放提示文案 / 已有素材图块 / 无加载转圈的完整工作区）已就绪
+ */
+export const checkFlowProjectReadyExpression = `(() => {
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+  };
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .mat-mdc-dialog-container, .cdk-overlay-pane')).filter(visible);
+  for (const dlg of dialogs) {
+    const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(visible);
+    const btn = btns.find(b => {
+      const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      return /^(我同意|同意|我接受|接受|开始使用|開始使用|立即体验|立即體驗|知道了|我明白了|继续|繼續|I\\s*agree|Agree|Accept|Get started|Got it|Try it out|Dismiss)$/i.test(t);
+    });
+    if (btn) { try { btn.click(); } catch {} }
+  }
+  const href = location.href || '';
+  const inProject = /\\/project\\/[A-Za-z0-9_-]+/.test(href);
+  if (!inProject) {
+    return { ready: false, inProject: false, reason: 'not_in_project_url', readyState: document.readyState, href };
+  }
+  const editor = document.querySelector("flow-rich-text-editor div.ProseMirror, div.ProseMirror[contenteditable='true'], flow-prompt-box, .prompt-box-container, .prompt-box");
+  const editorVisible = visible(editor);
+  const genBtnCandidates = Array.from(document.querySelectorAll("button.generate-icon-button, flow-generate-icon-button button, button[type='submit'], button")).filter(visible);
+  const genBtnVisible = genBtnCandidates.some(b => {
+    if (b.matches("button.generate-icon-button, flow-generate-icon-button button")) return true;
+    const al = (b.getAttribute('aria-label') || '').trim();
+    if (/^(开始生成|開始產生|開始生成|Generate)$/i.test(al)) return true;
+    return Array.from(b.querySelectorAll('mat-icon, .google-symbols')).some(ic => (ic.textContent || '').trim() === 'arrow_forward');
+  });
+  const insufficientPointsVisible = Array.from(
+    document.querySelectorAll(
+      "flow-prompt-warning-button button, button.prompt-warning-button, .prompt-warning-button, button[aria-label*='点数不足'], button[aria-label*='點數不足'], button[aria-label*='积分不足'], button[aria-label*='積分不足'], button[aria-label*='insufficient' i]"
+    )
+  ).some(visible);
+  const phrases = ['开始创建或拖放媒体', '拖放媒体', '开始创建', '開始建立或拖放媒體', '拖放媒體', '新增媒體', '上傳項目', 'drop media', 'drag media', 'drop files', 'drag files', 'start creating'];
+  let hasDropZoneText = false;
+  document.querySelectorAll("div,section,main,[role='main'],[role='button'],span,p").forEach(el => {
+    if (hasDropZoneText) return;
+    if (el.closest('#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-fab')) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < 80 || r.height < 30 || r.bottom <= 0 || r.top >= innerHeight) return;
+    const txt = String((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').toLowerCase();
+    if (phrases.some(p => txt.includes(p))) hasDropZoneText = true;
+  });
+  const mainEl = document.querySelector('flow-project-page, main') || document.body;
+  const mediaTiles = Array.from(mainEl.querySelectorAll('flow-image-tile, flow-video-tile, flow-grid-tile-container, [data-tile-id], cdk-virtual-scroll-viewport img, .tiles-container img, video')).filter(el => {
+    if (el.closest('#flow-batch-overlay, header, nav, flow-header')) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 50 && r.height > 50;
+  }).length;
+  const spinners = Array.from(mainEl.querySelectorAll("mat-spinner, mat-progress-spinner, [role='progressbar']")).filter(el => {
+    if (el.closest('#flow-batch-overlay')) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 18 && r.height > 18 && visible(el);
+  }).length;
+  const canvasReady = hasDropZoneText || mediaTiles > 0 || (document.readyState === 'complete' && spinners === 0);
+  const ready = Boolean(editorVisible && (genBtnVisible || insufficientPointsVisible) && canvasReady);
+  return {
+    ready,
+    inProject: true,
+    editorVisible,
+    genBtnVisible,
+    insufficientPointsVisible,
+    hasDropZoneText,
+    mediaTiles,
+    spinners,
+    readyState: document.readyState,
+    href,
+  };
+})()`;
+
 /** 自动点击 Flow 首页的「新建项目」按钮（优先认 add 图标，其次认文字；若有宣传弹窗先顺手关掉） */
 export const clickNewProjectExpression = `(async () => {
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
@@ -136,4 +337,99 @@ export const clickNewProjectExpression = `(async () => {
     await new Promise(r => setTimeout(r, 500));
   }
   return 'not_found';
+})()`;
+
+/**
+ * 只读检测：判断尚未进入 Flow 主界面的浏览器是否卡在「账号验证 / 登录失效 / 停用 / 地区或资格受限 / 未注册 Flow 引导页」。
+ * 仅做纯文本与可见元素只读检查，绝不点击任何验证或人机挑战控件。
+ */
+export const inspectFlowEntryGateExpression = `(() => {
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+  };
+  const href = location.href || '';
+  const host = (location.hostname || '').toLowerCase();
+  const path = location.pathname || '';
+  const readyState = document.readyState;
+
+  if (host.endsWith('accounts.google.com') || host.endsWith('gds.google.com') || host.endsWith('myaccount.google.com')) {
+    const heading = Array.from(document.querySelectorAll('h1, h2, [role="heading"]'))
+      .filter(visible)
+      .map(el => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(' / ')
+      .slice(0, 60);
+    const bodyHead = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').slice(0, 600);
+    const combined = document.title + ' ' + heading + ' ' + bodyHead;
+    if (/验证您的身份|确认是您本人|验证这是您本人|两步验证|安全验证|异常活动|已被停用|帐号已被停用|账号已被停用|手机验证|输入验证码|Verify it.?s you|2-Step Verification|Confirm your identity|unusual activity|disabled|Confirm it.?s you/i.test(combined)) {
+      return { blocked: true, kind: 'verify_account', minHits: 2, reason: '账号需谷歌身份验证或已被停用' + (heading ? '（' + heading + '）' : '') };
+    }
+    return { blocked: true, kind: 'login_required', minHits: 2, reason: '谷歌账号未登录或需重新验证' + (heading ? '（' + heading + '）' : '') };
+  }
+
+  if (readyState === 'loading') {
+    return { blocked: false, state: 'loading', href };
+  }
+
+  const inProjectUrl = /\\/project\\/[A-Za-z0-9_-]+/.test(path);
+  const hasEditor = visible(document.querySelector("flow-rich-text-editor div.ProseMirror, div.ProseMirror[contenteditable='true'], flow-prompt-box, .prompt-box-container, .prompt-box"));
+  if (inProjectUrl && hasEditor) {
+    return { blocked: false, state: 'in_workspace', href };
+  }
+
+  const clickables = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(visible);
+  const btnTexts = clickables.map(b => ((b.innerText || b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim());
+  const hasNewProjectBtn = clickables.some((b, idx) => {
+    if (/新建项目|新建專案|新增專案|new\\s*project/i.test(btnTexts[idx] || '')) return true;
+    const icon = b.querySelector('mat-icon, i, .material-icons, .material-symbols-outlined, .google-symbols');
+    const icTxt = (icon && icon.textContent || '').trim();
+    return (icTxt === 'add' || icTxt === 'add_2') && !/about|tools\\/flow/i.test(path);
+  });
+  const hasProjectLinks = Array.from(document.querySelectorAll('a[href*="/project/"]')).some(visible);
+  if (hasNewProjectBtn || hasProjectLinks) {
+    return { blocked: false, state: 'on_dashboard', href };
+  }
+
+  const spinners = Array.from(document.querySelectorAll("mat-spinner, mat-progress-spinner, [role='progressbar']")).filter(el => {
+    if (el.closest('#flow-batch-overlay')) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 18 && r.height > 18 && visible(el);
+  }).length;
+  if (spinners > 0) {
+    return { blocked: false, state: 'spinner_loading', href };
+  }
+
+  const visibleText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 2500);
+
+  const ineligibleMatch = visibleText.match(/目前不支持你所在的国家|不支持您所在的国家|在你所在的国家\\/地区不可用|所在地区暂不支持|无法使用此服务|帐号不符合条件|账号不符合条件|未满\\s*18\\s*周?岁|管理员已停用|加入候补名单|加入等候名单|isn.?t available in your country|not available in your country|not supported in your region|not eligible to use|join the waitlist|doesn.?t have access to Flow/i);
+  if (ineligibleMatch) {
+    return { blocked: true, kind: 'ineligible', minHits: 2, reason: '账号无资格或地区受限（' + ineligibleMatch[0] + '）' };
+  }
+
+  const hasAvatar = Array.from(document.querySelectorAll('img[src*="googleusercontent.com"], a[href*="SignOutOptions"], button[aria-label*="Google 账号"], button[aria-label*="Google Account"], button[aria-label*="Google 帳戶"]')).some(visible);
+  const signInBtn = btnTexts.find(t => /^(登录|登入|使用\\s*Google\\s*(账号|帳戶)?登录|通过\\s*Google\\s*登录|Sign\\s*in|Sign\\s*in\\s*with\\s*Google|Log\\s*in)$/i.test(t));
+  if (!hasAvatar && signInBtn) {
+    return { blocked: true, kind: 'login_required', minHits: 2, reason: '账号未登录 Flow（页面停留在「' + signInBtn + '」）' };
+  }
+
+  const marketingCta = btnTexts.find(t => /^(Create\\s*with\\s*Flow|使用\\s*Flow\\s*创作|開始使用\\s*Flow|Try\\s*Flow|立即体验\\s*Flow|注册|註冊|Sign\\s*up)$/i.test(t));
+  if (marketingCta && !inProjectUrl) {
+    return { blocked: true, kind: 'unregistered', minHits: 3, reason: '账号未注册/未开通 Flow（停留在介绍页「' + marketingCta + '」）' };
+  }
+
+  const hasCheckbox = Array.from(document.querySelectorAll('input[type="checkbox"], mat-checkbox, [role="checkbox"]')).some(visible);
+  const isRegistrationConsent =
+    !inProjectUrl &&
+    readyState === 'complete' &&
+    (hasCheckbox || /服务条款|服務條款|隐私权政策|隱私權政策|Terms of Service|Privacy Policy/i.test(visibleText)) &&
+    /欢迎使用\\s*Flow|Welcome\\s*to\\s*Flow|完成注册|创建个人资料|接收.*电子邮件|marketing emails|opt in|Google Labs/i.test(visibleText);
+  if (isRegistrationConsent) {
+    return { blocked: true, kind: 'unregistered', minHits: 3, reason: '账号未完成 Flow 首次注册协议，无法进入主界面' };
+  }
+
+  return { blocked: false, state: inProjectUrl ? 'project_not_ready' : 'non_project_page', href };
 })()`;

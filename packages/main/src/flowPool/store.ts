@@ -1,7 +1,7 @@
 import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { FlowAccountRecord, FlowPoolSettings, FlowRow } from './types';
+import type { FlowAccountRecord, FlowPoolSettings, FlowRow, FlowTaskTab } from './types';
 
 /**
  * Flow 批量的持久化存储（userData/flow-pool/state.json）。
@@ -18,7 +18,7 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   previewSize: 'large',
   previewSound: true,
   maxPerAccount: 4,
-  showSwitcher: true,
+  showSwitcher: false,
   model: 'omni_1_1_flash',
   aspectRatio: '9:16',
   duration: 8,
@@ -32,10 +32,12 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   maxConcurrent: 10,
   batchIntervalSec: 30,
   maxRetries: 3,
+  enterFlowTimeoutSec: 90,
+  autoCloseInvalidAccount: true,
   stuckMinutes: 15,
   alertThreshold: 5,
   exhaustedCooldownHours: 24,
-  newProjectEvery: 30,
+  newProjectEvery: 0,
   autoFlipOnReject: false,
   autoCreateFirstProject: false,
   autoDismissPopups: false,
@@ -48,6 +50,8 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   ],
   activeBatchId: 'batch_1',
   startOrderMode: 'continue',
+  generateRounds: 1,
+  multiRoundMode: 'by_round',
   lastLaunchedAccountId: 0,
   accountIds: [],
 };
@@ -55,12 +59,16 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
 export interface FlowPoolPersisted {
   settings: FlowPoolSettings;
   rows: FlowRow[];
+  taskTabs?: FlowTaskTab[];
+  activeTaskTabId?: string;
+  linkedMediaRoots?: string[];
+  mediaReviewStatuses?: Record<string, 'pass' | 'usable' | 'reject' | null>;
   accountRecords: Record<number, FlowAccountRecord>;
   /** 默认值版本：升级默认值时把老用户的旧默认一起改掉 */
   defaultsVersion?: number;
 }
 
-const DEFAULTS_VERSION = 4;
+const DEFAULTS_VERSION = 7;
 
 export function getFlowPoolDir() {
   const dir = join(app.getPath('userData'), 'flow-pool');
@@ -92,6 +100,26 @@ export function loadFlowPoolState(): FlowPoolPersisted {
       // v4：生成失败最低重试 3 次
       settings.maxRetries = Math.max(3, Number(settings.maxRetries) || 3);
     }
+    if ((raw?.defaultsVersion || 0) < 5) {
+      // v5：新建项目间隔默认改为 0（关闭自动新建项目）
+      settings.newProjectEvery = 0;
+    }
+    if ((raw?.defaultsVersion || 0) < 6) {
+      // v6：默认不自动弹出 Mini 浏览器悬浮窗，改为手动打开/关闭
+      settings.showSwitcher = false;
+    }
+    if ((raw?.defaultsVersion || 0) < 7) {
+      // v7：打开浏览器无法进入 Flow 主界面（验证账号/未注册/卡首页）时支持直接识别关闭 + 超时自动关闭释放名额
+      if (raw?.settings?.enterFlowTimeoutSec === undefined) settings.enterFlowTimeoutSec = 90;
+      if (raw?.settings?.autoCloseInvalidAccount === undefined) settings.autoCloseInvalidAccount = true;
+    }
+    settings.enterFlowTimeoutSec =
+      settings.enterFlowTimeoutSec == null || isNaN(Number(settings.enterFlowTimeoutSec))
+        ? 90
+        : Math.max(0, Math.min(3600, Math.floor(Number(settings.enterFlowTimeoutSec))));
+    settings.autoCloseInvalidAccount = settings.autoCloseInvalidAccount !== false;
+    settings.generateRounds = Math.max(1, Math.min(10, Math.floor(Number(settings.generateRounds) || 1)));
+    settings.multiRoundMode = settings.multiRoundMode === 'by_clip' ? 'by_clip' : 'by_round';
     // 自动迁移老的 enabledGroups 到「第一批账号」，并默认准备好「第二批账号」
     if (!Array.isArray(raw?.settings?.accountBatches) || raw.settings.accountBatches.length === 0) {
       const initGroups = Array.isArray(settings.enabledGroups) ? [...settings.enabledGroups] : [];
@@ -104,9 +132,48 @@ export function loadFlowPoolState(): FlowPoolPersisted {
     } else if (!settings.activeBatchId || !settings.accountBatches?.some((b) => b.id === settings.activeBatchId)) {
       settings.activeBatchId = settings.accountBatches![0].id;
     }
+    const initialRows: FlowRow[] = Array.isArray(raw?.rows) ? raw.rows : [];
+    let taskTabs: FlowTaskTab[] = Array.isArray(raw?.taskTabs) && raw.taskTabs.length > 0
+      ? raw.taskTabs.map((t: any, idx: number) => ({
+          id: String(t?.id || `task_tab_${idx + 1}`),
+          name: String(t?.name || `任务 ${idx + 1}`),
+          rows: Array.isArray(t?.rows) ? t.rows : [],
+          materialDir: typeof t?.materialDir === 'string' ? t.materialDir : settings.materialDir,
+          currentBatchSubdir: typeof t?.currentBatchSubdir === 'string' ? t.currentBatchSubdir : '',
+          fixedOutputDir: typeof t?.fixedOutputDir === 'string' ? t.fixedOutputDir : undefined,
+          mediaRoots: Array.isArray(t?.mediaRoots) ? t.mediaRoots : undefined,
+          running: false,
+          paused: false,
+          activeTargetRowIds: null,
+          createdAt: Number(t?.createdAt) || Date.now(),
+        }))
+      : [
+          {
+            id: 'task_tab_1',
+            name: '任务 1',
+            rows: initialRows,
+            materialDir: settings.materialDir || '',
+            currentBatchSubdir: settings.currentBatchSubdir || '',
+            running: false,
+            paused: false,
+            activeTargetRowIds: null,
+            createdAt: Date.now(),
+          },
+        ];
+    let activeTaskTabId = String(raw?.activeTaskTabId || '');
+    if (!activeTaskTabId || !taskTabs.some((t) => t.id === activeTaskTabId)) {
+      activeTaskTabId = taskTabs[0].id;
+    }
+    const activeTab = taskTabs.find((t) => t.id === activeTaskTabId) || taskTabs[0];
+    settings.materialDir = activeTab.materialDir ?? settings.materialDir ?? '';
+    settings.currentBatchSubdir = activeTab.currentBatchSubdir ?? '';
     return {
       settings,
-      rows: Array.isArray(raw?.rows) ? raw.rows : [],
+      rows: activeTab.rows,
+      taskTabs,
+      activeTaskTabId,
+      linkedMediaRoots: Array.isArray(raw?.linkedMediaRoots) ? raw.linkedMediaRoots : [],
+      mediaReviewStatuses: raw?.mediaReviewStatuses && typeof raw.mediaReviewStatuses === 'object' ? raw.mediaReviewStatuses : {},
       accountRecords: raw?.accountRecords && typeof raw.accountRecords === 'object' ? raw.accountRecords : {},
       defaultsVersion: DEFAULTS_VERSION,
     };

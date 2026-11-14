@@ -11,6 +11,7 @@ import useThemeStore from '@renderer/store/theme';
 import InjectGlobalAntdApp from '@renderer/components/InjectGlobalAntdApp';
 import ZhCn from 'antd/locale/zh_CN';
 import { useBackgroundMessage } from '@renderer/hooks/useBackgroundMessage';
+import { useMiniSwitcher } from '@renderer/hooks/useMiniSwitcher';
 import { IfNeedInstallVpnExt } from '@renderer/components/IfNeedInstallVpnExt';
 import StyleCenter from '@renderer/components/StyleCenter';
 
@@ -21,6 +22,7 @@ export default function App() {
 
   useOpenLinkHooks();
   useBackgroundMessage();
+  const miniSwitcher = useMiniSwitcher();
 
   const [selectedKeys, setSelectedKeys] = useState<string[]>([RouterNameEnum.ACCOUNTS]);
   const [openKeys, setOpenKeys] = useState<string[]>([]);
@@ -118,9 +120,28 @@ export default function App() {
                     openKeys={collapsed ? [] : openKeys}
                     inlineCollapsed={collapsed}
                   />
-                  <Tooltip title="浏览器悬浮工具：切换、标记完成、多选关闭" placement="right">
-                    <Button type="text" aria-label="打开浏览器悬浮工具" onClick={() => invoke('browsers:open').catch(console.error)} style={{ margin: '12px 8px', width: collapsed ? 34 : 180 }}>
-                      {collapsed ? '🌐' : '🌐 浏览器悬浮工具'}
+                  <Tooltip
+                    title={
+                      miniSwitcher.open
+                        ? 'Mini 浏览器悬浮窗当前已打开（点击手动关闭）'
+                        : 'Mini 浏览器悬浮窗（默认不打开，点击手动打开）'
+                    }
+                    placement="right"
+                  >
+                    <Button
+                      type={miniSwitcher.open ? 'primary' : 'text'}
+                      danger={miniSwitcher.open}
+                      aria-label={miniSwitcher.open ? '关闭浏览器悬浮工具' : '打开浏览器悬浮工具'}
+                      onClick={() => miniSwitcher.toggleMini().catch(console.error)}
+                      style={{ margin: '12px 8px', width: collapsed ? 34 : 180 }}
+                    >
+                      {collapsed
+                        ? miniSwitcher.open
+                          ? '✕'
+                          : '🌐'
+                        : miniSwitcher.open
+                          ? '✕ 关闭 Mini 悬浮窗'
+                          : '🌐 打开 Mini 悬浮窗'}
                     </Button>
                   </Tooltip>
                 </div>

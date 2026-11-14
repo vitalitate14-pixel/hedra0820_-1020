@@ -19,6 +19,8 @@ export interface FlowRow {
   groupName: string;
   /** 最终描述词 */
   prompt: string;
+  /** 独立口播文案列（第 5 列 · 可选，仅用于审核/核对/搜索/VK剪辑；视频生成始终只使用 prompt） */
+  spokenScript?: string;
   /** 「查找素材」匹配到的本地图片绝对路径 */
   imagePath?: string;
   /** 上传被拒后自动水平翻转生成的副本 */
@@ -38,6 +40,8 @@ export interface FlowRow {
   accountEmail?: string;
   /** 成功后的视频路径 */
   outputPath?: string;
+  /** 与任务关联的所有有效成片版本。 */
+  outputPaths?: string[];
   updatedAt?: number;
   /** 上传到 Flow 时用的短名字副本（如 HF3a9c1e2b.jpg） */
   uploadName?: string;
@@ -49,6 +53,89 @@ export interface FlowRow {
   forceRegenerate?: boolean;
   /** 素材审核状态：pass=合格，usable=勉强可用，reject=淘汰/不合格（与 🎬 素材快速审核 实时双向同步） */
   reviewStatus?: 'pass' | 'usable' | 'reject';
+  /** 当已生成片段被标为不合格并移入「审核批次_统一记录/不合格」目录后保留的视频路径（用于区分「有片段但不合格」与「未出片」） */
+  rejectedOutputPath?: string;
+  /** 最近一次经 VK 接口确认接收的时间。 */
+  vkDeliveredAt?: number;
+  /** VK 打回需要重新生成的状态：pending_regen=VK打回待重跑，running_regen=VK打回直接重跑中，synced_back=重跑完成已自动回传VK */
+  vkReturnState?: 'pending_regen' | 'running_regen' | 'synced_back';
+  /** 最近一次收到 VK 打回的时间戳 */
+  vkReturnedAt?: number;
+  /** VK 打回时是否顺带修改了描述词 */
+  vkUpdatedPrompt?: boolean;
+  /** VK 打回时是否顺带更换了图片 */
+  vkUpdatedImage?: boolean;
+  /** 所属任务标签 ID */
+  tabId?: string;
+  /** 最近一次成功上传或成功生成该行的账号 ID（重跑时优先复用该账号） */
+  lastSuccessAccountId?: number;
+  /** 多轮生成：本行目标生成遍数（默认 1） */
+  roundTarget?: number;
+  /** 多轮生成：本行已完成的有效遍数 */
+  roundDone?: number;
+  /** 本次生成任务提交到插件的时间戳（用于区分新一轮下载文件与上一轮旧文件） */
+  taskSubmittedAt?: number;
+  /** 当前正在执行的批次实际发送给插件的描述词（用于检测运行期间是否修改了描述词） */
+  dispatchedPrompt?: string;
+  /** 当前正在执行的批次实际发送给插件的图片标识（用于检测运行期间是否更换了图片） */
+  dispatchedImageKey?: string;
+  /** 运行期间修改了描述词/素材或标记了重跑，待当前批次结束后自动重新生成 */
+  pendingRegenAfterRun?: boolean;
+  /** 本次提交生成前已存在的旧成片路径列表（落盘查找新下载视频时严格排除，严防误命中旧文件） */
+  preSubmitOutputPaths?: string[];
+}
+
+export type FlowMultiRoundMode = 'by_round' | 'by_clip';
+
+export interface FlowTaskTab {
+  /** 任务标签唯一 ID（如 task_tab_1） */
+  id: string;
+  /** 任务标签名称（如 "任务 1"） */
+  name: string;
+  /** 该标签独立的任务行列表 */
+  rows: FlowRow[];
+  /** 该标签独立的素材文件夹 */
+  materialDir?: string;
+  /** 该标签独立的输出批次子目录 */
+  currentBatchSubdir?: string;
+  /** 本任务固定的绝对保存目录，重启和重新执行均复用。 */
+  fixedOutputDir?: string;
+  mediaRoots?: string[];
+  /** 该标签是否正在运行 */
+  running?: boolean;
+  /** 该标签是否已暂停 */
+  paused?: boolean;
+  /** 该标签当前限定执行的任务行 ID（用于选中补跑/重跑） */
+  activeTargetRowIds?: string[] | null;
+  /** 多轮生成：该标签本轮运行的目标遍数（默认 1） */
+  targetRounds?: number;
+  /** 多轮生成：整批按轮模式当前正在执行第几轮（1..targetRounds） */
+  currentRound?: number;
+  /** 多轮生成顺序模式：by_round=全部任务完成再下一轮（默认），by_clip=单个片段完成直接继续下一遍 */
+  multiRoundMode?: FlowMultiRoundMode;
+  createdAt?: number;
+  startedAt?: number;
+}
+
+export interface FlowTaskTabSummary {
+  id: string;
+  name: string;
+  materialDir: string;
+  currentBatchSubdir: string;
+  running: boolean;
+  paused: boolean;
+  total: number;
+  pending: number;
+  runningCount: number;
+  done: number;
+  failed: number;
+  forceRegen: number;
+  missing: number;
+  vkReturnPending?: number;
+  vkReturnRunning?: number;
+  targetRounds?: number;
+  currentRound?: number;
+  multiRoundMode?: FlowMultiRoundMode;
 }
 
 export interface FlowAccountBatchPreset {
@@ -76,6 +163,8 @@ export interface FlowPoolSettings {
   outputBatchMode?: 'date_batch' | 'flat_date_batch' | 'none';
   /** 当前这批任务对应的相对子目录（相对于 outputDir，如 "2026-11-07/第1批_19-25"）；每次覆盖粘贴新任务表时重置，点开始生成时按开始时间自动生成 */
   currentBatchSubdir?: string;
+  /** 生成批次对应的 VK 推送目录，供重启后复用。 */
+  vkPushBatchDirs?: Record<string, string>;
   /** 每批开始前先清空当前 Flow 项目里的所有媒体（让选素材面板里只有本批图片） */
   clearBeforeBatch: boolean;
   /** 成片悬浮预览倍速 */
@@ -109,6 +198,10 @@ export interface FlowPoolSettings {
   batchIntervalSec: number;
   /** 单条任务最多重试次数（不含第一次） */
   maxRetries: number;
+  /** 打开浏览器后进入 Flow 项目主界面的超时秒数（超时仍未进入主界面则自动关闭释放名额；0 = 不限时） */
+  enterFlowTimeoutSec?: number;
+  /** 检测到账号验证、登录失效、账号停用或未注册/地区受限等无法进入主界面的状态时，直接快速关闭释放名额（默认 true） */
+  autoCloseInvalidAccount?: boolean;
   /** 浏览器多少分钟没有任何进度视为卡死 */
   stuckMinutes: number;
   /** 连续多少个账号失败后暂停并报警 */
@@ -136,6 +229,10 @@ export interface FlowPoolSettings {
   activeBatchId?: string;
   /** 点「开始」时的默认选号起点：continue=接着上次进度往后选，from_start=每次从头第1个开始 */
   startOrderMode?: 'continue' | 'from_start';
+  /** 多轮生成遍数（默认 1 遍；设 2/3… 遍时文件放同一目录并自动加 (1)(2)… 后缀） */
+  generateRounds?: number;
+  /** 多轮生成执行顺序：by_round=所有任务都完成再进行下一轮（默认），by_clip=单个片段完成直接开始下一遍 */
+  multiRoundMode?: FlowMultiRoundMode;
   /** 上一次最后启动的账号 ID（用于「接着上次进度」续跑） */
   lastLaunchedAccountId?: number;
   /** 参与轮换的账号 ID（按顺序轮换） */
@@ -171,6 +268,8 @@ export interface FlowAccountRecord {
   abnormalRelieved?: boolean;
   /** 最近一次标记为「异常暂时缓解」的时间 */
   abnormalRelievedAt?: number;
+  /** 当前 Flow 项目（lastProjectUrl）内已成功上传过的图片短文件名列表（用于同图/重跑直接复用免上传） */
+  projectUploadedImages?: string[];
 }
 
 export type FlowSlotPhase =
@@ -238,6 +337,13 @@ export interface FlowPoolAlert {
 export interface FlowPoolState {
   running: boolean;
   paused: boolean;
+  /** 是否有任意任务标签正在运行（包括后台标签） */
+  anyTabRunning?: boolean;
+  /** 多任务标签汇总列表 */
+  taskTabs?: FlowTaskTabSummary[];
+  /** 当前选中的任务标签 ID */
+  activeTaskTabId?: string;
+  currentTaskOutputDir?: string;
   /** 插件通信服务是否在监听 */
   serverListening: boolean;
   serverError?: string;
@@ -251,4 +357,12 @@ export interface FlowPoolState {
   logs: FlowLogItem[];
   /** 未匹配到任何账号的插件连接数（例如手动打开的浏览器） */
   strayClients: number;
+  /** 最近一次收到 VK 打回的通知摘要（供前端自动选中打回行并展示联动横幅） */
+  lastVkReturnReceipt?: {
+    ts: number;
+    matchedIds: string[];
+    tabIds: string[];
+    updatedPromptCount: number;
+    autoStart: boolean;
+  } | null;
 }

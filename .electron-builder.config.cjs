@@ -21,7 +21,7 @@ module.exports = async function () {
       category: 'public.app-category.utilities',
       icon: 'buildResources/icon.icns',
       target: {
-        target: 'default',
+        target: 'dir',
         // arch: ['x64', 'arm64'],
         arch: ['arm64'],
       },

@@ -11,8 +11,8 @@ export function parseBrowserProcesses(output: string): BrowserProcessInfo[] {
 
 export function browserProfilePath(command: string): string | undefined {
   if (/\s--type=/.test(command)) return undefined;
-  const match = command.match(/--user-data-dir=(?:"([^"]+)"|'([^']+)'|(.+?)(?=\s+--|$))/);
-  return (match?.[1] || match?.[2] || match?.[3])?.trim();
+  const match = command.match(/--user-data-dir=(?:"([^"]+)"|'([^']+)'|(.+?)(?=\s+--|\s+(?:https?|about|chrome|file):|$))/);
+  return (match?.[1] || match?.[2] || match?.[3])?.trim().replace(/\/+$/, '');
 }
 
 export function filterOwnedBrowserWindows<T extends BrowserWindowRef>(

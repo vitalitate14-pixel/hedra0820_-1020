@@ -1,14 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, Badge, Button, Card, Checkbox, Col, ConfigProvider, Divider, Empty, Input, InputNumber, Modal, Popconfirm, Popover, Row, Segmented,
+  Alert, Badge, Button, Card, Checkbox, Col, ConfigProvider, Divider, Empty, Input, InputNumber, Modal, Pagination, Popconfirm, Popover, Row, Segmented,
   Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
 import { ImageThumb, VideoThumb, mediaUrl } from './VideoPreview';
 import { VisualReviewModal } from './VisualReviewModal';
 import { IPC } from '@renderer/IPC';
+import { useMiniSwitcher } from '@renderer/hooks/useMiniSwitcher';
 import { stripOrdTags, getOrderFromMeta } from '@renderer/utils/tags';
-import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState, FlowAccountBatchPreset } from '@mainTypes';
-import { clipboardToGrid, matchPastedRowToExisting, parseToolkitGrid } from './toolkitParser';
+import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState, FlowAccountBatchPreset, FlowAccountRecord, FlowAccountStateInfo } from '@mainTypes';
+import {
+  SPOKEN_SCRIPT_EVENT,
+  clipboardToGrid,
+  extractSpokenScriptFromPrompt,
+  getExplicitSpokenScript,
+  getRowSpokenScriptInfo,
+  matchPastedRowToExisting,
+  normalizeScriptForCompare,
+  parseToolkitGrid,
+  savePastedSpokenScripts,
+  updateRowSpokenScriptOnEdit,
+} from './toolkitParser';
 
 const { Text } = Typography;
 
@@ -21,12 +33,12 @@ function toChineseBatchName(idx1Based: number): string {
   return `第${idx1Based}批账号`;
 }
 
-/** 提取图片组名称：只去掉末尾片段编号，保留用于区分图片组的编号。 */
+/** 与成片文件夹一致，使用第一个连字符之前的名称作为分组。 */
 function getRowGroupKey(r: FlowRow): string {
   const g = String(r.groupName || r.imageName || '').replace(/\.(mp4|png|jpe?g|webp|gif|bmp)$/i, '').trim();
   if (!g) return '未命名组';
-  const match = g.match(/^(.*?)[-_—\s]+(?:片段|段|part|seg|p|s)[-_—\s]*\d+$/i);
-  return match?.[1]?.trim() || g;
+  const i = g.indexOf('-');
+  return i > 0 ? g.slice(0, i).trim() || g : g;
 }
 
 const MODEL_OPTIONS = [
@@ -173,6 +185,261 @@ type AccountItem = { id: number; email: string; tags: string[]; order?: number; 
 const UNTAGGED_KEY = '__UNTAGGED__';
 const NO_SUBTAG_KEY = '__NO_SUBTAG__';
 
+const EMPTY_STR_ARRAY: string[] = [];
+const EMPTY_NUM_ARRAY: number[] = [];
+const EMPTY_ROW_ARRAY: FlowRow[] = [];
+const EMPTY_SLOT_ARRAY: FlowSlotView[] = [];
+const EMPTY_ACCOUNT_RECORDS: Record<number, FlowAccountRecord> = {};
+const EMPTY_ACCOUNT_STATES: Record<number, FlowAccountStateInfo> = {};
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** 高性能时间格式化（避免在百/千行表格渲染中反复创建 Intl / toLocaleString 实例导致主线程阻塞） */
+function formatDateTimeFast(ts?: number | null): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function formatTimeFast(ts?: number | null): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+let cachedMeasureCtx: CanvasRenderingContext2D | null | undefined;
+let cachedFontFamily = '';
+const textWidthCache = new Map<string, number>();
+
+function measureGroupTextWidth(text: string, fontSpec: string): number {
+  const cacheKey = `${fontSpec}\u0000${text}`;
+  const hit = textWidthCache.get(cacheKey);
+  if (hit !== undefined) return hit;
+  if (cachedMeasureCtx === undefined) {
+    if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      cachedMeasureCtx = canvas.getContext('2d');
+      cachedFontFamily =
+        (typeof window !== 'undefined' && document.body
+          ? window.getComputedStyle(document.body).fontFamily
+          : '') || '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+    } else {
+      cachedMeasureCtx = null;
+    }
+  }
+  let width: number;
+  if (cachedMeasureCtx) {
+    cachedMeasureCtx.font = `${fontSpec} ${cachedFontFamily}`;
+    let emojiCount = 0;
+    for (const ch of text) {
+      if ((ch.codePointAt(0) || 0) > 0xffff) emojiCount++;
+    }
+    width = cachedMeasureCtx.measureText(text).width + emojiCount * 4;
+  } else {
+    width = Array.from(text).reduce((sum, ch) => sum + ((ch.codePointAt(0) || 0) > 0xff ? 13 : 7.5), 0);
+  }
+  if (textWidthCache.size > 4000) textWidthCache.clear();
+  textWidthCache.set(cacheKey, width);
+  return width;
+}
+
+function isSameFlowRow(a: FlowRow, b: FlowRow): boolean {
+  if (a === b) return true;
+  const aOutLen = a.outputPaths?.length || 0;
+  const bOutLen = b.outputPaths?.length || 0;
+  return (
+    a.id === b.id &&
+    a.status === b.status &&
+    a.message === b.message &&
+    a.outputPath === b.outputPath &&
+    aOutLen === bOutLen &&
+    (aOutLen === 0 || a.outputPaths![aOutLen - 1] === b.outputPaths![bOutLen - 1]) &&
+    a.updatedAt === b.updatedAt &&
+    a.roundDone === b.roundDone &&
+    a.roundTarget === b.roundTarget &&
+    a.attempts === b.attempts &&
+    a.uploadAttempts === b.uploadAttempts &&
+    (a.uploadFailedAccountIds?.length || 0) === (b.uploadFailedAccountIds?.length || 0) &&
+    a.accountId === b.accountId &&
+    a.accountEmail === b.accountEmail &&
+    a.reviewStatus === b.reviewStatus &&
+    a.rejectedOutputPath === b.rejectedOutputPath &&
+    a.vkDeliveredAt === b.vkDeliveredAt &&
+    a.vkReturnState === b.vkReturnState &&
+    a.vkUpdatedPrompt === b.vkUpdatedPrompt &&
+    a.vkUpdatedImage === b.vkUpdatedImage &&
+    a.imagePath === b.imagePath &&
+    a.flippedPath === b.flippedPath &&
+    a.uploadName === b.uploadName &&
+    a.imageName === b.imageName &&
+    a.groupName === b.groupName &&
+    a.prompt === b.prompt &&
+    a.spokenScript === b.spokenScript &&
+    a.forceRegenerate === b.forceRegenerate &&
+    a.pendingRegenAfterRun === b.pendingRegenAfterRun &&
+    a.replaceOld === b.replaceOld &&
+    a.regenCount === b.regenCount
+  );
+}
+
+/** 复用未发生实质变化的子结构引用，避免每 600ms 轮询推送导致全量 useMemo 与表格单元重算 */
+function mergeFlowStatePreservingRefs(prev: FlowPoolState | null, next: FlowPoolState): FlowPoolState {
+  if (!prev) return next;
+  let rows = next.rows;
+  if (prev.activeTaskTabId === next.activeTaskTabId && Array.isArray(prev.rows) && Array.isArray(next.rows)) {
+    if (prev.rows.length === next.rows.length) {
+      let anyChanged = false;
+      const mergedRows = new Array<FlowRow>(next.rows.length);
+      for (let i = 0; i < next.rows.length; i++) {
+        if (isSameFlowRow(prev.rows[i], next.rows[i])) {
+          mergedRows[i] = prev.rows[i];
+        } else {
+          mergedRows[i] = next.rows[i];
+          anyChanged = true;
+        }
+      }
+      rows = anyChanged ? mergedRows : prev.rows;
+    }
+  }
+
+  let slots = next.slots;
+  if (Array.isArray(prev.slots) && Array.isArray(next.slots) && prev.slots.length === next.slots.length) {
+    let sameSlots = true;
+    for (let i = 0; i < next.slots.length; i++) {
+      const a = prev.slots[i];
+      const b = next.slots[i];
+      if (
+        a.accountId !== b.accountId ||
+        a.phase !== b.phase ||
+        a.pluginConnected !== b.pluginConnected ||
+        a.points !== b.points ||
+        a.assignedTotal !== b.assignedTotal ||
+        a.doneCount !== b.doneCount ||
+        a.failCount !== b.failCount ||
+        a.returnedCount !== b.returnedCount ||
+        a.message !== b.message ||
+        a.rowIds.length !== b.rowIds.length ||
+        a.failReasons.length !== b.failReasons.length
+      ) {
+        sameSlots = false;
+        break;
+      }
+    }
+    if (sameSlots) slots = prev.slots;
+  }
+
+  let accountRecords = next.accountRecords;
+  if (prev.accountRecords && next.accountRecords) {
+    const prevKeys = Object.keys(prev.accountRecords);
+    const nextKeys = Object.keys(next.accountRecords);
+    if (prevKeys.length === nextKeys.length) {
+      let sameRecs = true;
+      for (let i = 0; i < nextKeys.length; i++) {
+        const k = Number(nextKeys[i]);
+        const a = prev.accountRecords[k];
+        const b = next.accountRecords[k];
+        if (
+          !a ||
+          a.lastPoints !== b.lastPoints ||
+          a.pointsResetTime !== b.pointsResetTime ||
+          a.lastUsedAt !== b.lastUsedAt ||
+          a.lastRunAt !== b.lastRunAt ||
+          a.exhaustedAt !== b.exhaustedAt ||
+          a.totalGenerated !== b.totalGenerated ||
+          a.dayKey !== b.dayKey ||
+          a.dayGenerated !== b.dayGenerated ||
+          a.abnormalCount !== b.abnormalCount ||
+          a.lastAbnormalAt !== b.lastAbnormalAt ||
+          a.lastAbnormalDay !== b.lastAbnormalDay ||
+          a.abnormalRelieved !== b.abnormalRelieved ||
+          a.abnormalRelievedAt !== b.abnormalRelievedAt ||
+          a.lastProjectUrl !== b.lastProjectUrl
+        ) {
+          sameRecs = false;
+          break;
+        }
+      }
+      if (sameRecs) accountRecords = prev.accountRecords;
+    }
+  }
+
+  let accountStates = next.accountStates;
+  if (prev.accountStates && next.accountStates) {
+    const prevKeys = Object.keys(prev.accountStates);
+    const nextKeys = Object.keys(next.accountStates);
+    if (prevKeys.length === nextKeys.length) {
+      let sameStates = true;
+      for (let i = 0; i < nextKeys.length; i++) {
+        const k = Number(nextKeys[i]);
+        const a = prev.accountStates[k];
+        const b = next.accountStates[k];
+        if (
+          !a ||
+          a.state !== b.state ||
+          a.message !== b.message ||
+          a.points !== b.points ||
+          a.assignedCount !== b.assignedCount ||
+          a.doneCount !== b.doneCount ||
+          a.failCount !== b.failCount ||
+          a.returnedCount !== b.returnedCount ||
+          (a.failReasons?.length || 0) !== (b.failReasons?.length || 0)
+        ) {
+          sameStates = false;
+          break;
+        }
+      }
+      if (sameStates) accountStates = prev.accountStates;
+    }
+  }
+
+  let logs = next.logs;
+  if (
+    Array.isArray(prev.logs) &&
+    Array.isArray(next.logs) &&
+    prev.logs.length === next.logs.length &&
+    (prev.logs.length === 0 ||
+      (prev.logs[prev.logs.length - 1]?.ts === next.logs[next.logs.length - 1]?.ts &&
+        prev.logs[prev.logs.length - 1]?.text === next.logs[next.logs.length - 1]?.text))
+  ) {
+    logs = prev.logs;
+  }
+
+  if (
+    rows === prev.rows &&
+    slots === prev.slots &&
+    accountRecords === prev.accountRecords &&
+    accountStates === prev.accountStates &&
+    logs === prev.logs &&
+    prev.running === next.running &&
+    prev.paused === next.paused &&
+    prev.anyTabRunning === next.anyTabRunning &&
+    prev.activeTaskTabId === next.activeTaskTabId &&
+    prev.currentTaskOutputDir === next.currentTaskOutputDir &&
+    prev.serverError === next.serverError &&
+    prev.consecutiveFailures === next.consecutiveFailures &&
+    prev.strayClients === next.strayClients &&
+    prev.alert?.ts === next.alert?.ts &&
+    prev.lastVkReturnReceipt?.ts === next.lastVkReturnReceipt?.ts &&
+    prev.settings?.generateRounds === next.settings?.generateRounds &&
+    prev.settings?.multiRoundMode === next.settings?.multiRoundMode &&
+    (prev.taskTabs?.length || 0) === (next.taskTabs?.length || 0) &&
+    JSON.stringify(prev.taskTabs) === JSON.stringify(next.taskTabs)
+  ) {
+    return prev;
+  }
+
+  return {
+    ...next,
+    rows,
+    slots,
+    accountRecords,
+    accountStates,
+    logs,
+  };
+}
+
 /** 报警声：触发时只响三声，不再循环一直响 */
 function useAlarmSound(active: boolean) {
   useEffect(() => {
@@ -224,6 +491,7 @@ function playChime(kind: 'done' | 'partial' | 'fail') {
 }
 
 export default function FlowPool() {
+  const miniSwitcher = useMiniSwitcher();
   const [state, setState] = useState<FlowPoolState | null>(null);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [accountView, setAccountView] = useState<string>('all');
@@ -240,25 +508,96 @@ export default function FlowPool() {
   const [rowFilter, setRowFilter] = useState<string>('all');
   const [rowGroupMode, setRowGroupMode] = useState<'group' | 'flat'>(() => (localStorage.getItem('flowPool_rowGroupMode') === 'flat' ? 'flat' : 'group'));
   const [activeRowGroup, setActiveRowGroup] = useState<string>('');
+  const [rowGroupSearch, setRowGroupSearch] = useState('');
+  const [vkBatchGroups, setVkBatchGroups] = useState<string[]>([]);
+  const [vkBatches, setVkBatches] = useState<Array<{ path: string; name: string; groups: string[] }>>([]);
+  const [showAllHistoricalVkBatches, setShowAllHistoricalVkBatches] = useState<boolean>(false);
+  const [expandedVkBatchPaths, setExpandedVkBatchPaths] = useState<Record<string, boolean>>({});
+  const [vkBatchKeyword, setVkBatchKeyword] = useState<string>('');
+  const refreshVkBatches = useCallback(() => {
+    IPC.send('flowPoolGetVkBatches').then((batches) => {
+      setVkBatches(batches);
+      setVkBatchGroups([...new Set(batches.flatMap((batch) => batch.groups))]);
+    }).catch(() => {});
+  }, []);
+  const [rowGroupStatus, setRowGroupStatus] = useState<
+    | 'all'
+    | 'vk_returned'
+    | 'has_rejected_video'
+    | 'incomplete'
+    | 'review_pending'
+    | 'approved'
+    | 'vk'
+    | 'reviewed'
+    | 'reviewing'
+    | 'generated'
+    | 'running'
+  >('all');
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState<boolean>(false);
+  const [startFromBeginning, setStartFromBeginning] = useState<boolean>(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
+  const [mainTabKey, setMainTabKey] = useState<string>('rows');
   const [rowPage, setRowPage] = useState<number>(1);
   const [rowPageSize, setRowPageSize] = useState<number>(() => Number(localStorage.getItem('flowPool_rowPageSize_v2')) || 20);
   const [accountPage, setAccountPage] = useState<number>(1);
-  const [accountPageSize, setAccountPageSize] = useState<number>(() => Number(localStorage.getItem('flowPool_accountPageSize')) || 100);
+  const [accountPageSize, setAccountPageSize] = useState<number>(() => Math.min(100, Number(localStorage.getItem('flowPool_accountPageSize')) || 50));
   const [busy, setBusy] = useState(false);
   const [pastePreview, setPastePreview] = useState<{ rows: ReturnType<typeof parseToolkitGrid>['rows']; format: string } | null>(null);
   const [appendUnmatchedOnProblem, setAppendUnmatchedOnProblem] = useState<boolean>(false);
+  const [pasteScriptFilter, setPasteScriptFilter] = useState<'all' | 'script_changed' | 'script_same' | 'unmatched'>('all');
+  const [pasteSuiteFilter, setPasteSuiteFilter] = useState<string>('');
+  const [onlyMarkScriptChanged, setOnlyMarkScriptChanged] = useState<boolean>(false);
   const [visualReviewOpen, setVisualReviewOpen] = useState<boolean>(false);
+  const [detectedReviewDir, setDetectedReviewDir] = useState('');
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const [renamingTabName, setRenamingTabName] = useState<string>('');
   const settingsTimer = useRef<any>(null);
   const pendingPatch = useRef<Partial<FlowPoolSettings>>({});
   const [localSettings, setLocalSettings] = useState<FlowPoolSettings | null>(null);
 
+  const syncServerSettingsFields = useCallback((prev: FlowPoolSettings | null, nextSettings?: FlowPoolSettings): FlowPoolSettings | null => {
+    if (!nextSettings) return prev;
+    if (!prev) return nextSettings;
+    const nextMat = nextSettings.materialDir ?? '';
+    const nextSub = nextSettings.currentBatchSubdir ?? '';
+    const nextRounds = nextSettings.generateRounds ?? 1;
+    const nextRoundMode = nextSettings.multiRoundMode ?? 'by_round';
+    if (
+      prev.materialDir === nextMat &&
+      prev.currentBatchSubdir === nextSub &&
+      (prev.generateRounds ?? 1) === nextRounds &&
+      (prev.multiRoundMode ?? 'by_round') === nextRoundMode
+    ) {
+      return prev;
+    }
+    return {
+      ...prev,
+      materialDir: nextMat,
+      currentBatchSubdir: nextSub,
+      generateRounds: nextRounds,
+      multiRoundMode: nextRoundMode,
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
     const s = await IPC.send('flowPoolGetState');
-    setState(s);
-    setLocalSettings((prev) => prev || s.settings);
-  }, []);
+    setState((prev) => mergeFlowStatePreservingRefs(prev, s));
+    setLocalSettings((prev) => syncServerSettingsFields(prev, s?.settings));
+    refreshVkBatches();
+  }, [refreshVkBatches, syncServerSettingsFields]);
+
+  const handleChangeGenerateRounds = useCallback((v: number) => {
+    const nextRounds = Math.max(1, Number(v) || 1);
+    setLocalSettings((prev) => (prev ? { ...prev, generateRounds: nextRounds } : prev));
+    IPC.send('flowPoolUpdateSettings', { generateRounds: nextRounds }).then(refresh);
+  }, [refresh]);
+
+  const handleChangeMultiRoundMode = useCallback((v: string) => {
+    const nextMode: 'by_round' | 'by_clip' = v === 'by_clip' ? 'by_clip' : 'by_round';
+    setLocalSettings((prev) => (prev ? { ...prev, multiRoundMode: nextMode } : prev));
+    IPC.send('flowPoolUpdateSettings', { multiRoundMode: nextMode }).then(refresh);
+  }, [refresh]);
 
   const loadAccounts = useCallback(async () => {
     try {
@@ -293,19 +632,28 @@ export default function FlowPool() {
   useEffect(() => {
     refresh();
     loadAccounts();
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleLoadAccounts = () => {
+      if (reloadTimer) return;
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        void loadAccounts();
+      }, 250);
+    };
     const off1 = IPC.on('flowPoolStateChange', (s) => {
-      setState(s);
-      if (s?.settings?.materialDir) {
-        setLocalSettings((prev) => (prev ? { ...prev, materialDir: s.settings.materialDir } : prev));
+      setState((prev) => mergeFlowStatePreservingRefs(prev, s));
+      if (s?.settings) {
+        setLocalSettings((prev) => syncServerSettingsFields(prev, s.settings));
       }
     });
-    const off2 = IPC.on('accountDataChange', () => loadAccounts());
-    const off3 = IPC.on('accountMetaChange', () => loadAccounts());
+    const off2 = IPC.on('accountDataChange', scheduleLoadAccounts);
+    const off3 = IPC.on('accountMetaChange', scheduleLoadAccounts);
     const onWinFocus = () => {
       IPC.send('flowPoolRefreshImages').catch(() => { });
     };
     window.addEventListener('focus', onWinFocus);
     return () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
       off1();
       off2();
       off3();
@@ -345,7 +693,7 @@ export default function FlowPool() {
     }, 400);
   };
 
-  const flushSettings = async () => {
+  const flushSettings = useCallback(async () => {
     if (settingsTimer.current) {
       clearTimeout(settingsTimer.current);
       settingsTimer.current = null;
@@ -353,9 +701,9 @@ export default function FlowPool() {
       pendingPatch.current = {};
       await IPC.send('flowPoolUpdateSettings', merged);
     }
-  };
+  }, []);
 
-  const run = async (fn: () => Promise<any>, okMsg?: string | ((r: any) => string)) => {
+  const run = useCallback(async (fn: () => Promise<any>, okMsg?: string | ((r: any) => string)) => {
     setBusy(true);
     try {
       await flushSettings();
@@ -369,7 +717,7 @@ export default function FlowPool() {
       setBusy(false);
       refresh();
     }
-  };
+  }, [flushSettings, refresh]);
 
   // ───────── 粘贴
   const handleClipboard = async (html: string, text: string) => {
@@ -379,6 +727,9 @@ export default function FlowPool() {
       message.warning('剪贴板里没有识别到表格数据，请在 AI 创作工具包的「图＋词交付表格」里复制后再粘贴');
       return;
     }
+    setPasteScriptFilter('all');
+    setPasteSuiteFilter('');
+    setOnlyMarkScriptChanged(false);
     setPastePreview(parsed);
   };
 
@@ -387,17 +738,36 @@ export default function FlowPool() {
     handleClipboard(html, text);
   };
 
+  const [scriptStoreVer, setScriptStoreVer] = useState(0);
+  useEffect(() => {
+    const onScriptStoreChange = () => setScriptStoreVer((v) => v + 1);
+    window.addEventListener(SPOKEN_SCRIPT_EVENT, onScriptStoreChange);
+    return () => window.removeEventListener(SPOKEN_SCRIPT_EVENT, onScriptStoreChange);
+  }, []);
+
   const confirmPaste = async (mode: 'replace' | 'append') => {
     if (!pastePreview) return;
-    const rows = pastePreview.rows;
+    const pRows = pastePreview.rows;
+    const curTabId = state?.activeTaskTabId;
+    savePastedSpokenScripts(state?.rows || [], pRows, curTabId, mode);
     setPastePreview(null);
-    await run(() => IPC.send('flowPoolSetRows', rows, mode), (r) => `已导入 ${r.added} 行（共 ${r.total} 行）`);
+    const ipcRows = pRows.map((r) => ({
+      imageName: r.imageName,
+      groupName: r.groupName,
+      prompt: r.prompt,
+      ...(r.spokenScript ? { spokenScript: r.spokenScript } : {}),
+    }));
+    await run(() => IPC.send('flowPoolSetRows', ipcRows, mode), (r) => `已导入 ${r.added} 行（共 ${r.total} 行）`);
   };
 
-  const confirmMarkProblemRows = async (autoStart: boolean) => {
+  const confirmMarkProblemRows = async (
+    autoStart: boolean,
+    overrideRows?: ReturnType<typeof parseToolkitGrid>['rows'],
+  ) => {
     if (!pastePreview) return;
-    const pRows = pastePreview.rows;
+    const pRows = overrideRows ?? pastePreview.rows;
     const appendUnmatched = appendUnmatchedOnProblem;
+    savePastedSpokenScripts(state?.rows || [], pRows, state?.activeTaskTabId, 'problem');
     setPastePreview(null);
     await run(
       async () => {
@@ -415,35 +785,321 @@ export default function FlowPool() {
     );
   };
 
+  const confirmSyncSpokenScriptsOnly = () => {
+    if (!pastePreview) return;
+    const pRows = pastePreview.rows;
+    const res = savePastedSpokenScripts(state?.rows || [], pRows, state?.activeTaskTabId, 'sync_only');
+    setPastePreview(null);
+    message.success(
+      `📋 已为 ${res.updatedCount} 条任务补充/更新独立文案列（共匹配 ${res.matchedCount} 条 · 未改动任何成片与生成状态）`,
+    );
+  };
+
+  const [vkStatus, setVkStatus] = useState<{
+    connected: boolean;
+    mode?: 'dev' | 'packaged';
+    port?: number;
+    taskCount?: number;
+    hedraPort?: number;
+    instances?: Array<{
+      instanceId: string;
+      mode: 'dev' | 'packaged';
+      port?: number;
+      taskCount?: number;
+      taskNames?: string[];
+      label: string;
+    }>;
+  }>({ connected: false });
+
+  const [vkTarget, setVkTarget] = useState<string>(
+    () => localStorage.getItem('flowPool_vkTarget') || 'ask',
+  );
+  const [vkTargetPickerModal, setVkTargetPickerModal] = useState<{
+    opts?: {
+      scope?: 'all' | 'suite' | 'selected' | 'approved';
+      suiteName?: string;
+      rowIds?: string[];
+      folderMode?: 'suite' | 'selected_assets';
+      vkBatchPath?: string;
+      autoAnalyze?: boolean;
+    };
+  } | null>(null);
+
+  const handleChangeVkTarget = useCallback((val: string) => {
+    setVkTarget(val);
+    localStorage.setItem('flowPool_vkTarget', val);
+  }, []);
+
+  const formatVkStatusLabel = useCallback((st: typeof vkStatus) => {
+    if (!st.connected) return '⚪ VK 未启动（点推送自动唤醒）';
+    const inst =
+      Array.isArray(st.instances) && st.instances.length > 0
+        ? st.instances
+        : [
+            {
+              instanceId: st.mode || 'dev',
+              mode: st.mode || 'dev',
+              taskCount: st.taskCount,
+              label: st.mode === 'dev' ? '开发版' : '打包版',
+            },
+          ];
+    if (inst.length > 1) {
+      const desc = inst
+        .map(
+          (i) =>
+            `${i.mode === 'dev' ? '开发版' : '打包版'}${typeof i.taskCount === 'number' ? `(${i.taskCount}套)` : ''}`,
+        )
+        .join(' + ');
+      return `🟢 VK 已连线 ${inst.length} 个窗口（${desc}）`;
+    }
+    const one = inst[0];
+    return `🟢 VK 已连线（${one.mode === 'dev' ? '开发版' : '打包版'}${typeof one.taskCount === 'number' ? ` · ${one.taskCount} 套` : ''}）`;
+  }, []);
+
+  const refreshVkStatus = useCallback(
+    (showToast = false) => {
+      IPC.send('flowPoolGetVkBridgeStatus')
+        .then((res) => {
+          if (res) {
+            setVkStatus((prev) => (JSON.stringify(prev) === JSON.stringify(res) ? prev : res));
+            if (showToast) {
+              if (res.connected) {
+                message.success(formatVkStatusLabel(res));
+              } else {
+                message.info('⚪ 当前未检测到运行中的 VideoKit，点击推送按钮将自动唤醒并载入');
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    },
+    [formatVkStatusLabel],
+  );
+
+  useEffect(() => {
+    refreshVkStatus(false);
+    const t = setInterval(() => refreshVkStatus(false), 3500);
+    return () => clearInterval(t);
+  }, [refreshVkStatus]);
+
+  const vkPushRequestRef = useRef(false);
+  const vkPushStatusRef = useRef(false);
+
+  const executePushToVk = async (
+    opts?: {
+      scope?: 'all' | 'suite' | 'selected' | 'approved';
+      suiteName?: string;
+      rowIds?: string[];
+      folderMode?: 'suite' | 'selected_assets';
+      vkBatchPath?: string;
+      autoAnalyze?: boolean;
+    },
+    chosenTarget = vkTarget,
+    statusSnapshot = vkStatus,
+  ) => {
+    if (vkPushRequestRef.current) return;
+    vkPushRequestRef.current = true;
+    try {
+    const instList = statusSnapshot.instances || [];
+    let targetInstanceId: string | undefined;
+    let targetMode: 'dev' | 'packaged' | 'all' | undefined;
+    let targetPort: number | undefined;
+    let targetDesc = '';
+
+    if (chosenTarget === 'all') {
+      targetInstanceId = 'all';
+      targetMode = 'all';
+      targetDesc = '全部已开 VK 窗口';
+    } else if (chosenTarget === 'mode:dev') {
+      targetMode = 'dev';
+      const found = instList.find((i) => i.mode === 'dev');
+      targetInstanceId = found?.instanceId || 'dev';
+      targetPort = found?.port;
+      targetDesc = 'VK 开发版';
+    } else if (chosenTarget === 'mode:packaged') {
+      targetMode = 'packaged';
+      const found = instList.find((i) => i.mode === 'packaged');
+      targetInstanceId = found?.instanceId || 'packaged';
+      targetPort = found?.port;
+      targetDesc = 'VK 打包版';
+    } else if (chosenTarget.startsWith('inst:')) {
+      const rawId = chosenTarget.slice(5);
+      const found = instList.find((i) => i.instanceId === rawId);
+      if (found) {
+        targetInstanceId = found.instanceId;
+        targetMode = found.mode;
+        targetPort = found.port;
+        targetDesc = found.label;
+      } else if (rawId.includes('dev')) {
+        targetMode = 'dev';
+        targetDesc = 'VK 开发版';
+      } else if (rawId.includes('packaged')) {
+        targetMode = 'packaged';
+        targetDesc = 'VK 打包版';
+      }
+    } else if (instList.length === 1) {
+      targetInstanceId = instList[0].instanceId;
+      targetMode = instList[0].mode;
+      targetPort = instList[0].port;
+      targetDesc = instList[0].label;
+    }
+
+    const scriptOverrides: Record<string, string> = {};
+    const curTabId = state?.activeTaskTabId;
+    for (const r of state?.rows || []) {
+      const exp = getExplicitSpokenScript(r, curTabId);
+      if (exp) scriptOverrides[r.id] = exp;
+    }
+
+    return await run(
+      async () => {
+        const res = await IPC.send('flowPoolPushToVideoKit', {
+          ...opts,
+          targetInstanceId,
+          targetMode,
+          targetPort,
+          ...(Object.keys(scriptOverrides).length > 0 ? { scriptOverrides } : {}),
+        });
+        setTimeout(() => refreshVkStatus(false), 600);
+        return res;
+      },
+      (res) =>
+        `✂️ VideoKit 已确认载入 ${res.suiteCount} 套文件夹、${res.rowCount} 条生成资料到 ${targetDesc || 'VideoKit 文案自动剪辑'}${res.receiptMessage ? `（${res.receiptMessage}）` : ''}`,
+    );
+    } finally { vkPushRequestRef.current = false; }
+  };
+
+  const pushToVk = async (opts?: {
+    scope?: 'all' | 'suite' | 'selected' | 'approved';
+    suiteName?: string;
+    rowIds?: string[];
+    folderMode?: 'suite' | 'selected_assets';
+    vkBatchPath?: string;
+    autoAnalyze?: boolean;
+  }) => {
+    if (vkPushStatusRef.current || vkPushRequestRef.current) return;
+    vkPushStatusRef.current = true;
+    try {
+    let latest = vkStatus;
+    try {
+      const fetched = await IPC.send('flowPoolGetVkBridgeStatus');
+      if (fetched) {
+        latest = fetched;
+        setVkStatus(fetched);
+      }
+    } catch { }
+    const instCount = latest?.instances?.length || 0;
+    // 如果用户选的是「多开时弹窗手动选」（默认），且当前检测到多于 1 个 VK 窗口，则弹出选择窗口让用户手动点选
+    if (vkTarget === 'ask' && instCount > 1) {
+      setVkTargetPickerModal({ opts });
+      return;
+    }
+    return await executePushToVk(opts, vkTarget, latest);
+    } finally { vkPushStatusRef.current = false; }
+  };
+
   // ───────── 统计与图片组分标签页
-  const rows = state?.rows || [];
+  const rows = state?.rows || EMPTY_ROW_ARRAY;
 
   const pasteMatchAnalysis = useMemo(() => {
     const pRows = pastePreview?.rows || [];
+    const normScript = normalizeScriptForCompare;
+    const explicitScriptCount = pRows.filter((r) => Boolean(String(r.spokenScript || '').trim())).length;
+    const getSuiteOfPasted = (groupName: string, imageName: string) => {
+      const g = String(groupName || imageName || '').replace(/\.(mp4|png|jpe?g|webp|gif|bmp)$/i, '').trim();
+      if (!g) return '未命名套';
+      const idx = g.indexOf('-');
+      return idx > 0 ? g.slice(0, idx).trim() || g : g;
+    };
+
     if (!pRows.length || !rows.length) {
       return {
-        items: pRows.map((p) => ({
-          p,
-          matched: null as FlowRow | null,
-          promptChanged: false,
-          imageChanged: false,
-        })),
+        items: pRows.map((p, rowIdx) => {
+          const explicitNewScript = String(p.spokenScript || '').trim();
+          const newScript = explicitNewScript || extractSpokenScriptFromPrompt(p.prompt || '');
+          const newScriptSource: 'column' | 'extracted' | 'none' = explicitNewScript
+            ? 'column'
+            : newScript
+              ? 'extracted'
+              : 'none';
+          return {
+            rowIdx,
+            p,
+            suiteName: getSuiteOfPasted(p.groupName, p.imageName),
+            matched: null as FlowRow | null,
+            promptChanged: false,
+            imageChanged: false,
+            oldScript: '',
+            oldScriptSource: 'none' as 'column' | 'extracted' | 'none',
+            newScript,
+            newScriptSource,
+            scriptChanged: false,
+            scriptSame: false,
+            onlyPresetChanged: false,
+          };
+        }),
+        explicitScriptCount,
+        matchedExplicitScriptCount: 0,
         matchedCount: 0,
         unmatchedCount: pRows.length,
         promptChangedCount: 0,
         imageChangedCount: 0,
+        scriptChangedCount: 0,
+        scriptSameCount: 0,
+        onlyPresetChangedCount: 0,
+        suites: [] as Array<{
+          suiteName: string;
+          total: number;
+          matched: number;
+          scriptChanged: number;
+          scriptSame: number;
+          unmatched: number;
+        }>,
       };
     }
     const usedIds = new Set<string>();
     let matchedCount = 0;
     let unmatchedCount = 0;
+    let matchedExplicitScriptCount = 0;
     let promptChangedCount = 0;
     let imageChangedCount = 0;
-    const items = pRows.map((p) => {
+    let scriptChangedCount = 0;
+    let scriptSameCount = 0;
+    let onlyPresetChangedCount = 0;
+    const suiteStatMap = new Map<
+      string,
+      {
+        suiteName: string;
+        total: number;
+        matched: number;
+        scriptChanged: number;
+        scriptSame: number;
+        unmatched: number;
+      }
+    >();
+
+    const items = pRows.map((p, rowIdx) => {
+      const suiteName = getSuiteOfPasted(p.groupName, p.imageName);
+      let sStat = suiteStatMap.get(suiteName);
+      if (!sStat) {
+        sStat = { suiteName, total: 0, matched: 0, scriptChanged: 0, scriptSame: 0, unmatched: 0 };
+        suiteStatMap.set(suiteName, sStat);
+      }
+      sStat.total++;
+
+      const explicitNewScript = String(p.spokenScript || '').trim();
+      const newScript = explicitNewScript || extractSpokenScriptFromPrompt(p.prompt || '');
+      const newScriptSource: 'column' | 'extracted' | 'none' = explicitNewScript
+        ? 'column'
+        : newScript
+          ? 'extracted'
+          : 'none';
       const matched = matchPastedRowToExisting(p, rows, usedIds);
       if (matched) {
         usedIds.add(matched.id);
         matchedCount++;
+        sStat.matched++;
+        if (explicitNewScript) matchedExplicitScriptCount++;
         const nextPrompt = String(p.prompt || '').trim();
         const promptChanged = Boolean(nextPrompt && nextPrompt !== String(matched.prompt || '').trim());
         const nextImg = String(p.imageName || '').trim();
@@ -452,16 +1108,116 @@ export default function FlowPool() {
             /\.(png|jpe?g|webp|gif|bmp|avif|heic)$/i.test(nextImg) &&
             nextImg.toLowerCase() !== String(matched.imageName || '').trim().toLowerCase(),
         );
+        const oldInfo = getRowSpokenScriptInfo(matched, state?.activeTaskTabId);
+        const oldScript = oldInfo.script;
+        const oldScriptSource = oldInfo.source;
+        const hasPastedContent = Boolean(nextPrompt || explicitNewScript);
+        const hasAnyScript = Boolean(oldScript || newScript);
+        const scriptChanged = Boolean(
+          hasPastedContent && hasAnyScript && normScript(oldScript) !== normScript(newScript),
+        );
+        const scriptSame = Boolean(hasPastedContent && hasAnyScript && !scriptChanged);
+        const onlyPresetChanged = Boolean(promptChanged && !scriptChanged && hasAnyScript);
+
         if (promptChanged) promptChangedCount++;
         if (imageChanged) imageChangedCount++;
-        return { p, matched, promptChanged, imageChanged };
+        if (scriptChanged) {
+          scriptChangedCount++;
+          sStat.scriptChanged++;
+        }
+        if (scriptSame) {
+          scriptSameCount++;
+          sStat.scriptSame++;
+        }
+        if (onlyPresetChanged) onlyPresetChangedCount++;
+
+        return {
+          rowIdx,
+          p,
+          suiteName,
+          matched,
+          promptChanged,
+          imageChanged,
+          oldScript,
+          oldScriptSource,
+          newScript,
+          newScriptSource,
+          scriptChanged,
+          scriptSame,
+          onlyPresetChanged,
+        };
       }
       unmatchedCount++;
-      return { p, matched: null, promptChanged: false, imageChanged: false };
+      sStat.unmatched++;
+      return {
+        rowIdx,
+        p,
+        suiteName,
+        matched: null,
+        promptChanged: false,
+        imageChanged: false,
+        oldScript: '',
+        oldScriptSource: 'none' as 'column' | 'extracted' | 'none',
+        newScript,
+        newScriptSource,
+        scriptChanged: false,
+        scriptSame: false,
+        onlyPresetChanged: false,
+      };
     });
-    return { items, matchedCount, unmatchedCount, promptChangedCount, imageChangedCount };
-  }, [pastePreview, rows]);
+    return {
+      items,
+      explicitScriptCount,
+      matchedExplicitScriptCount,
+      matchedCount,
+      unmatchedCount,
+      promptChangedCount,
+      imageChangedCount,
+      scriptChangedCount,
+      scriptSameCount,
+      onlyPresetChangedCount,
+      suites: [...suiteStatMap.values()],
+    };
+  }, [pastePreview, rows, state?.activeTaskTabId, scriptStoreVer]);
+
+  const filteredPasteItems = useMemo(() => {
+    return pasteMatchAnalysis.items.filter((item) => {
+      if (pasteSuiteFilter && item.suiteName !== pasteSuiteFilter) return false;
+      if (pasteScriptFilter === 'script_changed') return item.scriptChanged;
+      if (pasteScriptFilter === 'script_same') return item.scriptSame;
+      if (pasteScriptFilter === 'unmatched') return !item.matched;
+      return true;
+    });
+  }, [pasteMatchAnalysis.items, pasteScriptFilter, pasteSuiteFilter]);
+
+  const effectiveProblemTargetRows = useMemo(() => {
+    if (
+      onlyMarkScriptChanged &&
+      pasteMatchAnalysis.scriptChangedCount > 0 &&
+      pasteMatchAnalysis.scriptChangedCount < pasteMatchAnalysis.matchedCount
+    ) {
+      return pasteMatchAnalysis.items
+        .filter((it) => it.scriptChanged || !it.matched)
+        .map((it) => it.p);
+    }
+    return pastePreview?.rows || [];
+  }, [
+    onlyMarkScriptChanged,
+    pasteMatchAnalysis.items,
+    pasteMatchAnalysis.scriptChangedCount,
+    pasteMatchAnalysis.matchedCount,
+    pastePreview,
+  ]);
+
+  const effectiveProblemMatchedCount =
+    onlyMarkScriptChanged &&
+    pasteMatchAnalysis.scriptChangedCount > 0 &&
+    pasteMatchAnalysis.scriptChangedCount < pasteMatchAnalysis.matchedCount
+      ? pasteMatchAnalysis.scriptChangedCount
+      : pasteMatchAnalysis.matchedCount;
   const knownRowIdsRef = useRef<Set<string>>(new Set());
+  const lastVkReceiptTsRef = useRef<number>(0);
+
   useEffect(() => {
     if (!state) return;
     const allIds = rows.map((r) => r.id);
@@ -470,31 +1226,71 @@ export default function FlowPool() {
       setSelectedRowKeys([]);
       return;
     }
-    const known = knownRowIdsRef.current;
-    // 默认全选：首次加载或新粘贴进来的任务自动默认全选；用户手动取消勾选后保持用户的选择
-    const newlyAdded = allIds.filter((id) => !known.has(id));
     const validSet = new Set(allIds);
     knownRowIdsRef.current = validSet;
-    if (newlyAdded.length > 0) {
-      setSelectedRowKeys((prev) => {
-        const kept = prev.map(String).filter((id) => validSet.has(id));
-        return Array.from(new Set([...kept, ...newlyAdded]));
-      });
-    } else {
-      setSelectedRowKeys((prev) => {
-        const kept = prev.map(String).filter((id) => validSet.has(id));
-        return kept.length === prev.length ? prev : kept;
-      });
-    }
+    setSelectedRowKeys((prev) => {
+      const kept = prev.map(String).filter((id) => validSet.has(id));
+      return kept.length === prev.length ? prev : kept;
+    });
   }, [rows, !!state]);
+
+  useEffect(() => {
+    const receipt = state?.lastVkReturnReceipt;
+    if (!receipt || !receipt.ts) return;
+    if (lastVkReceiptTsRef.current === 0) {
+      // 首次挂载如果距离打回在 60 秒内，也自动勾选提醒
+      if (Date.now() - receipt.ts > 60000) {
+        lastVkReceiptTsRef.current = receipt.ts;
+        return;
+      }
+    }
+    if (receipt.ts <= lastVkReceiptTsRef.current) return;
+    lastVkReceiptTsRef.current = receipt.ts;
+    const currentIdSet = new Set(rows.map((r) => r.id));
+    const matchedInCurrentTab = (receipt.matchedIds || []).filter((id) => currentIdSet.has(id));
+    if (matchedInCurrentTab.length > 0) {
+      setSelectedRowKeys(matchedInCurrentTab);
+    }
+    message.info(
+      receipt.autoStart
+        ? `⚡ 收到 VideoKit 打回 ${receipt.matchedIds.length} 条问题片段，已直接开始重新生成！`
+        : `🔗 收到 VideoKit 打回 ${receipt.matchedIds.length} 条问题片段，已标记为「🔁 待重新生成」并自动勾选！`,
+      5,
+    );
+  }, [state?.lastVkReturnReceipt?.ts, rows]);
+
+  const targetRoundsSetting = Math.max(1, Number(settings?.generateRounds) || 1);
+
+  const countValidRowVersions = (r: FlowRow) => {
+    const isExcluded = (p: string) => {
+      const norm = p.replace(/\\/g, '/');
+      return norm.includes('/不合格/') || norm.includes('/不合格淘汰/') || norm.includes('/_旧视频回收站/');
+    };
+    if (Array.isArray(r.outputPaths) && r.outputPaths.length > 0) {
+      return r.outputPaths.filter((p) => p && !isExcluded(p)).length;
+    }
+    if (r.outputPath && !isExcluded(r.outputPath)) return 1;
+    return 0;
+  };
 
   const selectedStats = useMemo(() => {
     const selSet = new Set(selectedRowKeys.map(String));
-    let total = 0, pending = 0, ready = 0, failed = 0, done = 0, running = 0, forceRegen = 0;
+    let total = 0, pending = 0, ready = 0, multiRoundReady = 0, failed = 0, done = 0, running = 0, forceRegen = 0;
     for (const r of rows) {
       if (!selSet.has(r.id)) continue;
       total++;
-      if (r.status === 'pending' && r.imagePath && r.prompt && r.groupName) ready++;
+      const hasInputs = Boolean(r.imagePath && r.prompt && r.groupName);
+      if (r.status === 'pending' && hasInputs) {
+        ready++;
+        multiRoundReady++;
+      } else if (
+        targetRoundsSetting > 1 &&
+        hasInputs &&
+        (r.status === 'done' || r.status === 'generated') &&
+        countValidRowVersions(r) < targetRoundsSetting
+      ) {
+        multiRoundReady++;
+      }
       const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
       if (isMarkedRegen) forceRegen++;
       if (r.status === 'done' || r.status === 'generated') done++;
@@ -502,51 +1298,97 @@ export default function FlowPool() {
       else if (r.status === 'running' || r.status === 'assigned') running++;
       else if (!isMarkedRegen) pending++;
     }
-    return { total, pending, ready, failed, done, running, forceRegen, needSupplement: pending + failed };
-  }, [rows, selectedRowKeys]);
+    return { total, pending, ready, multiRoundReady, failed, done, running, forceRegen, needSupplement: pending + forceRegen + failed };
+  }, [rows, selectedRowKeys, targetRoundsSetting]);
 
   const stats = useMemo(() => {
     const c = {
       total: rows.length,
       pending: 0,
+      multiRoundReady: 0,
+      purePending: 0,
       running: 0,
       done: 0,
       failed: 0,
       missing: 0,
       forceRegen: 0,
+      hasClipCount: 0,
+      noClipCount: 0,
       reviewPass: 0,
       reviewUsable: 0,
       reviewReject: 0,
       reviewReviewed: 0,
       reviewPending: 0,
       reviewTotal: 0,
+      unqualifiedWithClipCount: 0,
+      qualifiedNotMovedCount: 0,
+      movedToRejectedCount: 0,
+      movedToSelectedCount: 0,
+      vkReturnPending: 0,
+      vkReturnRunning: 0,
+      vkReturnSynced: 0,
     };
     for (const r of rows) {
+      const hasInputs = Boolean(r.imagePath && r.prompt && r.groupName);
+      if (r.status === 'pending' && hasInputs) {
+        c.multiRoundReady++;
+      } else if (
+        targetRoundsSetting > 1 &&
+        hasInputs &&
+        (r.status === 'done' || r.status === 'generated') &&
+        countValidRowVersions(r) < targetRoundsSetting
+      ) {
+        c.multiRoundReady++;
+      }
       const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
       if (isMarkedRegen) c.forceRegen++;
       if (r.status === 'done' || r.status === 'generated') c.done++;
       else if (r.status === 'failed') c.failed++;
       else if (r.status === 'running' || r.status === 'assigned') c.running++;
-      else c.pending++;
+      else {
+        c.pending++;
+        if (!isMarkedRegen) c.purePending++;
+      }
       if (!r.imagePath && r.status === 'pending') c.missing++;
 
-      const hasVideo = Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated'));
+      if (r.vkReturnState === 'pending_regen') c.vkReturnPending++;
+      else if (r.vkReturnState === 'running_regen') c.vkReturnRunning++;
+      else if (r.vkReturnState === 'synced_back') c.vkReturnSynced++;
+
+      const clipPath = r.outputPath || r.rejectedOutputPath || '';
+      const hasVideo = Boolean(clipPath && (r.status === 'done' || r.status === 'generated' || (!r.forceRegenerate && (r.roundDone || 0) > 0)));
+      const normPath = clipPath.replace(/\\/g, '/');
+      const inRejectedDir = Boolean(r.rejectedOutputPath || normPath.includes('/不合格/') || normPath.includes('/不合格淘汰/'));
+      const inSelectedDir = Boolean(r.outputPath && normPath.includes('/已选素材/'));
+
+      if (hasVideo) {
+        c.hasClipCount++;
+        if (inRejectedDir) c.movedToRejectedCount++;
+        if (inSelectedDir) c.movedToSelectedCount++;
+      } else {
+        c.noClipCount++;
+      }
+
       if (r.reviewStatus === 'pass') {
         c.reviewPass++;
         c.reviewReviewed++;
+        if (hasVideo && !inSelectedDir) c.qualifiedNotMovedCount++;
       } else if (r.reviewStatus === 'usable') {
         c.reviewUsable++;
         c.reviewReviewed++;
+        if (hasVideo && !inSelectedDir) c.qualifiedNotMovedCount++;
       } else if (r.reviewStatus === 'reject') {
         c.reviewReject++;
         c.reviewReviewed++;
+        if (hasVideo && !inRejectedDir) c.unqualifiedWithClipCount++;
       } else if (hasVideo) {
         c.reviewPending++;
+        c.unqualifiedWithClipCount++;
       }
     }
     c.reviewTotal = c.reviewReviewed + c.reviewPending;
     return c;
-  }, [rows]);
+  }, [rows, targetRoundsSetting]);
 
   const rowGroupBuckets = useMemo(() => {
     const map = new Map<string, {
@@ -554,17 +1396,27 @@ export default function FlowPool() {
       rows: FlowRow[];
       total: number;
       pending: number;
+      purePending: number;
       running: number;
       done: number;
       failed: number;
       missing: number;
       forceRegen: number;
+      hasClipCount: number;
+      noClipCount: number;
       reviewPass: number;
       reviewUsable: number;
       reviewReject: number;
       reviewReviewed: number;
       reviewPending: number;
       reviewTotal: number;
+      unqualifiedWithClipCount: number;
+      qualifiedNotMovedCount: number;
+      movedToRejectedCount: number;
+      movedToSelectedCount: number;
+      vkReturnPending: number;
+      vkReturnRunning: number;
+      vkReturnSynced: number;
     }>();
     for (const r of rows) {
       const k = getRowGroupKey(r);
@@ -575,17 +1427,27 @@ export default function FlowPool() {
           rows: [],
           total: 0,
           pending: 0,
+          purePending: 0,
           running: 0,
           done: 0,
           failed: 0,
           missing: 0,
           forceRegen: 0,
+          hasClipCount: 0,
+          noClipCount: 0,
           reviewPass: 0,
           reviewUsable: 0,
           reviewReject: 0,
           reviewReviewed: 0,
           reviewPending: 0,
           reviewTotal: 0,
+          unqualifiedWithClipCount: 0,
+          qualifiedNotMovedCount: 0,
+          movedToRejectedCount: 0,
+          movedToSelectedCount: 0,
+          vkReturnPending: 0,
+          vkReturnRunning: 0,
+          vkReturnSynced: 0,
         };
         map.set(k, b);
       }
@@ -596,38 +1458,326 @@ export default function FlowPool() {
       if (r.status === 'done' || r.status === 'generated') b.done++;
       else if (r.status === 'failed') b.failed++;
       else if (r.status === 'running' || r.status === 'assigned') b.running++;
-      else b.pending++;
+      else {
+        b.pending++;
+        if (!isMarkedRegen) b.purePending++;
+      }
       if (!r.imagePath && r.status === 'pending') b.missing++;
 
-      const hasVideo = Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated'));
+      if (r.vkReturnState === 'pending_regen') b.vkReturnPending++;
+      else if (r.vkReturnState === 'running_regen') b.vkReturnRunning++;
+      else if (r.vkReturnState === 'synced_back') b.vkReturnSynced++;
+
+      const clipPath = r.outputPath || r.rejectedOutputPath || '';
+      const hasVideo = Boolean(clipPath && (r.status === 'done' || r.status === 'generated' || (!r.forceRegenerate && (r.roundDone || 0) > 0)));
+      const normPath = clipPath.replace(/\\/g, '/');
+      const inRejectedDir = Boolean(r.rejectedOutputPath || normPath.includes('/不合格/') || normPath.includes('/不合格淘汰/'));
+      const inSelectedDir = Boolean(r.outputPath && normPath.includes('/已选素材/'));
+
+      if (hasVideo) {
+        b.hasClipCount++;
+        if (inRejectedDir) b.movedToRejectedCount++;
+        if (inSelectedDir) b.movedToSelectedCount++;
+      } else {
+        b.noClipCount++;
+      }
+
       if (r.reviewStatus === 'pass') {
         b.reviewPass++;
         b.reviewReviewed++;
+        if (hasVideo && !inSelectedDir) b.qualifiedNotMovedCount++;
       } else if (r.reviewStatus === 'usable') {
         b.reviewUsable++;
         b.reviewReviewed++;
+        if (hasVideo && !inSelectedDir) b.qualifiedNotMovedCount++;
       } else if (r.reviewStatus === 'reject') {
         b.reviewReject++;
         b.reviewReviewed++;
+        if (hasVideo && !inRejectedDir) b.unqualifiedWithClipCount++;
       } else if (hasVideo) {
         b.reviewPending++;
+        b.unqualifiedWithClipCount++;
       }
       b.reviewTotal = b.reviewReviewed + b.reviewPending;
     }
     return Array.from(map.values());
   }, [rows]);
 
+  const groupStatusMatches = useCallback((g: (typeof rowGroupBuckets)[number], status: typeof rowGroupStatus) => {
+    const inVk = vkBatchGroups.includes(g.key) || g.rows.some((row) => Boolean(row.vkDeliveredAt));
+    if (status === 'vk') return inVk;
+    if (status === 'vk_returned') return g.vkReturnPending > 0 || g.vkReturnRunning > 0;
+    if (status === 'has_rejected_video') return g.reviewReject > 0 || g.forceRegen > 0;
+    if (status === 'review_pending') return g.reviewPending > 0;
+    // 推送是分组的附加状态，不能让已推送组从“全部”和真实生成/审核状态中消失。
+    if (status === 'approved') return g.total > 0 && g.rows.every((row) => Boolean(row.outputPath) && (row.status === 'done' || row.status === 'generated') && (row.reviewStatus === 'pass' || row.reviewStatus === 'usable'));
+    if (status === 'reviewed') return g.total > 0 && g.done === g.total && g.reviewReviewed === g.total;
+    if (status === 'reviewing') return g.reviewReviewed > 0 && (g.reviewReviewed < g.total || g.done < g.total);
+    if (status === 'generated') return g.total > 0 && g.done === g.total;
+    if (status === 'incomplete') return g.done < g.total || g.failed > 0 || g.running > 0;
+    if (status === 'running') return g.running > 0;
+    return true;
+  }, [vkBatchGroups]);
+  const rowSpokenScriptMap = useMemo(() => {
+    const m = new Map<string, { script: string; normScript: string; source: 'column' | 'extracted' | 'none' }>();
+    const curTabId = state?.activeTaskTabId;
+    for (const r of rows) {
+      const info = getRowSpokenScriptInfo(r, curTabId);
+      m.set(r.id, { script: info.script, normScript: normalizeScriptForCompare(info.script), source: info.source });
+    }
+    return m;
+  }, [rows, state?.activeTaskTabId, scriptStoreVer]);
+
+  const rowMatchesKeyword = useCallback(
+    (r: FlowRow, rawQuery: string): boolean => {
+      const kw = rawQuery.trim().toLowerCase();
+      if (!kw) return true;
+      if (getRowGroupKey(r).toLowerCase().includes(kw)) return true;
+      if (String(r.groupName || '').toLowerCase().includes(kw)) return true;
+      if (String(r.imageName || '').toLowerCase().includes(kw)) return true;
+      const scriptInfo = rowSpokenScriptMap.get(r.id);
+      if (scriptInfo?.script && scriptInfo.script.toLowerCase().includes(kw)) return true;
+      const normKw = normalizeScriptForCompare(rawQuery);
+      if (normKw.length >= 2 && scriptInfo?.normScript && scriptInfo.normScript.includes(normKw)) return true;
+      if (String(r.prompt || '').toLowerCase().includes(kw)) return true;
+      return false;
+    },
+    [rowSpokenScriptMap],
+  );
+
+  const groupSearchHitMap = useMemo(() => {
+    const m = new Map<string, { groupNameMatched: boolean; matchedRowIds: string[] }>();
+    const kw = rowGroupSearch.trim().toLowerCase();
+    for (const g of rowGroupBuckets) {
+      if (!kw) {
+        m.set(g.key, { groupNameMatched: true, matchedRowIds: g.rows.map((r) => r.id) });
+      } else {
+        const groupNameMatched = g.key.toLowerCase().includes(kw);
+        const matchedRowIds = g.rows.filter((r) => rowMatchesKeyword(r, rowGroupSearch)).map((r) => r.id);
+        m.set(g.key, { groupNameMatched, matchedRowIds });
+      }
+    }
+    return m;
+  }, [rowGroupBuckets, rowGroupSearch, rowMatchesKeyword]);
+
+  const searchedGroupBuckets = useMemo(
+    () =>
+      rowGroupBuckets.filter((g) => {
+        if (!rowGroupSearch.trim()) return true;
+        const hit = groupSearchHitMap.get(g.key);
+        return Boolean(hit && (hit.groupNameMatched || hit.matchedRowIds.length > 0));
+      }),
+    [rowGroupBuckets, rowGroupSearch, groupSearchHitMap],
+  );
+  const filteredGroupBuckets = useMemo(() => searchedGroupBuckets.filter((g) => groupStatusMatches(g, rowGroupStatus)), [searchedGroupBuckets, rowGroupStatus, groupStatusMatches]);
+  const searchMatchedRowIdsInFilteredGroups = useMemo(() => {
+    if (!rowGroupSearch.trim()) return [] as string[];
+    return filteredGroupBuckets.flatMap((g) => groupSearchHitMap.get(g.key)?.matchedRowIds || []);
+  }, [rowGroupSearch, filteredGroupBuckets, groupSearchHitMap]);
+  const enrichedVkBatches = useMemo(() => {
+    const normTaskDir = String(state?.currentTaskOutputDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const normBaseDir = String(settings?.outputDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const currentGroupKeySet = new Set(rowGroupBuckets.map((g) => g.key));
+
+    const parsed = vkBatches.map((batch) => {
+      const normPath = String(batch.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      const marker = '/VK推送批次/';
+      const markerIdx = normPath.lastIndexOf(marker);
+      const parentDirFull = markerIdx >= 0 ? normPath.slice(0, markerIdx) : '';
+      const parentFolder = parentDirFull
+        ? parentDirFull.split('/').pop() || ''
+        : String(batch.name.split('/')[0] || '').trim();
+      const pushDirName =
+        markerIdx >= 0
+          ? normPath.slice(markerIdx + marker.length)
+          : String(batch.name.split('/')[1] || batch.name || '').trim();
+
+      let readableTime = pushDirName;
+      let sortKey = '';
+      let timeInferred = false;
+
+      const fullMatch = pushDirName.match(/^(\d{4}-\d{2}-\d{2})[_T\s](\d{2})-(\d{2})(?:-(\d{2}))?$/);
+      const bareMatch = !fullMatch ? pushDirName.match(/^(\d{2})-(\d{2})(?:-(\d{2}))?$/) : null;
+      const parentDateMatch = parentFolder.match(/(\d{4}-\d{2}-\d{2})/);
+
+      if (fullMatch) {
+        const pushDate = fullMatch[1];
+        const pushClock = `${fullMatch[2]}:${fullMatch[3]}${fullMatch[4] ? `:${fullMatch[4]}` : ''}`;
+        readableTime = `${pushDate} ${pushClock}`;
+        sortKey = `${pushDate} ${fullMatch[2]}:${fullMatch[3]}:${fullMatch[4] || '00'}`;
+      } else if (bareMatch) {
+        const inferredDate = parentDateMatch ? parentDateMatch[1] : '';
+        const pushClock = `${bareMatch[1]}:${bareMatch[2]}${bareMatch[3] ? `:${bareMatch[3]}` : ''}`;
+        readableTime = inferredDate ? `${inferredDate} ${pushClock}` : pushClock;
+        sortKey = `${inferredDate || '1970-01-01'} ${bareMatch[1]}:${bareMatch[2]}:${bareMatch[3] || '00'}`;
+        timeInferred = Boolean(inferredDate);
+      } else {
+        sortKey = `${parentDateMatch ? parentDateMatch[1] : '1970-01-01'} ${pushDirName}`;
+      }
+
+      const dirMatched = Boolean(normTaskDir && normTaskDir !== normBaseDir && parentDirFull === normTaskDir);
+      const matchedCurrentGroups = batch.groups.filter((g) => currentGroupKeySet.has(g));
+      const isCurrentTab = dirMatched || matchedCurrentGroups.length > 0;
+      const signature = `${pushDirName}||${[...batch.groups].sort().join('\n')}`;
+      const displayLabel = `${readableTime} 推送（目录：${parentFolder}）`;
+
+      return {
+        ...batch,
+        parentDirFull,
+        parentFolder,
+        pushDirName,
+        readableTime,
+        sortKey,
+        timeInferred,
+        dirMatched,
+        matchedCurrentGroups,
+        isCurrentTab,
+        signature,
+        displayLabel,
+        duplicateOf: '' as string,
+      };
+    });
+
+    // 按实际推送时间从新到旧排序；同时间戳时优先展示目录名更完整的一条（例如 2026-11-09-第一批 优先于 2026-11-09）
+    parsed.sort((a, b) => {
+      if (a.sortKey !== b.sortKey) return b.sortKey.localeCompare(a.sortKey);
+      if (a.dirMatched !== b.dirMatched) return a.dirMatched ? -1 : 1;
+      return b.parentFolder.length - a.parentFolder.length;
+    });
+
+    const seenSig = new Map<string, string>();
+    for (const item of parsed) {
+      if (item.groups.length > 0) {
+        const firstParent = seenSig.get(item.signature);
+        if (firstParent && firstParent !== item.parentFolder) {
+          item.duplicateOf = firstParent;
+        } else if (!firstParent) {
+          seenSig.set(item.signature, item.parentFolder);
+        }
+      }
+    }
+
+    return parsed;
+  }, [vkBatches, state?.currentTaskOutputDir, settings?.outputDir, rowGroupBuckets]);
+
+  const currentTabVkBatches = useMemo(
+    () =>
+      enrichedVkBatches
+        .filter((b) => b.isCurrentTab)
+        .sort((a, b) => {
+          if (a.dirMatched !== b.dirMatched) return a.dirMatched ? -1 : 1;
+          return b.sortKey.localeCompare(a.sortKey);
+        }),
+    [enrichedVkBatches],
+  );
+
+  const otherVkBatches = useMemo(
+    () => enrichedVkBatches.filter((b) => !b.isCurrentTab),
+    [enrichedVkBatches],
+  );
+
+  const vkGroupSections = useMemo(() => {
+    const sections = enrichedVkBatches
+      .map((batch) => ({
+        key: batch.path,
+        label: batch.displayLabel,
+        groups: filteredGroupBuckets.filter((g) => batch.groups.includes(g.key)),
+      }))
+      .filter((section) => section.groups.length > 0);
+    const listed = new Set(sections.flatMap((section) => section.groups.map((g) => g.key)));
+    const unassigned = filteredGroupBuckets.filter((g) => !listed.has(g.key));
+    if (unassigned.length) sections.push({ key: 'unassigned', label: '已送入 VK · 未关联批次文件夹', groups: unassigned });
+    return sections;
+  }, [enrichedVkBatches, filteredGroupBuckets]);
+
+  const groupCellLayout = useMemo(() => {
+    const measure = measureGroupTextWidth;
+
+    const maxIdxStr = `${Math.max(rowGroupBuckets.length, 1)}.`;
+    const indexColWidth = Math.max(20, Math.ceil(measure(maxIdxStr, '500 12px')) + 2);
+
+    let maxNamePx = 120;
+    let maxRowBodyPx = 220;
+    const metaByKey = new Map<
+      string,
+      {
+        detailItems: Array<{ text: string; tone?: 'muted' | 'success' | 'danger' }>;
+        tooltipParts: string[];
+      }
+    >();
+
+    for (const g of rowGroupBuckets) {
+      const passedCount = g.reviewPass + g.reviewUsable;
+      const allClipReady = g.noClipCount === 0 && g.vkReturnPending === 0 && g.vkReturnRunning === 0;
+      const allApproved = g.total > 0 && allClipReady && passedCount === g.total;
+      const inVk = vkBatchGroups.includes(g.key) || g.rows.some((row) => Boolean(row.vkDeliveredAt));
+
+      const detailItems: Array<{ text: string; tone?: 'muted' | 'success' | 'danger' }> = [];
+      if (g.vkReturnRunning > 0) {
+        detailItems.push({ text: `VK重跑中 ${g.vkReturnRunning}`, tone: 'danger' });
+      }
+      if (g.vkReturnPending > 0) {
+        detailItems.push({ text: `VK打回待重跑 ${g.vkReturnPending}`, tone: 'danger' });
+      }
+      if (g.vkReturnSynced > 0 && g.vkReturnPending === 0 && g.vkReturnRunning === 0) {
+        detailItems.push({ text: `VK重跑已回传 ${g.vkReturnSynced}` });
+      }
+      if (allApproved) {
+        detailItems.push({ text: `全部合格 (${g.total}/${g.total})`, tone: 'success' });
+      } else {
+        if (passedCount > 0) {
+          detailItems.push({ text: `合格 ${passedCount}` });
+        }
+        if (g.reviewReject > 0) {
+          detailItems.push({ text: `不合格 ${g.reviewReject}`, tone: 'danger' });
+        }
+        if (g.reviewPending > 0) {
+          detailItems.push({ text: `有片待审 ${g.reviewPending}` });
+        }
+        if (g.noClipCount > 0) {
+          detailItems.push({ text: `未出片 ${g.noClipCount}` });
+        }
+        if (g.failed > 0) {
+          detailItems.push({ text: `失败 ${g.failed}`, tone: 'danger' });
+        }
+      }
+      if (inVk) {
+        detailItems.push({ text: '已推VK' });
+      }
+      if (!detailItems.length) {
+        detailItems.push({ text: `共 ${g.total}` });
+      }
+
+      const tooltipParts = [`共 ${g.total} 条`, ...detailItems.map((d) => d.text)];
+      metaByKey.set(g.key, { detailItems, tooltipParts });
+
+      const namePx = measure(g.key, '600 12.5px');
+      if (namePx > maxNamePx) maxNamePx = namePx;
+
+      const joinedDetails = detailItems.map((d) => d.text).join(' · ');
+      const detailsPx = measure(joinedDetails, '400 11.5px');
+      const rowBodyPx = namePx + 16 + detailsPx;
+      if (rowBodyPx > maxRowBodyPx) maxRowBodyPx = rowBodyPx;
+    }
+
+    // Cell width anchored to the longest full group name + plain-text detail list so cells align cleanly
+    const cellMinWidth = Math.ceil(26 + 16 + indexColWidth + 16 + Math.max(maxNamePx + 140, maxRowBodyPx) + 20);
+    return { cellMinWidth, indexColWidth, metaByKey };
+  }, [rowGroupBuckets, vkBatchGroups]);
+
   const currentGroupBucket = useMemo(() => {
     if (!rowGroupBuckets.length) return null;
+    if (rowGroupSearch.trim() && filteredGroupBuckets.length > 0) {
+      return filteredGroupBuckets.find((b) => b.key === activeRowGroup) || filteredGroupBuckets[0];
+    }
     return rowGroupBuckets.find((b) => b.key === activeRowGroup) || rowGroupBuckets[0];
-  }, [rowGroupBuckets, activeRowGroup]);
+  }, [rowGroupBuckets, filteredGroupBuckets, activeRowGroup, rowGroupSearch]);
 
   const scopedRows = useMemo(() => {
-    if (rowGroupMode === 'group' && currentGroupBucket) {
-      return currentGroupBucket.rows;
-    }
-    return rows;
-  }, [rowGroupMode, currentGroupBucket, rows]);
+    const base = rowGroupMode === 'group' && currentGroupBucket ? currentGroupBucket.rows : rows;
+    if (!rowGroupSearch.trim()) return base;
+    return base.filter((r) => rowMatchesKeyword(r, rowGroupSearch));
+  }, [rowGroupMode, currentGroupBucket, rows, rowGroupSearch, rowMatchesKeyword]);
 
   const scopedStats = useMemo(() => {
     if (rowGroupMode === 'group' && currentGroupBucket) {
@@ -636,28 +1786,103 @@ export default function FlowPool() {
     return stats;
   }, [rowGroupMode, currentGroupBucket, stats]);
 
+  const matchRowFilter = useCallback((r: FlowRow, filter: string): boolean => {
+    const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
+    const hasClip = Boolean((r.outputPath || r.rejectedOutputPath) && (r.status === 'done' || r.status === 'generated'));
+    switch (filter) {
+      case 'vk_return_all':
+        return r.vkReturnState === 'pending_regen' || r.vkReturnState === 'running_regen' || r.vkReturnState === 'synced_back';
+      case 'pending':
+        return r.status === 'pending' && !isMarkedRegen;
+      case 'regen':
+        return isMarkedRegen;
+      case 'running':
+        return r.status === 'running' || r.status === 'assigned';
+      case 'done':
+        return hasClip;
+      case 'failed':
+        return r.status === 'failed';
+      case 'missing':
+        return !r.imagePath && r.status === 'pending';
+      case 'review_pending':
+        return hasClip && !r.reviewStatus;
+      case 'review_pass':
+        return r.reviewStatus === 'pass' || r.reviewStatus === 'usable';
+      case 'review_reject':
+        return r.reviewStatus === 'reject';
+      default:
+        return true;
+    }
+  }, []);
+
   const filteredRows = useMemo(() => {
     const selected = new Set(selectedRowKeys.map(String));
     const visibleRows = showSelectedOnly ? scopedRows.filter((r) => selected.has(String(r.id))) : scopedRows;
-    switch (rowFilter) {
-      case 'pending': return visibleRows.filter((r) => r.status === 'pending');
-      case 'regen': return visibleRows.filter((r) => r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || '')));
-      case 'running': return visibleRows.filter((r) => r.status === 'running' || r.status === 'assigned');
-      case 'done': return visibleRows.filter((r) => r.status === 'done' || r.status === 'generated');
-      case 'failed': return visibleRows.filter((r) => r.status === 'failed');
-      case 'missing': return visibleRows.filter((r) => !r.imagePath && r.status === 'pending');
-      case 'review_pending': return visibleRows.filter((r) => Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated')) && !r.reviewStatus);
-      case 'review_pass': return visibleRows.filter((r) => r.reviewStatus === 'pass' || r.reviewStatus === 'usable');
-      case 'review_reject': return visibleRows.filter((r) => r.reviewStatus === 'reject');
-      default: return visibleRows;
+    if (rowFilter === 'all') return visibleRows;
+    return visibleRows.filter((r) => matchRowFilter(r, rowFilter));
+  }, [scopedRows, rowFilter, selectedRowKeys, showSelectedOnly, matchRowFilter]);
+
+  /** 计算已勾选但不在当前可见列表中的任务分布，供一键跳转定位 */
+  const selectionVisibilityInfo = useMemo(() => {
+    const selSet = new Set(selectedRowKeys.map(String));
+    if (!selSet.size) {
+      return { visibleCount: 0, hiddenCount: 0, hiddenBuckets: [] as Array<{ key: string; groupKey: string; filterKey: string; filterLabel: string; count: number }> };
     }
-  }, [scopedRows, rowFilter, selectedRowKeys, showSelectedOnly]);
+    const visibleSet = new Set(filteredRows.map((r) => String(r.id)));
+    let visibleCount = 0;
+    const bucketMap = new Map<string, { key: string; groupKey: string; filterKey: string; filterLabel: string; count: number }>();
+
+    const describeRowFilter = (r: FlowRow): { filterKey: string; filterLabel: string } => {
+      if (r.vkReturnState === 'pending_regen' || r.vkReturnState === 'running_regen') {
+        return { filterKey: 'vk_return_all', filterLabel: '🔗 VK打回待重跑/重跑中' };
+      }
+      const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
+      if (isMarkedRegen) return { filterKey: 'regen', filterLabel: '🔁 待重新生成' };
+      if (r.status === 'running' || r.status === 'assigned') return { filterKey: 'running', filterLabel: '🔄 生成进行中' };
+      if (r.status === 'failed') return { filterKey: 'failed', filterLabel: '❌ 生成失败' };
+      if (!r.imagePath && r.status === 'pending') return { filterKey: 'missing', filterLabel: '🖼️ 缺原图素材' };
+      if (r.status === 'pending') return { filterKey: 'pending', filterLabel: '⏳ 未出片·待生成' };
+      if (r.reviewStatus === 'reject') return { filterKey: 'review_reject', filterLabel: '🗑️ 有片段·但不合格' };
+      if (r.reviewStatus === 'pass' || r.reviewStatus === 'usable') return { filterKey: 'review_pass', filterLabel: '✓ 有片段·审核合格' };
+      return { filterKey: 'review_pending', filterLabel: '⏳ 有片段·待审核' };
+    };
+
+    for (const r of rows) {
+      if (!selSet.has(String(r.id))) continue;
+      if (visibleSet.has(String(r.id))) {
+        visibleCount++;
+      } else {
+        const gKey = getRowGroupKey(r);
+        const { filterKey, filterLabel } = describeRowFilter(r);
+        const bKey = `${gKey}__${filterKey}`;
+        let b = bucketMap.get(bKey);
+        if (!b) {
+          b = { key: bKey, groupKey: gKey, filterKey, filterLabel, count: 0 };
+          bucketMap.set(bKey, b);
+        }
+        b.count++;
+      }
+    }
+    const hiddenBuckets = Array.from(bucketMap.values());
+    const hiddenCount = Math.max(0, selSet.size - visibleCount);
+    return { visibleCount, hiddenCount, hiddenBuckets };
+  }, [rows, selectedRowKeys, filteredRows]);
 
   useEffect(() => {
     setRowPage((page) => Math.min(page, Math.max(1, Math.ceil(filteredRows.length / rowPageSize))));
   }, [filteredRows.length, rowPageSize]);
 
   // ───────── 账号
+  const accountLookupMaps = useMemo(() => {
+    const byId = new Map<number, AccountItem>();
+    const byEmail = new Map<string, AccountItem>();
+    for (const a of accounts) {
+      byId.set(a.id, a);
+      if (a.email) byEmail.set(a.email.trim().toLowerCase(), a);
+    }
+    return { byId, byEmail };
+  }, [accounts]);
+
   const tagCounts = useMemo(() => {
     const map = new Map<string, number>();
     let untagged = 0;
@@ -669,18 +1894,26 @@ export default function FlowPool() {
   }, [accounts]);
 
   const allTags = useMemo(() => Array.from(tagCounts.map.keys()).sort(), [tagCounts]);
-  const excludedGroups = settings?.excludedGroups || [];
-  const selectedIds = settings?.accountIds || [];
+  const excludedGroups = settings?.excludedGroups || EMPTY_STR_ARRAY;
+  const selectedIds = settings?.accountIds || EMPTY_NUM_ARRAY;
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const slotOf = (id: number) => state?.slots.find((s) => s.accountId === id);
+
+  const slotByAccountId = useMemo(() => {
+    const m = new Map<number, FlowSlotView>();
+    for (const s of state?.slots || EMPTY_SLOT_ARRAY) {
+      m.set(s.accountId, s);
+    }
+    return m;
+  }, [state?.slots]);
+  const slotOf = useCallback((id: number) => slotByAccountId.get(id), [slotByAccountId]);
 
   const accountBatches: FlowAccountBatchPreset[] = useMemo(() => {
     if (Array.isArray(settings?.accountBatches) && settings!.accountBatches.length > 0) {
       return settings!.accountBatches;
     }
     return [
-      { id: 'batch_1', name: '第一批账号', groups: settings?.enabledGroups || [], accountIds: selectedIds },
-      { id: 'batch_2', name: '第二批账号', groups: [], accountIds: [] },
+      { id: 'batch_1', name: '第一批账号', groups: settings?.enabledGroups || EMPTY_STR_ARRAY, accountIds: selectedIds },
+      { id: 'batch_2', name: '第二批账号', groups: EMPTY_STR_ARRAY, accountIds: EMPTY_NUM_ARRAY },
     ];
   }, [settings?.accountBatches, settings?.enabledGroups, selectedIds]);
 
@@ -696,150 +1929,62 @@ export default function FlowPool() {
     [accountBatches, activeBatchId],
   );
   const activeBatch = accountBatches[activeBatchIndex] || accountBatches[0];
-  const enabledGroups = activeBatch?.groups || settings?.enabledGroups || [];
+  const enabledGroups = activeBatch?.groups || settings?.enabledGroups || EMPTY_STR_ARRAY;
 
-  const todayStr = useMemo(() => {
+  // 自然日边界（仅随自然日变化更新，避免每次 state 推送重新分配 Date）
+  const nowMinuteKey = Math.floor(Date.now() / 60000);
+  const dayBounds = useMemo(() => {
     const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }, [state]);
-
-  const getAccountLastTime = useCallback((a: AccountItem) => {
-    const rec = state?.accountRecords?.[a.id];
-    const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
-    return timeBasis === 'any' ? Math.max(poolTs, a.lastOpenedAt || 0) : poolTs;
-  }, [state?.accountRecords, timeBasis]);
-
-  const getAccountPoints = useCallback((a: AccountItem): number | null | undefined => {
-    const slot = state?.slots.find((s) => s.accountId === a.id);
-    const st = state?.accountStates?.[a.id];
-    return slot ? slot.points : (st?.points ?? state?.accountRecords?.[a.id]?.lastPoints);
-  }, [state?.slots, state?.accountStates, state?.accountRecords]);
-
-  const getAccountTodayCount = useCallback((a: AccountItem): number => {
-    const rec = state?.accountRecords?.[a.id];
-    return rec?.dayKey === todayStr ? (rec?.dayGenerated || 0) : 0;
-  }, [state?.accountRecords, todayStr]);
-
-  const getAccountTotalCount = useCallback((a: AccountItem): number => {
-    return state?.accountRecords?.[a.id]?.totalGenerated ?? 0;
-  }, [state?.accountRecords]);
-
-  // 判断该账号上次使用后，是否已经跨过了它的「每日更新点数时间」（24h制 HH:mm），并综合两个时间计算实时冷却状态
-  const getResetStatus = useCallback((a: AccountItem): {
-    resetTime: string;
-    refreshedSinceUse: boolean;
-    latestResetTs: number;
-    inCooldown: boolean;
-    cooldownMessage: string;
-  } => {
-    const rec = state?.accountRecords?.[a.id];
-    const rt = rec?.pointsResetTime || '';
-    const m = rt.match(/^(\d{2}):(\d{2})$/);
-    const now = new Date();
-    const nowTs = now.getTime();
-    const baseExhaustTs = rec?.exhaustedAt || 0;
-    const poolTs = Math.max(baseExhaustTs, rec?.lastUsedAt || 0) || rec?.lastRunAt || 0;
-    const cost = Math.max(10, settings?.costPerTask || 12);
-    const pts = getAccountPoints(a);
-
-    // 0) 如果今天被标记了异常（且尚未清除或缓解），当天不再继续使用，次日自动恢复复测
-    const isAbnormalToday =
-      (rec?.abnormalCount || 0) > 0 &&
-      !rec?.abnormalRelieved &&
-      (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === now.toDateString()));
-    if (isAbnormalToday) {
-      return {
-        resetTime: rt,
-        refreshedSinceUse: false,
-        latestResetTs: 0,
-        inCooldown: true,
-        cooldownMessage: '🚨 今日触发异常限制，当天暂停使用（次日自动复测）',
-      };
-    }
-
-    // 1) 主要根据「每日更新点数时间 (pointsResetTime)」计算
-    if (m) {
-      const h = parseInt(m[1], 10);
-      const min = parseInt(m[2], 10);
-      const todayReset = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, min, 0, 0).getTime();
-      const latestResetTs = nowTs >= todayReset ? todayReset : todayReset - 24 * 3600 * 1000;
-      const nextResetTs = nowTs >= todayReset ? todayReset + 24 * 3600 * 1000 : todayReset;
-      const refreshedSinceUse = poolTs > 0 && poolTs < latestResetTs;
-      if (refreshedSinceUse) {
-        return { resetTime: rt, refreshedSinceUse: true, latestResetTs, inCooldown: false, cooldownMessage: `已于 ${rt} 刷新积分` };
-      }
-      const isKnownExhausted = baseExhaustTs > 0 || (pts != null && pts < cost);
-      if (isKnownExhausted && nextResetTs > nowTs) {
-        const leftMs = nextResetTs - nowTs;
-        const leftH = Math.floor(leftMs / 3600000);
-        const leftM = Math.max(1, Math.ceil((leftMs % 3600000) / 60000));
-        const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后` : `约 ${leftM} 分钟后`;
-        return {
-          resetTime: rt,
-          refreshedSinceUse: false,
-          latestResetTs,
-          inCooldown: true,
-          cooldownMessage: `积分已用完，${rt} 刷新（${timeDesc}）`,
-        };
-      }
-      return { resetTime: rt, refreshedSinceUse: false, latestResetTs, inCooldown: false, cooldownMessage: '' };
-    }
-
-    // 2) 次要根据「最近使用时间 (lastUsedAt) / 耗尽时间 (exhaustedAt) + 冷却时长」兜底计算
-    const cooldownMs = Math.max(0, settings?.exhaustedCooldownHours ?? 24) * 3600 * 1000;
-    const isKnownExhausted = baseExhaustTs > 0 || (pts != null && pts < cost);
-    if (isKnownExhausted && cooldownMs > 0) {
-      const startTs = (rec?.lastUsedAt && (!baseExhaustTs || rec.lastUsedAt <= baseExhaustTs))
-        ? rec.lastUsedAt
-        : (baseExhaustTs || poolTs);
-      if (startTs > 0 && nowTs - startTs < cooldownMs) {
-        const leftMs = cooldownMs - (nowTs - startTs);
-        const leftH = Math.floor(leftMs / 3600000);
-        const leftM = Math.max(1, Math.ceil((leftMs % 3600000) / 60000));
-        const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后再用` : `约 ${leftM} 分钟后再用`;
-        return {
-          resetTime: '',
-          refreshedSinceUse: false,
-          latestResetTs: 0,
-          inCooldown: true,
-          cooldownMessage: `积分已用完，${timeDesc}`,
-        };
-      }
-    }
-    return { resetTime: '', refreshedSinceUse: false, latestResetTs: 0, inCooldown: false, cooldownMessage: '' };
-  }, [state?.accountRecords, settings?.costPerTask, settings?.exhaustedCooldownHours, getAccountPoints, todayStr]);
+    const year = d.getFullYear();
+    const month = d.getMonth();
+    const date = d.getDate();
+    const todayStrVal = `${year}-${pad2(month + 1)}-${pad2(date)}`;
+    const todayStartTs = new Date(year, month, date, 0, 0, 0, 0).getTime();
+    const tomorrowStartTs = new Date(year, month, date + 1, 0, 0, 0, 0).getTime();
+    return { year, month, date, todayStr: todayStrVal, todayStartTs, tomorrowStartTs };
+  }, [nowMinuteKey]);
+  const todayStr = dayBounds.todayStr;
 
   const isUsedToday = useCallback((id: number) => {
     const rec = state?.accountRecords?.[id];
+    if (rec?.dayKey === dayBounds.todayStr) return true;
     const ts = rec?.lastUsedAt || rec?.lastRunAt;
     if (!ts) return false;
-    return new Date(ts).toDateString() === new Date().toDateString() || rec?.dayKey === todayStr;
-  }, [state?.accountRecords, todayStr]);
+    return ts >= dayBounds.todayStartTs && ts < dayBounds.tomorrowStartTs;
+  }, [state?.accountRecords, dayBounds]);
 
   // 1) 按「账号批次预设（后面批次重复分组的账号，以第一批/前序批次为准自动去重）」和「排除分组」计算每个批次的账号池
   const batchBuckets = useMemo(() => {
-    const baseAccounts = accounts.filter((a) => {
-      if (excludedGroups.length) {
-        if (excludedGroups.includes(UNTAGGED_KEY) && a.tags.length === 0) return false;
-        if (a.tags.some((t) => excludedGroups.includes(t))) return false;
-      }
-      return true;
-    });
+    const excludedSet = excludedGroups.length ? new Set(excludedGroups) : null;
+    const excludeUntagged = excludedSet ? excludedSet.has(UNTAGGED_KEY) : false;
+    const baseAccounts = excludedSet
+      ? accounts.filter((a) => {
+          if (excludeUntagged && a.tags.length === 0) return false;
+          for (let i = 0; i < a.tags.length; i++) {
+            if (excludedSet.has(a.tags[i])) return false;
+          }
+          return true;
+        })
+      : accounts;
 
     const claimedByEarlier = new Set<number>();
     const claimedByBatchName = new Map<number, string>();
     const anyBatchHasGroups = accountBatches.some((x) => Array.isArray(x.groups) && x.groups.length > 0);
 
     const buckets = accountBatches.map((b, idx) => {
-      const gList = Array.isArray(b.groups) ? b.groups : [];
+      const gList = Array.isArray(b.groups) ? b.groups : EMPTY_STR_ARRAY;
       let raw: AccountItem[];
       if (gList.length === 0) {
         raw = idx === 0 && !anyBatchHasGroups ? baseAccounts : [];
       } else {
+        const gSet = new Set(gList);
+        const matchUntaggedFlag = gSet.has(UNTAGGED_KEY);
         raw = baseAccounts.filter((a) => {
-          const matchUntagged = gList.includes(UNTAGGED_KEY) && a.tags.length === 0;
-          const matchTag = a.tags.some((t) => gList.includes(t));
-          return matchUntagged || matchTag;
+          if (matchUntaggedFlag && a.tags.length === 0) return true;
+          for (let i = 0; i < a.tags.length; i++) {
+            if (gSet.has(a.tags[i])) return true;
+          }
+          return false;
         });
       }
       const earlierClaimedIds = new Set(claimedByEarlier);
@@ -863,19 +2008,38 @@ export default function FlowPool() {
   }, [accounts, excludedGroups, accountBatches]);
 
   const activeBucket = batchBuckets.buckets[activeBatchIndex] || batchBuckets.buckets[0];
-  const groupFilteredAccounts = useMemo(() => activeBucket?.dedupedAccounts || [], [activeBucket]);
+  const groupFilteredAccounts = useMemo(() => activeBucket?.dedupedAccounts || ([] as AccountItem[]), [activeBucket]);
 
-  // 为当前批次的「参与分组」下拉框计算每个分组的总数与去重后可用数（后面批次以第一批为准）
+  // 为当前批次的「参与分组」下拉框单遍统计每个分组的总数与去重后可用数（后面批次以第一批为准）
   const groupSelectOptions = useMemo(() => {
+    if (mainTabKey !== 'accounts') return [];
     const earlierIds = activeBucket?.earlierClaimedIds || new Set<number>();
     const earlierBatches = accountBatches.slice(0, activeBatchIndex);
+    const totalByTag = new Map<string, number>();
+    const availByTag = new Map<string, number>();
+    let totalUntagged = 0;
+    let availUntagged = 0;
+
+    for (const a of batchBuckets.baseAccounts) {
+      const isAvail = activeBatchIndex === 0 || !earlierIds.has(a.id);
+      if (a.tags.length === 0) {
+        totalUntagged++;
+        if (isAvail) availUntagged++;
+      } else {
+        for (let i = 0; i < a.tags.length; i++) {
+          const t = a.tags[i];
+          totalByTag.set(t, (totalByTag.get(t) || 0) + 1);
+          if (isAvail) availByTag.set(t, (availByTag.get(t) || 0) + 1);
+        }
+      }
+    }
+
     const opts = allTags.map((t) => {
-      const matching = batchBuckets.baseAccounts.filter((a) => a.tags.includes(t));
-      const totalCnt = matching.length;
+      const totalCnt = totalByTag.get(t) || 0;
       if (activeBatchIndex === 0) {
         return { value: t, label: `${t} (${totalCnt})` };
       }
-      const availCnt = matching.filter((a) => !earlierIds.has(a.id)).length;
+      const availCnt = availByTag.get(t) || 0;
       const usedIn = earlierBatches.filter((eb) => (eb.groups || []).includes(t)).map((eb) => eb.name.replace(/账号$/, ''));
       if (usedIn.length > 0) {
         return { value: t, label: `${t} (可用${availCnt}/${totalCnt} · 已在${usedIn.join('/')})` };
@@ -886,61 +2050,211 @@ export default function FlowPool() {
       return { value: t, label: `${t} (${totalCnt})` };
     });
     if (tagCounts.untagged > 0) {
-      const untaggedList = batchBuckets.baseAccounts.filter((a) => a.tags.length === 0);
-      const totalU = untaggedList.length;
-      const availU = activeBatchIndex === 0 ? totalU : untaggedList.filter((a) => !earlierIds.has(a.id)).length;
       opts.push({
         value: UNTAGGED_KEY,
-        label: activeBatchIndex > 0 && availU < totalU ? `无分组标签 (去重后${availU}/共${totalU})` : `无分组标签 (${totalU})`,
+        label: activeBatchIndex > 0 && availUntagged < totalUntagged ? `无分组标签 (去重后${availUntagged}/共${totalUntagged})` : `无分组标签 (${totalUntagged})`,
       });
     }
     return opts;
-  }, [allTags, tagCounts.untagged, batchBuckets.baseAccounts, activeBucket, accountBatches, activeBatchIndex]);
+  }, [mainTabKey, allTags, tagCounts.untagged, batchBuckets.baseAccounts, activeBucket, accountBatches, activeBatchIndex]);
+
+  const excludedGroupSelectOptions = useMemo(() => {
+    if (mainTabKey !== 'accounts') return [];
+    return [
+      ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
+      ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
+    ];
+  }, [mainTabKey, allTags, tagCounts]);
 
   // 统计当前参与账号池（groupFilteredAccounts）内部的「子标签」分布
   const poolSubTags = useMemo(() => {
     const hideSet = enabledGroups.length === 1 ? new Set(enabledGroups) : new Set<string>();
+    if (mainTabKey !== 'accounts') {
+      return { entries: [] as Array<[string, number]>, noSubTag: 0, hideSet };
+    }
     const map = new Map<string, number>();
     let noSubTag = 0;
     for (const a of groupFilteredAccounts) {
-      const sub = a.tags.filter((t) => !hideSet.has(t));
-      if (!sub.length) noSubTag++;
-      for (const t of sub) map.set(t, (map.get(t) || 0) + 1);
+      let hasSub = false;
+      for (let i = 0; i < a.tags.length; i++) {
+        const t = a.tags[i];
+        if (!hideSet.has(t)) {
+          hasSub = true;
+          map.set(t, (map.get(t) || 0) + 1);
+        }
+      }
+      if (!hasSub) noSubTag++;
     }
     const entries = Array.from(map.entries()).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0], 'zh'));
     return { entries, noSubTag, hideSet };
-  }, [groupFilteredAccounts, enabledGroups]);
+  }, [mainTabKey, groupFilteredAccounts, enabledGroups]);
 
-  // 统计时间 / 积分 / 产出 / 异常各筛选项在当前参与池中的实时数量
-  const filterCounts = useMemo(() => {
-    const now = Date.now();
-    const H = 3600 * 1000;
-    const maxV = settings?.maxPerAccount || 4;
-    const cost = Math.max(10, settings?.costPerTask || 12);
-    const c = {
+  // 单遍预计算账号池全部派生状态、筛选项计数与快捷状态统计（仅在查看「账号池」标签时激活计算）
+  const accountComputedBundle = useMemo(() => {
+    type ResetStatusInfo = {
+      resetTime: string;
+      refreshedSinceUse: boolean;
+      latestResetTs: number;
+      inCooldown: boolean;
+      cooldownMessage: string;
+    };
+    type AccountComputedMeta = {
+      poolTs: number;
+      lastTime: number;
+      pts: number | null | undefined;
+      todayCount: number;
+      totalCount: number;
+      abn: number;
+      relieved: boolean;
+      isAbnToday: boolean;
+      resetStatus: ResetStatusInfo;
+      isExh: boolean;
+      canUseNow: boolean;
+      vf: {
+        isSelected: boolean;
+        isRunningNow: boolean;
+        isWaitingNow: boolean;
+        isExhaustedNow: boolean;
+        isProblemNow: boolean;
+      };
+    };
+
+    const emptyCounts = {
       out_6h: 0, out_12h: 0, out_24h: 0, out_48h: 0, never: 0,
       in_6h: 0, in_12h: 0, in_24h: 0,
       gt_50: 0, ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
       usable_now: 0, today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
       abn_0: 0, abn_today: 0, abn_relieved: 0, abn_1: 0, abn_2: 0, abn_3: 0,
     };
-    for (const a of groupFilteredAccounts) {
-      const ts = getAccountLastTime(a);
-      const age = ts > 0 ? now - ts : Infinity;
-      if (!ts) c.never++;
+    const metaMap = new Map<number, AccountComputedMeta>();
+    if (mainTabKey !== 'accounts') {
+      return {
+        metaMap,
+        filterCounts: emptyCounts,
+        accountStats: { total: groupFilteredAccounts.length, selected: selectedIds.length, waiting: 0, active: 0, exhausted: 0, problem: 0 },
+      };
+    }
+
+    const nowTs = Date.now();
+    const H = 3600 * 1000;
+    const maxV = settings?.maxPerAccount || 4;
+    const cost = Math.max(10, settings?.costPerTask || 12);
+    const cooldownMs = Math.max(0, settings?.exhaustedCooldownHours ?? 24) * 3600 * 1000;
+    const recordsObj = state?.accountRecords || EMPTY_ACCOUNT_RECORDS;
+    const statesObj = state?.accountStates || EMPTY_ACCOUNT_STATES;
+    const resetTsCache = new Map<string, number | null>();
+
+    const getTodayResetTs = (rt: string): number | null => {
+      if (!rt) return null;
+      const cached = resetTsCache.get(rt);
+      if (cached !== undefined) return cached;
+      const m = rt.match(/^(\d{2}):(\d{2})$/);
+      if (!m) {
+        resetTsCache.set(rt, null);
+        return null;
+      }
+      const ts = new Date(dayBounds.year, dayBounds.month, dayBounds.date, parseInt(m[1], 10), parseInt(m[2], 10), 0, 0).getTime();
+      resetTsCache.set(rt, ts);
+      return ts;
+    };
+
+    const computeResetStatus = (rec: FlowAccountRecord | undefined, pts: number | null | undefined, isAbnToday: boolean): ResetStatusInfo => {
+      const rt = rec?.pointsResetTime || '';
+      if (isAbnToday) {
+        return {
+          resetTime: rt,
+          refreshedSinceUse: false,
+          latestResetTs: 0,
+          inCooldown: true,
+          cooldownMessage: '🚨 今日触发异常限制，当天暂停使用（次日自动复测）',
+        };
+      }
+      const baseExhaustTs = rec?.exhaustedAt || 0;
+      const poolTs = Math.max(baseExhaustTs, rec?.lastUsedAt || 0) || rec?.lastRunAt || 0;
+      const todayReset = getTodayResetTs(rt);
+
+      if (todayReset !== null) {
+        const latestResetTs = nowTs >= todayReset ? todayReset : todayReset - 24 * H;
+        const nextResetTs = nowTs >= todayReset ? todayReset + 24 * H : todayReset;
+        const refreshedSinceUse = poolTs > 0 && poolTs < latestResetTs;
+        if (refreshedSinceUse) {
+          return { resetTime: rt, refreshedSinceUse: true, latestResetTs, inCooldown: false, cooldownMessage: `已于 ${rt} 刷新积分` };
+        }
+        const isKnownExhausted = baseExhaustTs > 0 || (pts != null && pts < cost);
+        if (isKnownExhausted && nextResetTs > nowTs) {
+          const leftMs = nextResetTs - nowTs;
+          const leftH = Math.floor(leftMs / H);
+          const leftM = Math.max(1, Math.ceil((leftMs % H) / 60000));
+          const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后` : `约 ${leftM} 分钟后`;
+          return {
+            resetTime: rt,
+            refreshedSinceUse: false,
+            latestResetTs,
+            inCooldown: true,
+            cooldownMessage: `积分已用完，${rt} 刷新（${timeDesc}）`,
+          };
+        }
+        return { resetTime: rt, refreshedSinceUse: false, latestResetTs, inCooldown: false, cooldownMessage: '' };
+      }
+
+      const isKnownExhausted = baseExhaustTs > 0 || (pts != null && pts < cost);
+      if (isKnownExhausted && cooldownMs > 0) {
+        const startTs = (rec?.lastUsedAt && (!baseExhaustTs || rec.lastUsedAt <= baseExhaustTs))
+          ? rec.lastUsedAt
+          : (baseExhaustTs || poolTs);
+        if (startTs > 0 && nowTs - startTs < cooldownMs) {
+          const leftMs = cooldownMs - (nowTs - startTs);
+          const leftH = Math.floor(leftMs / H);
+          const leftM = Math.max(1, Math.ceil((leftMs % H) / 60000));
+          const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后再用` : `约 ${leftM} 分钟后再用`;
+          return {
+            resetTime: '',
+            refreshedSinceUse: false,
+            latestResetTs: 0,
+            inCooldown: true,
+            cooldownMessage: `积分已用完，${timeDesc}`,
+          };
+        }
+      }
+      return { resetTime: '', refreshedSinceUse: false, latestResetTs: 0, inCooldown: false, cooldownMessage: '' };
+    };
+
+    const c = { ...emptyCounts };
+    let selected = 0, waiting = 0, active = 0, exhausted = 0, problem = 0;
+
+    for (let i = 0; i < groupFilteredAccounts.length; i++) {
+      const a = groupFilteredAccounts[i];
+      const slot = slotByAccountId.get(a.id);
+      const st = statesObj[a.id];
+      const rec = recordsObj[a.id];
+      const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
+      const lastTime = timeBasis === 'any' ? Math.max(poolTs, a.lastOpenedAt || 0) : poolTs;
+      const pts = slot ? slot.points : (st?.points ?? rec?.lastPoints);
+      const todayCount = rec?.dayKey === dayBounds.todayStr ? (rec?.dayGenerated || 0) : 0;
+      const totalCount = rec?.totalGenerated ?? 0;
+      const abn = rec?.abnormalCount || 0;
+      const relieved = !!rec?.abnormalRelieved;
+      const isAbnToday =
+        abn > 0 &&
+        !relieved &&
+        (rec?.lastAbnormalDay === dayBounds.todayStr ||
+          (rec?.lastAbnormalAt != null && rec.lastAbnormalAt >= dayBounds.todayStartTs && rec.lastAbnormalAt < dayBounds.tomorrowStartTs));
+
+      const resetStatus = computeResetStatus(rec, pts, isAbnToday);
+      const { refreshedSinceUse, inCooldown } = resetStatus;
+      const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
+      const canUseNow = refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && todayCount < maxV)));
+
+      const age = lastTime > 0 ? nowTs - lastTime : Infinity;
+      if (!lastTime) c.never++;
       if (age >= 6 * H) c.out_6h++;
       if (age >= 12 * H) c.out_12h++;
       if (age >= 24 * H) c.out_24h++;
       if (age >= 48 * H) c.out_48h++;
-      if (ts > 0 && age < 6 * H) c.in_6h++;
-      if (ts > 0 && age < 12 * H) c.in_12h++;
-      if (ts > 0 && age < 24 * H) c.in_24h++;
+      if (lastTime > 0 && age < 6 * H) c.in_6h++;
+      if (lastTime > 0 && age < 12 * H) c.in_12h++;
+      if (lastTime > 0 && age < 24 * H) c.in_24h++;
 
-      const pts = getAccountPoints(a);
-      const st = state?.accountStates?.[a.id];
-      const rec = state?.accountRecords?.[a.id];
-      const { refreshedSinceUse, inCooldown } = getResetStatus(a);
-      const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
       if (refreshedSinceUse) c.reset_ready++;
       if (pts == null && !isExh) c.unknown++;
       if (pts != null && pts > 50) c.gt_50++;
@@ -949,95 +2263,124 @@ export default function FlowPool() {
       if (pts != null && pts > 0) c.gt_0++;
       if (isExh || (!refreshedSinceUse && pts != null && pts <= 0)) c.exhausted++;
 
-      const td = getAccountTodayCount(a);
-      const tot = getAccountTotalCount(a);
-      const canUseNow = refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && td < maxV)));
       if (canUseNow) c.usable_now++;
-      if (td === 0) c.today_0++;
-      else if (td < maxV) c.today_partial++;
-      if (td >= maxV) c.today_full++;
-      if (tot === 0) c.total_0++;
+      if (todayCount === 0) c.today_0++;
+      else if (todayCount < maxV) c.today_partial++;
+      if (todayCount >= maxV) c.today_full++;
+      if (totalCount === 0) c.total_0++;
       else c.total_gt_0++;
 
-      const abn = rec?.abnormalCount || 0;
-      const relieved = !!rec?.abnormalRelieved;
-      const isAbnToday = abn > 0 && !relieved && (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === new Date(now).toDateString()));
       if (abn === 0 || relieved) c.abn_0++;
       if (abn > 0 && relieved) c.abn_relieved++;
       if (isAbnToday) c.abn_today++;
       if (abn >= 1 && !relieved) c.abn_1++;
       if (abn >= 2 && !relieved) c.abn_2++;
       if (abn >= 3 && !relieved) c.abn_3++;
+
+      const isSelected = selectedIdSet.has(a.id);
+      const abnActive = relieved ? 0 : abn;
+      const isRunningNowRaw = !!slot || st?.state === 'active';
+      const isExhaustedNowRaw = !refreshedSinceUse && (
+        st?.state === 'exhausted' ||
+        (pts != null && pts < cost) ||
+        (inCooldown && abnActive === 0)
+      );
+      const isProblemNowRaw = abnActive > 0 || st?.state === 'error' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
+      const isWaitingNowRaw = !isRunningNowRaw && !isExhaustedNowRaw && !isProblemNowRaw && (!st || st.state === 'queued');
+      const vf = {
+        isSelected,
+        isRunningNow: (isSelected || !!slot) && isRunningNowRaw,
+        isWaitingNow: isSelected && isWaitingNowRaw,
+        isExhaustedNow: isSelected && isExhaustedNowRaw,
+        isProblemNow: isSelected && isProblemNowRaw,
+      };
+      if (vf.isSelected) selected++;
+      if (vf.isWaitingNow) waiting++;
+      if (vf.isRunningNow) active++;
+      if (vf.isExhaustedNow) exhausted++;
+      if (vf.isProblemNow) problem++;
+
+      metaMap.set(a.id, {
+        poolTs,
+        lastTime,
+        pts,
+        todayCount,
+        totalCount,
+        abn,
+        relieved,
+        isAbnToday,
+        resetStatus,
+        isExh,
+        canUseNow,
+        vf,
+      });
     }
-    return c;
-  }, [groupFilteredAccounts, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, settings?.costPerTask, todayStr]);
-
-  const getAccountViewFlags = useCallback((a: AccountItem) => {
-    const isSelected = selectedIdSet.has(a.id);
-    const slot = state?.slots.find((s) => s.accountId === a.id);
-    const st = state?.accountStates?.[a.id];
-    const rec = state?.accountRecords?.[a.id];
-    const pts = getAccountPoints(a);
-    const cost = Math.max(10, settings?.costPerTask || 12);
-    const abn = rec?.abnormalRelieved ? 0 : (rec?.abnormalCount || 0);
-    const { refreshedSinceUse, inCooldown } = getResetStatus(a);
-
-    const isRunningNow = !!slot || st?.state === 'active';
-    const isExhaustedNow = !refreshedSinceUse && (
-      st?.state === 'exhausted' ||
-      (pts != null && pts < cost) ||
-      (inCooldown && abn === 0)
-    );
-    const isProblemNow = abn > 0 || st?.state === 'error' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
-    const isWaitingNow = !isRunningNow && !isExhaustedNow && !isProblemNow && (!st || st.state === 'queued');
 
     return {
-      isSelected,
-      isRunningNow: (isSelected || !!slot) && isRunningNow,
-      isWaitingNow: isSelected && isWaitingNow,
-      isExhaustedNow: isSelected && isExhaustedNow,
-      isProblemNow: isSelected && isProblemNow,
+      metaMap,
+      filterCounts: c,
+      accountStats: { total: groupFilteredAccounts.length, selected, waiting, active, exhausted, problem },
     };
-  }, [selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, getAccountPoints, settings?.costPerTask, getResetStatus]);
+  }, [
+    mainTabKey,
+    groupFilteredAccounts,
+    selectedIdSet,
+    selectedIds.length,
+    slotByAccountId,
+    state?.accountRecords,
+    state?.accountStates,
+    timeBasis,
+    settings?.maxPerAccount,
+    settings?.costPerTask,
+    settings?.exhaustedCooldownHours,
+    dayBounds,
+  ]);
 
-  const accountStats = useMemo(() => {
-    let selected = 0, waiting = 0, active = 0, exhausted = 0, problem = 0;
-    for (const a of groupFilteredAccounts) {
-      const f = getAccountViewFlags(a);
-      if (f.isSelected) selected++;
-      if (f.isWaitingNow) waiting++;
-      if (f.isRunningNow) active++;
-      if (f.isExhaustedNow) exhausted++;
-      if (f.isProblemNow) problem++;
-    }
-    return { total: groupFilteredAccounts.length, selected, waiting, active, exhausted, problem };
-  }, [groupFilteredAccounts, getAccountViewFlags]);
+  const filterCounts = accountComputedBundle.filterCounts;
+  const accountStats = accountComputedBundle.accountStats;
 
   // 2) 再按子标签、时间、积分、产出、异常次数、顶部快捷视图 + 搜索词过滤，并支持快捷排序 & 运行中账号置顶
   const shownAccounts = useMemo(() => {
+    if (mainTabKey !== 'accounts') return EMPTY_ROW_ARRAY as unknown as AccountItem[];
     const q = search.trim().toLowerCase();
     const now = Date.now();
     const H = 3600 * 1000;
     const maxV = settings?.maxPerAccount || 4;
+    const metaMap = accountComputedBundle.metaMap;
+    const hideSet = poolSubTags.hideSet;
+    const hasInclude = subTagsInclude.length > 0;
+    const hasExclude = subTagsExclude.length > 0;
+    const includeSet = hasInclude ? new Set(subTagsInclude) : null;
+    const excludeSet = hasExclude ? new Set(subTagsExclude) : null;
+    const includeNoSub = includeSet ? includeSet.has(NO_SUBTAG_KEY) : false;
+    const excludeNoSub = excludeSet ? excludeSet.has(NO_SUBTAG_KEY) : false;
 
     const list = groupFilteredAccounts.filter((a) => {
       if (q && !a.email.toLowerCase().includes(q) && !a.tags.some((t) => t.toLowerCase().includes(q)) && !(a.note && a.note.toLowerCase().includes(q))) return false;
 
-      // 子标签过滤
-      const sub = a.tags.filter((t) => !poolSubTags.hideSet.has(t));
-      if (subTagsExclude.length) {
-        if (subTagsExclude.includes(NO_SUBTAG_KEY) && sub.length === 0) return false;
-        if (a.tags.some((t) => subTagsExclude.includes(t))) return false;
-      }
-      if (subTagsInclude.length) {
-        const hitNoSub = subTagsInclude.includes(NO_SUBTAG_KEY) && sub.length === 0;
-        const hitTag = a.tags.some((t) => subTagsInclude.includes(t));
-        if (!hitNoSub && !hitTag) return false;
+      if (hasExclude || hasInclude) {
+        let subCount = 0;
+        let hitEx = false;
+        let hitIn = false;
+        for (let i = 0; i < a.tags.length; i++) {
+          const t = a.tags[i];
+          if (!hideSet.has(t)) subCount++;
+          if (excludeSet && excludeSet.has(t)) {
+            hitEx = true;
+            break;
+          }
+          if (includeSet && includeSet.has(t)) hitIn = true;
+        }
+        if (hitEx) return false;
+        if (excludeNoSub && subCount === 0) return false;
+        if (hasInclude && !hitIn && !(includeNoSub && subCount === 0)) return false;
       }
 
-      // 最近使用时间过滤
+      const m = metaMap.get(a.id);
+      if (!m) return false;
+
       if (timeFilter !== 'all') {
-        const ts = getAccountLastTime(a);
+        const ts = m.lastTime;
         const age = ts > 0 ? now - ts : Infinity;
         switch (timeFilter) {
           case 'never': if (ts > 0) return false; break;
@@ -1051,35 +2394,24 @@ export default function FlowPool() {
         }
       }
 
-      // 剩余积分过滤
       if (pointsFilter !== 'all') {
-        const pts = getAccountPoints(a);
-        const st = state?.accountStates?.[a.id];
-        const { refreshedSinceUse, inCooldown } = getResetStatus(a);
-        const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
+        const pts = m.pts;
         switch (pointsFilter) {
-          case 'reset_ready': if (!refreshedSinceUse) return false; break;
+          case 'reset_ready': if (!m.resetStatus.refreshedSinceUse) return false; break;
           case 'gt_50': if (pts == null || pts <= 50) return false; break;
           case 'ge_50': if (pts == null || pts < 50) return false; break;
           case 'ge_20': if (pts == null || pts < 20) return false; break;
           case 'gt_0': if (pts == null || pts <= 0) return false; break;
-          case 'unknown': if (pts != null || isExh) return false; break;
-          case 'exhausted': if (!isExh && (pts == null || pts > 0)) return false; break;
+          case 'unknown': if (pts != null || m.isExh) return false; break;
+          case 'exhausted': if (!m.isExh && (pts == null || pts > 0)) return false; break;
         }
       }
 
-      // 今日/历史产出过滤
       if (outputFilter !== 'all') {
-        const td = getAccountTodayCount(a);
-        const tot = getAccountTotalCount(a);
-        const pts = getAccountPoints(a);
-        const st = state?.accountStates?.[a.id];
-        const { refreshedSinceUse, inCooldown } = getResetStatus(a);
-        const cost = Math.max(10, settings?.costPerTask || 12);
-        const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
-        const canUseNow = refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && td < maxV)));
+        const td = m.todayCount;
+        const tot = m.totalCount;
         switch (outputFilter) {
-          case 'usable_now': if (!canUseNow) return false; break;
+          case 'usable_now': if (!m.canUseNow) return false; break;
           case 'today_0': if (td !== 0) return false; break;
           case 'today_partial': if (td <= 0 || td >= maxV) return false; break;
           case 'today_full': if (td < maxV) return false; break;
@@ -1088,23 +2420,18 @@ export default function FlowPool() {
         }
       }
 
-      // 异常拦截次数过滤
       if (abnormalFilter !== 'all') {
-        const rec = state?.accountRecords?.[a.id];
-        const abn = rec?.abnormalCount || 0;
-        const relieved = !!rec?.abnormalRelieved;
-        const isAbnToday = abn > 0 && !relieved && (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === new Date(now).toDateString()));
         switch (abnormalFilter) {
-          case 'abn_0': if (abn > 0 && !relieved) return false; break;
-          case 'abn_today': if (!isAbnToday) return false; break;
-          case 'abn_relieved': if (!(abn > 0 && relieved)) return false; break;
-          case 'abn_1': if (abn < 1 || relieved) return false; break;
-          case 'abn_2': if (abn < 2 || relieved) return false; break;
-          case 'abn_3': if (abn < 3 || relieved) return false; break;
+          case 'abn_0': if (m.abn > 0 && !m.relieved) return false; break;
+          case 'abn_today': if (!m.isAbnToday) return false; break;
+          case 'abn_relieved': if (!(m.abn > 0 && m.relieved)) return false; break;
+          case 'abn_1': if (m.abn < 1 || m.relieved) return false; break;
+          case 'abn_2': if (m.abn < 2 || m.relieved) return false; break;
+          case 'abn_3': if (m.abn < 3 || m.relieved) return false; break;
         }
       }
 
-      const vf = getAccountViewFlags(a);
+      const vf = m.vf;
       switch (accountView) {
         case 'selected': return vf.isSelected;
         case 'waiting': return vf.isWaitingNow;
@@ -1115,25 +2442,26 @@ export default function FlowPool() {
       }
     });
 
-    const activeSet = new Set((state?.slots || []).map((s) => s.accountId));
-    if (sortBy !== 'default' || (pinActive && activeSet.size > 0)) {
+    if (sortBy !== 'default' || (pinActive && slotByAccountId.size > 0)) {
       return [...list].sort((a, b) => {
-        if (pinActive && activeSet.size > 0) {
-          const pa = activeSet.has(a.id) ? 1 : 0;
-          const pb = activeSet.has(b.id) ? 1 : 0;
+        if (pinActive && slotByAccountId.size > 0) {
+          const pa = slotByAccountId.has(a.id) ? 1 : 0;
+          const pb = slotByAccountId.has(b.id) ? 1 : 0;
           if (pa !== pb) return pb - pa;
         }
+        const ma = metaMap.get(a.id);
+        const mb = metaMap.get(b.id);
         switch (sortBy) {
-          case 'oldest_used': return getAccountLastTime(a) - getAccountLastTime(b);
-          case 'newest_used': return getAccountLastTime(b) - getAccountLastTime(a);
-          case 'points_desc': return (getAccountPoints(b) ?? -1) - (getAccountPoints(a) ?? -1);
-          case 'points_asc': return (getAccountPoints(a) ?? 999999) - (getAccountPoints(b) ?? 999999);
-          case 'today_asc': return getAccountTodayCount(a) - getAccountTodayCount(b) || getAccountLastTime(a) - getAccountLastTime(b);
-          case 'total_desc': return getAccountTotalCount(b) - getAccountTotalCount(a);
-          case 'abnormal_desc': return (state?.accountRecords?.[b.id]?.abnormalCount || 0) - (state?.accountRecords?.[a.id]?.abnormalCount || 0);
+          case 'oldest_used': return (ma?.lastTime || 0) - (mb?.lastTime || 0);
+          case 'newest_used': return (mb?.lastTime || 0) - (ma?.lastTime || 0);
+          case 'points_desc': return (mb?.pts ?? -1) - (ma?.pts ?? -1);
+          case 'points_asc': return (ma?.pts ?? 999999) - (mb?.pts ?? 999999);
+          case 'today_asc': return (ma?.todayCount || 0) - (mb?.todayCount || 0) || (ma?.lastTime || 0) - (mb?.lastTime || 0);
+          case 'total_desc': return (mb?.totalCount || 0) - (ma?.totalCount || 0);
+          case 'abnormal_desc': return (mb?.abn || 0) - (ma?.abn || 0);
           case 'reset_time_asc': {
-            const ra = state?.accountRecords?.[a.id]?.pointsResetTime || '99:99';
-            const rb = state?.accountRecords?.[b.id]?.pointsResetTime || '99:99';
+            const ra = ma?.resetStatus.resetTime || '99:99';
+            const rb = mb?.resetStatus.resetTime || '99:99';
             return ra.localeCompare(rb);
           }
           default: return 0;
@@ -1141,7 +2469,34 @@ export default function FlowPool() {
       });
     }
     return list;
-  }, [groupFilteredAccounts, search, poolSubTags.hideSet, subTagsInclude, subTagsExclude, timeFilter, pointsFilter, outputFilter, abnormalFilter, accountView, selectedIdSet, state?.slots, state?.accountStates, state?.accountRecords, settings?.maxPerAccount, isUsedToday, pinActive, sortBy, getAccountLastTime, getAccountPoints, getAccountTodayCount, getAccountTotalCount, getResetStatus, getAccountViewFlags]);
+  }, [
+    mainTabKey,
+    groupFilteredAccounts,
+    search,
+    poolSubTags.hideSet,
+    subTagsInclude,
+    subTagsExclude,
+    timeFilter,
+    pointsFilter,
+    outputFilter,
+    abnormalFilter,
+    accountView,
+    settings?.maxPerAccount,
+    pinActive,
+    sortBy,
+    slotByAccountId,
+    accountComputedBundle.metaMap,
+  ]);
+
+  const effectiveAccountPage = Math.min(accountPage, Math.max(1, Math.ceil(shownAccounts.length / accountPageSize)));
+  const pagedAccounts = useMemo(
+    () => shownAccounts.slice((effectiveAccountPage - 1) * accountPageSize, effectiveAccountPage * accountPageSize),
+    [shownAccounts, effectiveAccountPage, accountPageSize],
+  );
+  const pagedSelectedIds = useMemo(
+    () => pagedAccounts.filter((a) => selectedIdSet.has(a.id)).map((a) => a.id),
+    [pagedAccounts, selectedIdSet],
+  );
 
   const hasExtraFilter = subTagsInclude.length > 0 || subTagsExclude.length > 0 || timeFilter !== 'all' || pointsFilter !== 'all' || outputFilter !== 'all' || abnormalFilter !== 'all' || sortBy !== 'default' || accountView !== 'all' || !!search.trim();
   const resetExtraFilters = () => {
@@ -1156,10 +2511,10 @@ export default function FlowPool() {
     setSearch('');
     setAccountPage(1);
   };
-  const toggleSubTagInclude = (tag: string) => {
+  const toggleSubTagInclude = useCallback((tag: string) => {
     setAccountPage(1);
     setSubTagsInclude((prev) => (prev.includes(tag) ? prev.filter((x) => x !== tag) : [...prev, tag]));
-  };
+  }, []);
 
   const setAccountSelection = (ids: number[]) => {
     // 保持账号管理里的顺序，并自动剔除已被「排除分组」排除的账号，同时记住在当前批次中
@@ -1320,6 +2675,7 @@ export default function FlowPool() {
     imagePath?: string;
     groupName: string;
     prompt: string;
+    spokenScript?: string;
     isSplitNew?: boolean;
     sourceRowId?: string;
     sourceGroupName?: string;
@@ -1396,7 +2752,7 @@ export default function FlowPool() {
   }, []);
 
   /** 按粘贴时的固定交付 4 列表格格式（图片名字 | 空白列 | 图片组名字 | 最终描述词）一键复制任务数据 */
-  const copyRowsAsDeliveryTable = async (targetRows: FlowRow[], scopeLabel = '当前表格') => {
+  const copyRowsAsDeliveryTable = useCallback(async (targetRows: FlowRow[], scopeLabel = '当前表格') => {
     if (!targetRows.length) {
       message.warning(`没有可复制的${scopeLabel}任务数据`);
       return;
@@ -1416,18 +2772,28 @@ export default function FlowPool() {
         .replace(/"/g, '&quot;')
         .replace(/\r?\n/g, '<br>');
 
+    const curTabId = state?.activeTaskTabId;
+    const hasExplicitScript = targetRows.some((r) => Boolean(getExplicitSpokenScript(r, curTabId)));
     const tsv = targetRows
       .map((r) =>
-        [r.imageName || '', '', r.groupName || '', r.prompt || ''].map(escapeTsvCell).join('\t'),
+        (hasExplicitScript
+          ? [r.imageName || '', '', r.groupName || '', r.prompt || '', getExplicitSpokenScript(r, curTabId)]
+          : [r.imageName || '', '', r.groupName || '', r.prompt || '']
+        )
+          .map(escapeTsvCell)
+          .join('\t'),
       )
       .join('\n');
 
     const html = `<table><tbody>${targetRows
-      .map(
-        (r) =>
-          `<tr><td>${escapeHtml(r.imageName || '')}</td><td></td><td>${escapeHtml(
-            r.groupName || '',
-          )}</td><td>${escapeHtml(r.prompt || '')}</td></tr>`,
+      .map((r) =>
+        hasExplicitScript
+          ? `<tr><td>${escapeHtml(r.imageName || '')}</td><td></td><td>${escapeHtml(
+              r.groupName || '',
+            )}</td><td>${escapeHtml(r.prompt || '')}</td><td>${escapeHtml(getExplicitSpokenScript(r, curTabId))}</td></tr>`
+          : `<tr><td>${escapeHtml(r.imageName || '')}</td><td></td><td>${escapeHtml(
+              r.groupName || '',
+            )}</td><td>${escapeHtml(r.prompt || '')}</td></tr>`,
       )
       .join('')}</tbody></table>`;
 
@@ -1437,29 +2803,62 @@ export default function FlowPool() {
       await navigator.clipboard.writeText(tsv);
     }
     message.success(
-      `✓ 已复制 ${targetRows.length} 条${scopeLabel}生成数据（保持 4 列表格格式：图片名字 | 空白列 | 图片组名字 | 最终描述词）`,
+      hasExplicitScript
+        ? `✓ 已复制 ${targetRows.length} 条${scopeLabel}数据（5 列表格格式：图片名字 | 空白列 | 图片组名字 | 最终描述词 | 独立文案列）`
+        : `✓ 已复制 ${targetRows.length} 条${scopeLabel}生成数据（保持 4 列表格格式：图片名字 | 空白列 | 图片组名字 | 最终描述词）`,
     );
-  };
+  }, [state?.activeTaskTabId]);
 
-  if (!state || !settings) return <Card loading />;
+  /** 复制单行图片（优先翻转图，否则原图）到系统剪贴板，支持直接在浏览器/网页中 Cmd+V 粘贴图片 */
+  const copyRowImage = useCallback(async (r: FlowRow) => {
+    const targetPath = r.flippedPath || r.imagePath || '';
+    if (!targetPath) {
+      message.warning(`「${r.groupName || r.imageName}」尚未匹配到图片文件，请先点击「🖼 查找/刷新素材」`);
+      return;
+    }
+    try {
+      const res = await IPC.send('flowPoolCopyImageToClipboard', targetPath);
+      message.success(`🖼 已复制图片到剪贴板：${res.name}（可直接 Cmd+V 粘贴图片）`);
+    } catch (e: any) {
+      message.error(e?.message || String(e));
+    }
+  }, []);
 
-  const running = state.running;
+  /** 单独复制单行的最终描述词文本 */
+  const copyRowPrompt = useCallback(async (r: FlowRow) => {
+    const text = String(r.prompt || '').trim();
+    if (!text) {
+      message.warning(`「${r.groupName || r.imageName}」的描述词为空`);
+      return;
+    }
+    try {
+      await IPC.send('flowPoolWriteClipboard', { text });
+    } catch {
+      await navigator.clipboard.writeText(text);
+    }
+    message.success(`📝 已复制「${r.groupName || r.imageName}」的描述词`);
+  }, []);
 
-  const rowColumns = [
+  const setAccountSelectionRef = useRef(setAccountSelection);
+  setAccountSelectionRef.current = setAccountSelection;
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+
+  const rowColumns = useMemo(() => [
     { title: '#', width: 56, render: (_: any, __: any, i: number) => (rowPage - 1) * rowPageSize + i + 1 },
     {
       title: <Tooltip title="勾选「删旧」：重新生成成功后，旧视频挪进保存目录里的「_旧视频回收站」文件夹（不会彻底删除）；取消勾选：旧视频保留，新视频命名为「名字 (1).mp4」「(2)」…">操作 ⓘ</Tooltip>,
-      width: 400,
+      width: 410,
       render: (_: any, r: FlowRow) => {
         const busyRow = r.status === 'assigned' || r.status === 'running';
         const isMarkedRegen = r.status === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
         return (
-          <div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           <Space size={4} wrap={false}>
-            <Tooltip title="立即启动浏览器重新生成当前这一条任务（只生成本条，其他任务不会运行）">
+            <Tooltip title="立即启动浏览器重新生成当前这一条任务（优先唤醒存有同图且有积分的原账号 0 上传秒跑，只生成本条）">
               <button
                 type="button"
-                disabled={busyRow || running}
+                disabled={busyRow}
                 onClick={() =>
                   run(
                     async () => {
@@ -1476,9 +2875,9 @@ export default function FlowPool() {
                   fontWeight: 600,
                   borderRadius: 6,
                   border: '1px solid #ea580c',
-                  background: busyRow || running ? '#fdba74' : '#ea580c',
+                  background: busyRow ? '#fdba74' : '#ea580c',
                   color: '#ffffff',
-                  cursor: busyRow || running ? 'not-allowed' : 'pointer',
+                  cursor: busyRow ? 'not-allowed' : 'pointer',
                   whiteSpace: 'nowrap',
                 }}
               >
@@ -1516,68 +2915,171 @@ export default function FlowPool() {
                 onChange={(e) => IPC.send('flowPoolSetReplaceOld', [r.id], e.target.checked)}>删旧</Checkbox>
             </Tooltip>
           </Space>
+          <Space size={4} wrap>
+            <Tooltip title="复制本行图片到系统剪贴板（若已翻转则复制翻转图），可在浏览器/网页中直接 Cmd+V 粘贴图片">
+              <Button
+                size="small"
+                disabled={!r.imagePath && !r.flippedPath}
+                onClick={() => void copyRowImage(r)}
+                style={{
+                  padding: '0 7px',
+                  height: 22,
+                  fontSize: 11.5,
+                  borderRadius: 5,
+                  borderColor: '#38bdf8',
+                  color: '#0369a1',
+                  background: '#f0f9ff',
+                  fontWeight: 600,
+                }}
+              >
+                🖼 复制图
+              </Button>
+            </Tooltip>
+            <Tooltip title="复制本行的 4 列生成资料（图片名字 | 空白列 | 图片组名字 | 最终描述词），可直接粘贴到表格或工具包">
+              <Button
+                size="small"
+                onClick={() => void copyRowsAsDeliveryTable([r], `「${r.groupName || r.imageName}」`)}
+                style={{
+                  padding: '0 7px',
+                  height: 22,
+                  fontSize: 11.5,
+                  borderRadius: 5,
+                  borderColor: '#a5b4fc',
+                  color: '#3730a3',
+                  background: '#eef2ff',
+                  fontWeight: 600,
+                }}
+              >
+                📄 复制生成资料列
+              </Button>
+            </Tooltip>
+            <Tooltip title="单独复制本行的最终描述词文本">
+              <Button
+                size="small"
+                disabled={!r.prompt}
+                onClick={() => void copyRowPrompt(r)}
+                style={{
+                  padding: '0 7px',
+                  height: 22,
+                  fontSize: 11.5,
+                  borderRadius: 5,
+                  borderColor: '#6ee7b7',
+                  color: '#065f46',
+                  background: '#ecfdf5',
+                  fontWeight: 600,
+                }}
+              >
+                📝 复制描述词
+              </Button>
+            </Tooltip>
+          </Space>
           </div>
         );
       },
     },
     {
-      title: '状态', dataIndex: 'status', width: 135,
+      title: '状态', dataIndex: 'status', width: 165,
       render: (s: FlowRow['status'], r: FlowRow) => {
-        if (s === 'pending' && (r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''))) {
-          return (
-            <Tooltip title="点击直接取消「待重新生成」，恢复为已完成">
-              <span>
-                <StatusPill
-                  tone="regen"
-                  onClick={() => run(() => IPC.send('flowPoolCancelRegenerate', [r.id]), () => '已取消重跑，恢复为已完成')}
-                >
-                  🔁 待重新生成 ✕
-                </StatusPill>
+        const isMarkedRegen = s === 'pending' && !!(r.forceRegenerate || /已标记重新生成|待重新生成/.test(r.message || ''));
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+            {isMarkedRegen ? (
+              <Tooltip title="点击直接取消「待重新生成」，恢复原状态（保留已有成片或不合格片段）">
+                <span>
+                  <StatusPill
+                    tone="regen"
+                    onClick={() =>
+                      run(
+                        () => IPC.send('flowPoolCancelRegenerate', [r.id]),
+                        () => (r.rejectedOutputPath ? '已取消重跑，恢复为「🗑️ 有片段·但不合格」' : '已取消重跑，恢复为已完成'),
+                      )
+                    }
+                  >
+                    {r.vkReturnState === 'pending_regen' ? '🔗 VK打回·待重跑 ✕' : '🔁 待重新生成 ✕'}
+                  </StatusPill>
+                </span>
+              </Tooltip>
+            ) : s === 'done' && r.regenCount ? (
+              <StatusPill tone="regen_done">
+                🔁 已重新生成{r.regenCount > 1 ? ` ×${r.regenCount}` : ''}
+              </StatusPill>
+            ) : (
+              <StatusPill tone={ROW_STATUS[s].tone}>{ROW_STATUS[s].text}</StatusPill>
+            )}
+            {r.vkReturnState === 'running_regen' ? (
+              <Tag color="blue" style={{ margin: 0, fontSize: 11, lineHeight: '16px', padding: '0 6px', fontWeight: 700 }}>
+                ⚡ VK打回·重跑中
+              </Tag>
+            ) : r.vkReturnState === 'synced_back' ? (
+              <Tooltip title="重新生成完成后已自动通过 notifyClipUpdated 同步回传给 VideoKit">
+                <Tag color="success" style={{ margin: 0, fontSize: 11, lineHeight: '16px', padding: '0 6px', fontWeight: 700 }}>
+                  ✅ 已重跑并回传 VK
+                </Tag>
+              </Tooltip>
+            ) : null}
+            {r.vkUpdatedPrompt ? (
+              <Tag color="purple" style={{ margin: 0, fontSize: 10.5, lineHeight: '15px', padding: '0 5px' }}>
+                ✏️ VK已同步改词
+              </Tag>
+            ) : null}
+            {r.vkUpdatedImage ? (
+              <Tag color="cyan" style={{ margin: 0, fontSize: 10.5, lineHeight: '15px', padding: '0 5px' }}>
+                🖼 VK已同步换图
+              </Tag>
+            ) : null}
+            {(r.roundTarget || 1) > 1 && (s === 'pending' || s === 'assigned' || s === 'running') && !isMarkedRegen ? (
+              <span style={{ fontSize: 11, color: '#0369a1', fontWeight: 600 }}>
+                {s === 'pending' && (r.roundDone || 0) > 0
+                  ? `已完成 ${r.roundDone}/${r.roundTarget} 遍 · 待第 ${(r.roundDone || 0) + 1} 遍`
+                  : `第 ${Math.min((r.roundDone || 0) + 1, r.roundTarget || 1)}/${r.roundTarget} 遍`}
               </span>
-            </Tooltip>
-          );
-        }
-        if (s === 'done' && r.regenCount) {
-          return (
-            <StatusPill tone="regen_done">
-              🔁 已重新生成{r.regenCount > 1 ? ` ×${r.regenCount}` : ''}
-            </StatusPill>
-          );
-        }
-        return <StatusPill tone={ROW_STATUS[s].tone}>{ROW_STATUS[s].text}</StatusPill>;
+            ) : null}
+            {(r.outputPaths?.length || 0) > 1 ? (
+              <Tooltip title={(r.outputPaths || []).map((p) => p.split(/[/\\]/).pop()).join('\n')}>
+                <span style={{ fontSize: 11, color: '#475569', fontWeight: 600, cursor: 'help' }}>
+                  已出 {r.outputPaths!.length} 版成片
+                </span>
+              </Tooltip>
+            ) : null}
+          </div>
+        );
       },
     },
     {
-      title: '审核进度',
-      width: 158,
+      title: '审核与片段状态',
+      width: 185,
       render: (_: any, r: FlowRow) => {
-        const hasVideo = Boolean(r.outputPath && (r.status === 'done' || r.status === 'generated'));
+        const clipPath = r.outputPath || r.rejectedOutputPath || '';
+        const hasVideo = Boolean(clipPath && (r.status === 'done' || r.status === 'generated' || (!r.forceRegenerate && (r.roundDone || 0) > 0)));
+        const normPath = clipPath.replace(/\\/g, '/');
+        const inRejectedDir = Boolean(r.rejectedOutputPath || normPath.includes('/不合格/') || normPath.includes('/不合格淘汰/'));
+        const inSelectedDir = Boolean(r.outputPath && normPath.includes('/已选素材/'));
         const cur = r.reviewStatus;
         let badgeBg = '#f1f5f9';
         let badgeBorder = '#cbd5e1';
         let badgeColor = '#64748b';
-        let badgeText = '— 未出片';
+        let badgeText = !r.imagePath && r.status === 'pending' ? '🖼️ 缺原图素材' : '⏳ 未出片·待生成';
 
         if (cur === 'pass') {
           badgeBg = '#16a34a';
           badgeBorder = '#15803d';
           badgeColor = '#ffffff';
-          badgeText = '✓ 审核合格';
+          badgeText = '✓ 有片段·审核合格';
         } else if (cur === 'usable') {
           badgeBg = '#d97706';
           badgeBorder = '#b45309';
           badgeColor = '#ffffff';
-          badgeText = '△ 勉强可用';
+          badgeText = '△ 有片段·勉强可用';
         } else if (cur === 'reject') {
           badgeBg = '#dc2626';
           badgeBorder = '#b91c1c';
           badgeColor = '#ffffff';
-          badgeText = '✕ 审核不合格';
+          badgeText = '🗑️ 有片段·但不合格';
         } else if (hasVideo) {
           badgeBg = '#e0f2fe';
           badgeBorder = '#38bdf8';
           badgeColor = '#0369a1';
-          badgeText = '⏳ 待审核';
+          badgeText = '⏳ 有片段·待审核';
         }
 
         const setReview = (target: 'pass' | 'usable' | 'reject') => {
@@ -1586,11 +3088,13 @@ export default function FlowPool() {
             .then(() => {
               message.success(
                 next === 'pass'
-                  ? '已标记为「✓ 审核合格」'
+                  ? inRejectedDir
+                    ? '✓ 已从「不合格」目录救回原分组并标记为审核合格！'
+                    : '已标记为「✓ 审核合格」'
                   : next === 'usable'
                   ? '已标记为「△ 勉强可用」'
                   : next === 'reject'
-                  ? '已标记为「✕ 审核不合格」'
+                  ? '已标记为「🗑️ 有片段·但不合格」'
                   : '已恢复为「⏳ 待审核」',
               );
               refresh();
@@ -1617,16 +3121,53 @@ export default function FlowPool() {
             >
               {badgeText}
             </span>
+            {cur === 'reject' && clipPath ? (
+              <Tooltip title={clipPath}>
+                <span
+                  onClick={() => IPC.send('flowPoolOpenPath', clipPath)}
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    padding: '1px 6px',
+                    borderRadius: 4,
+                    cursor: 'pointer',
+                    background: inRejectedDir ? '#fef2f2' : '#fff7ed',
+                    color: inRejectedDir ? '#b91c1c' : '#c2410c',
+                    border: `1px solid ${inRejectedDir ? '#fecaca' : '#fed7aa'}`,
+                  }}
+                >
+                  {inRejectedDir ? '📁 已在「不合格」目录' : '📂 仍在原分组目录(未移走)'}
+                </span>
+              </Tooltip>
+            ) : (cur === 'pass' || cur === 'usable') && inSelectedDir ? (
+              <Tooltip title={clipPath}>
+                <span
+                  onClick={() => IPC.send('flowPoolOpenPath', clipPath)}
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    padding: '1px 6px',
+                    borderRadius: 4,
+                    cursor: 'pointer',
+                    background: '#f0fdf4',
+                    color: '#15803d',
+                    border: '1px solid #bbf7d0',
+                  }}
+                >
+                  📦 已在「已选素材」目录
+                </span>
+              </Tooltip>
+            ) : null}
             {hasVideo || cur ? (
-              <div style={{ display: 'inline-flex', gap: 3 }}>
-                <Tooltip title={cur === 'pass' ? '再次点击取消标记（恢复待审核）' : '标记为审核合格（与快速审核面板实时同步）'}>
+              <div style={{ display: 'inline-flex', gap: 3, flexWrap: 'wrap' }}>
+                <Tooltip title={cur === 'pass' ? '再次点击取消标记（恢复待审核）' : inRejectedDir ? '将文件从「不合格」文件夹移回原分组，并标记为审核合格' : '标记为审核合格（与快速审核面板实时同步）'}>
                   <button
                     type="button"
                     onClick={() => setReview('pass')}
                     style={{
                       padding: '1px 6px',
                       fontSize: 11,
-                      fontWeight: cur === 'pass' ? 700 : 500,
+                      fontWeight: cur === 'pass' ? 700 : 600,
                       borderRadius: 4,
                       cursor: 'pointer',
                       border: `1px solid ${cur === 'pass' ? '#15803d' : '#bbf7d0'}`,
@@ -1634,7 +3175,7 @@ export default function FlowPool() {
                       color: cur === 'pass' ? '#ffffff' : '#15803d',
                     }}
                   >
-                    合格
+                    {cur === 'reject' ? '✓ 救回合格' : '合格'}
                   </button>
                 </Tooltip>
                 <Tooltip title={cur === 'usable' ? '再次点击取消标记（恢复待审核）' : '标记为勉强可用（与快速审核面板实时同步）'}>
@@ -1681,12 +3222,15 @@ export default function FlowPool() {
     },
     {
       title: '成片', width: 64, align: 'center' as const,
-      render: (_: any, r: FlowRow) => r.outputPath && (r.status === 'done' || r.status === 'generated')
-        ? <VideoThumb key={`${r.outputPath}|${r.updatedAt || 0}`} path={r.outputPath} mtime={r.updatedAt} rate={settings.previewRate || 3} size={settings.previewSize || 'large'} sound={settings.previewSound !== false} />
-        : null,
+      render: (_: any, r: FlowRow) => {
+        const clipPath = r.outputPath || r.rejectedOutputPath;
+        return clipPath && (r.status === 'done' || r.status === 'generated' || Boolean(r.rejectedOutputPath))
+          ? <VideoThumb key={`${clipPath}|${r.updatedAt || 0}`} path={clipPath} mtime={r.updatedAt} rate={settings?.previewRate || 3} size={settings?.previewSize || 'large'} sound={settings?.previewSound !== false} />
+          : null;
+      },
     },
     {
-      title: '图片名字', dataIndex: 'imageName', width: 270,
+      title: '图片名字（完整显示）', dataIndex: 'imageName', width: 295,
       render: (v: string, r: FlowRow) => (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
         {r.imagePath ? <ImageThumb key={`${r.flippedPath || r.imagePath}|${r.uploadName || ''}|${r.updatedAt || 0}`} path={r.flippedPath || r.imagePath} version={`${r.uploadName || ''}_${r.updatedAt || 0}`} /> : <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />}
@@ -1695,8 +3239,18 @@ export default function FlowPool() {
           {r.imagePath
             ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
             : <Tooltip title="未找到素材"><Badge status="error" /></Tooltip>}
-          <span style={{ wordBreak: 'break-all' }}>{v || <Text type="secondary">（空）</Text>}</span>
+          <span style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontWeight: 500 }}>{v || <Text type="secondary">（空）</Text>}</span>
           {r.flippedPath ? <Tooltip title="上传被拒后已自动水平翻转"><Tag color="orange">翻转</Tag></Tooltip> : null}
+          <Tooltip title="复制本行图片到系统剪贴板（可在浏览器/网页中直接 Cmd+V 粘贴图片）">
+            <Button
+              size="small"
+              disabled={!r.imagePath && !r.flippedPath}
+              style={{ padding: '0 6px', height: 20, fontSize: 11, borderColor: '#38bdf8', color: '#0369a1', background: '#f0f9ff' }}
+              onClick={() => void copyRowImage(r)}
+            >
+              🖼 复制图
+            </Button>
+          </Tooltip>
           <Tooltip title="更换当前任务的图片文件（图片名字将自动根据所选新图同步更新）">
             <Button
               size="small"
@@ -1719,14 +3273,15 @@ export default function FlowPool() {
       ),
     },
     {
-      title: '图片组名字（导出文件名）', dataIndex: 'groupName', width: 270,
+      title: '图片组名字（导出文件名 · 完整显示）', dataIndex: 'groupName', width: 290,
       render: (v: string, r: FlowRow) => {
-        const style: React.CSSProperties = { whiteSpace: 'normal', wordBreak: 'break-all' };
+        const style: React.CSSProperties = { whiteSpace: 'normal', wordBreak: 'break-all', fontWeight: 600 };
         const isSplitSub = /[(（]\d+[)）]$/.test(String(v || ''));
+        const clipPath = r.outputPath || r.rejectedOutputPath;
         return (
           <div>
-            {r.outputPath
-              ? <a style={style} onClick={() => IPC.send('flowPoolOpenPath', r.outputPath!)}>{v}.mp4</a>
+            {clipPath
+              ? <a style={style} onClick={() => IPC.send('flowPoolOpenPath', clipPath)}>{v}.mp4</a>
               : <span style={style}>{v}.mp4</span>}
             {isSplitSub ? (
               <Tag color="purple" style={{ marginLeft: 6, fontSize: 11, lineHeight: '16px', padding: '0 5px' }}>
@@ -1738,81 +3293,134 @@ export default function FlowPool() {
       },
     },
     {
-      title: '最终描述词（悬浮看完整 · 双击或点按钮改词）',
+      title: '最终描述词与提取文案（悬浮看完整 · 双击改词）',
       dataIndex: 'prompt',
-      width: 360,
-      render: (v: string, r: FlowRow) => (
+      width: 395,
+      render: (v: string, r: FlowRow) => {
+        const scriptEntry = rowSpokenScriptMap.get(r.id);
+        const extractedScript = scriptEntry?.script || '';
+        const isFromColumn = scriptEntry?.source === 'column';
+        const kw = rowGroupSearch.trim().toLowerCase();
+        const normKw = kw ? normalizeScriptForCompare(rowGroupSearch) : '';
+        const scriptHit = Boolean(
+          kw &&
+            extractedScript &&
+            (extractedScript.toLowerCase().includes(kw) ||
+              (normKw.length >= 2 && (scriptEntry?.normScript || '').includes(normKw))),
+        );
+        return (
         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
           <Tooltip
             placement="topLeft"
             overlayStyle={{ maxWidth: 680 }}
             title={
               <div style={{ maxHeight: 380, overflowY: 'auto', whiteSpace: 'pre-wrap', lineHeight: 1.65, fontSize: 12 }}>
+                {extractedScript ? (
+                  <div style={{ marginBottom: 8, padding: '6px 8px', borderRadius: 6, background: isFromColumn ? 'rgba(16,185,129,0.22)' : 'rgba(99,102,241,0.22)', border: isFromColumn ? '1px solid rgba(110,231,183,0.5)' : '1px solid rgba(165,180,252,0.45)', color: '#f8fafc' }}>
+                    <div style={{ fontWeight: 700, fontSize: 11, color: isFromColumn ? '#6ee7b7' : '#a5b4fc', marginBottom: 2 }}>
+                      {isFromColumn ? '📋 独立文案列（仅审核/核对/剪辑用）：' : '🎙️ 自动提取口播台词：'}
+                    </div>
+                    <div>{extractedScript}</div>
+                  </div>
+                ) : null}
                 <div>{v || '（空）'}</div>
                 <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.2)', color: '#93c5fd', fontSize: 11 }}>
-                  💡 双击描述词或点右侧「✏️」可直接修改此条指令 / 更换图片 / 修改导出文件名
+                  💡 双击描述词或点右侧「✏️」可直接修改此条指令 / 独立文案 / 更换图片
                 </div>
               </div>
             }
           >
             <div
-              style={{
-                flex: 1,
-                minWidth: 0,
-                cursor: 'pointer',
-                userSelect: 'none',
-                display: '-webkit-box',
-                WebkitLineClamp: 3,
-                WebkitBoxOrient: 'vertical',
-                overflow: 'hidden',
-                wordBreak: 'break-word',
-                lineHeight: 1.45,
-                fontSize: 12.5,
-              }}
+              style={{ flex: 1, minWidth: 0, cursor: 'pointer', userSelect: 'none' }}
               onDoubleClick={() => openRowEditModal(r)}
             >
-              {v || <Text type="secondary">（点击输入描述词）</Text>}
+              {extractedScript ? (
+                <div
+                  style={{
+                    marginBottom: 4,
+                    padding: '3px 7px',
+                    borderRadius: 5,
+                    background: scriptHit ? '#fef3c7' : isFromColumn ? '#ecfdf5' : '#eef2ff',
+                    border: scriptHit ? '1.5px solid #f59e0b' : isFromColumn ? '1px solid #a7f3d0' : '1px solid #c7d2fe',
+                    color: scriptHit ? '#78350f' : isFromColumn ? '#064e3b' : '#1e1b4b',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    lineHeight: 1.38,
+                    display: '-webkit-box',
+                    WebkitLineClamp: 2,
+                    WebkitBoxOrient: 'vertical',
+                    overflow: 'hidden',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {isFromColumn ? '📋 ' : '🎙️ '}{extractedScript}
+                </div>
+              ) : null}
+              <div
+                style={{
+                  display: '-webkit-box',
+                  WebkitLineClamp: extractedScript ? 2 : 3,
+                  WebkitBoxOrient: 'vertical',
+                  overflow: 'hidden',
+                  wordBreak: 'break-word',
+                  lineHeight: 1.4,
+                  fontSize: 12,
+                  color: extractedScript ? '#64748b' : '#1e293b',
+                }}
+              >
+                {v || <Text type="secondary">（点击输入描述词）</Text>}
+              </div>
             </div>
           </Tooltip>
-          <Tooltip title="修改此条描述词 / 更换图片 / 修改导出文件名">
-            <Button
-              size="small"
-              style={{ padding: '0 6px', height: 22, fontSize: 11, flex: 'none' }}
-              onClick={() => openRowEditModal(r)}
-            >
-              ✏️ 改词
-            </Button>
-          </Tooltip>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flex: 'none' }}>
+            <Tooltip title="修改此条描述词 / 更换图片 / 修改导出文件名">
+              <Button
+                size="small"
+                style={{ padding: '0 6px', height: 22, fontSize: 11 }}
+                onClick={() => openRowEditModal(r)}
+              >
+                ✏️ 改词
+              </Button>
+            </Tooltip>
+            <Tooltip title="单独复制此条最终描述词">
+              <Button
+                size="small"
+                disabled={!r.prompt}
+                style={{ padding: '0 6px', height: 22, fontSize: 11, borderColor: '#6ee7b7', color: '#065f46', background: '#ecfdf5' }}
+                onClick={() => void copyRowPrompt(r)}
+              >
+                📝 复制词
+              </Button>
+            </Tooltip>
+          </div>
         </div>
-      ),
+        );
+      },
     },
     {
-      title: '账号（点按钮仅打开查看 · 不清空项目）',
+      title: '账号（完整显示 · 点按钮仅打开查看）',
       dataIndex: 'accountEmail',
-      width: 245,
+      width: 260,
       render: (v: string, r: FlowRow) => {
         if (!v && r.accountId == null) return <Text type="secondary">-</Text>;
         const matchedAcc =
           r.accountId != null
-            ? accounts.find((a) => a.id === r.accountId)
-            : accounts.find((a) => a.email.toLowerCase() === String(v || '').trim().toLowerCase());
+            ? accountLookupMaps.byId.get(r.accountId)
+            : accountLookupMaps.byEmail.get(String(v || '').trim().toLowerCase());
         const displayEmail = v || matchedAcc?.email || `#${r.accountId}`;
         return (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-            <Tooltip title={displayEmail}>
-              <span
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontSize: 12.5,
-                }}
-              >
-                {displayEmail}
-              </span>
-            </Tooltip>
+            <span
+              style={{
+                flex: 1,
+                minWidth: 0,
+                whiteSpace: 'normal',
+                wordBreak: 'break-all',
+                fontSize: 12.5,
+              }}
+            >
+              {displayEmail}
+            </span>
             <Tooltip title="单纯打开该账号的浏览器（直接进入上次的 Flow 项目页，不执行任何自动操作，绝不会清空或删除项目内的已有视频与素材）">
               <Button
                 size="small"
@@ -1860,525 +3468,2530 @@ export default function FlowPool() {
       },
     },
     { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={v}><Text type="secondary">{v}</Text></Tooltip> },
-  ];
+  ], [
+    rowPage,
+    rowPageSize,
+    run,
+    handleSplitRow,
+    copyRowImage,
+    copyRowsAsDeliveryTable,
+    copyRowPrompt,
+    refresh,
+    settings?.previewRate,
+    settings?.previewSize,
+    settings?.previewSound,
+    handlePickImageForRow,
+    rowSpokenScriptMap,
+    rowGroupSearch,
+    openRowEditModal,
+    accountLookupMaps,
+  ]);
 
-  const accountColumns = [
-    {
-      title: '邮箱 / 分组（点标签可筛选）', dataIndex: 'email', width: 310, ellipsis: true,
-      render: (v: string, a: AccountItem) => {
-        const rec = state.accountRecords[a.id];
-        const abn = rec?.abnormalCount || 0;
-        const relieved = !!rec?.abnormalRelieved;
-        const isAbnToday = abn > 0 && !relieved && (rec?.lastAbnormalDay === todayStr || (rec?.lastAbnormalAt != null && new Date(rec.lastAbnormalAt).toDateString() === new Date().toDateString()));
-        const lastAbnStr = rec?.lastAbnormalAt ? new Date(rec.lastAbnormalAt).toLocaleString() : '';
-        const relievedStr = rec?.abnormalRelievedAt ? new Date(rec.abnormalRelievedAt).toLocaleString() : '';
-        return (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-            <Tooltip title={a.note ? `${v}\n备注：${a.note}` : v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
-            {abn > 0 ? (
-              relieved ? (
-                <Tooltip title={`曾触发异常 ${abn} 次，跨日再次运行正常且未再发现异常，已自动标记为「异常暂时缓解」${relievedStr ? `\n缓解时间：${relievedStr}` : ''}\n点击筛选「异常暂时缓解」账号`}>
-                  <Tag
-                    color="cyan"
-                    style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
-                    onClick={() => {
-                      setAbnormalFilter((prev) => (prev === 'abn_relieved' ? 'all' : 'abn_relieved'));
-                      setAccountPage(1);
-                    }}
-                  >
-                    🟢 异常暂时缓解 (曾×{abn})
-                  </Tag>
-                </Tooltip>
-              ) : (
-                <Tooltip title={`累计触发安全限制（异常活动）${abn} 次（当天只记 1 次，当天暂停再用，次日自动恢复复测）${lastAbnStr ? `\n最近一次：${lastAbnStr}` : ''}\n点击筛选异常账号`}>
-                  <Tag
-                    color="error"
-                    style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
-                    onClick={() => {
-                      setAbnormalFilter((prev) => (prev === 'abn_1' ? 'all' : 'abn_1'));
-                      setAccountPage(1);
-                    }}
-                  >
-                    {isAbnToday ? `🚨 今日异常 ×${abn}` : `🚨 异常 ×${abn}`}
-                  </Tag>
-                </Tooltip>
-              )
-            ) : null}
-            {a.tags.filter((t) => !(abn > 0 && (t === '🚨异常账号' || t === '🟢异常暂时缓解'))).map((t) => {
-              const active = subTagsInclude.includes(t);
-              return (
-                <Tooltip key={t} title={active ? `点击取消「${t}」筛选` : `点击只看包含「${t}」的账号`}>
-                  <Tag
-                    color={active ? 'blue' : (t === '🚨异常账号' ? 'error' : undefined)}
-                    style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
-                    onClick={() => toggleSubTagInclude(t)}
-                  >
-                    {t}
-                  </Tag>
-                </Tooltip>
-              );
-            })}
-          </div>
-        );
-      },
-    },
-    {
-      title: '轮换状态（单行紧凑 · 悬停看完整）', width: 340, ellipsis: true,
-      render: (_: any, a: AccountItem) => {
-        const slot = slotOf(a.id);
-        const st = state.accountStates[a.id];
-        const reasons = slot?.failReasons?.length ? slot.failReasons : (st?.failReasons || []);
-        const reasonShort = reasons.length ? `⚠️ ${reasons.join('；')}` : '';
-        if (slot) {
-          const total = slot.assignedTotal || slot.rowIds.length;
-          const rem = Math.max(0, total - slot.doneCount - slot.failCount - slot.returnedCount);
-          const brief = slot.phase === 'running' && total > 0
-            ? `${slot.doneCount}/${total} 完成${rem ? ` · 生成中 ${rem}` : ''}${slot.failCount ? ` · 败 ${slot.failCount}` : ''}`
-            : (slot.message || '');
-          const fullTip = [PHASE_TEXT[slot.phase], slot.message, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
+  const accountColumns = useMemo(() => {
+    const records = state?.accountRecords || EMPTY_ACCOUNT_RECORDS;
+    const accountStates = state?.accountStates || EMPTY_ACCOUNT_STATES;
+    const metaMap = accountComputedBundle.metaMap;
+    const includeSet = new Set(subTagsInclude);
+
+    return [
+      {
+        title: '邮箱 / 分组（点标签可筛选）', dataIndex: 'email', width: 310, ellipsis: true,
+        render: (v: string, a: AccountItem) => {
+          const rec = records[a.id];
+          const m = metaMap.get(a.id);
+          const abn = m ? m.abn : (rec?.abnormalCount || 0);
+          const relieved = m ? m.relieved : !!rec?.abnormalRelieved;
+          const isAbnToday = m
+            ? m.isAbnToday
+            : (abn > 0 && !relieved && (rec?.lastAbnormalDay === dayBounds.todayStr || (rec?.lastAbnormalAt != null && rec.lastAbnormalAt >= dayBounds.todayStartTs && rec.lastAbnormalAt < dayBounds.tomorrowStartTs)));
+          const lastAbnStr = rec?.lastAbnormalAt ? formatDateTimeFast(rec.lastAbnormalAt) : '';
+          const relievedStr = rec?.abnormalRelievedAt ? formatDateTimeFast(rec.abnormalRelievedAt) : '';
           return (
-            <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{fullTip}</div>}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-                <Tag style={{ margin: 0, flex: 'none' }} color={slot.pluginConnected ? 'processing' : 'warning'}>{PHASE_TEXT[slot.phase]}</Tag>
-                {brief ? <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{brief}</Text> : null}
-                {reasonShort ? <Text type="danger" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{reasonShort}</Text> : null}
-              </div>
-            </Tooltip>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+              <Tooltip title={a.note ? `${v}\n备注：${a.note}` : v}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</span></Tooltip>
+              {abn > 0 ? (
+                relieved ? (
+                  <Tooltip title={`曾触发异常 ${abn} 次，跨日再次运行正常且未再发现异常，已自动标记为「异常暂时缓解」${relievedStr ? `\n缓解时间：${relievedStr}` : ''}\n点击筛选「异常暂时缓解」账号`}>
+                    <Tag
+                      color="cyan"
+                      style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
+                      onClick={() => {
+                        setAbnormalFilter((prev) => (prev === 'abn_relieved' ? 'all' : 'abn_relieved'));
+                        setAccountPage(1);
+                      }}
+                    >
+                      🟢 异常暂时缓解 (曾×{abn})
+                    </Tag>
+                  </Tooltip>
+                ) : (
+                  <Tooltip title={`累计触发安全限制（异常活动）${abn} 次（当天只记 1 次，当天暂停再用，次日自动恢复复测）${lastAbnStr ? `\n最近一次：${lastAbnStr}` : ''}\n点击筛选异常账号`}>
+                    <Tag
+                      color="error"
+                      style={{ margin: 0, cursor: 'pointer', userSelect: 'none', fontWeight: 600 }}
+                      onClick={() => {
+                        setAbnormalFilter((prev) => (prev === 'abn_1' ? 'all' : 'abn_1'));
+                        setAccountPage(1);
+                      }}
+                    >
+                      {isAbnToday ? `🚨 今日异常 ×${abn}` : `🚨 异常 ×${abn}`}
+                    </Tag>
+                  </Tooltip>
+                )
+              ) : null}
+              {a.tags.filter((t) => !(abn > 0 && (t === '🚨异常账号' || t === '🟢异常暂时缓解'))).map((t) => {
+                const active = includeSet.has(t);
+                return (
+                  <Tooltip key={t} title={active ? `点击取消「${t}」筛选` : `点击只看包含「${t}」的账号`}>
+                    <Tag
+                      color={active ? 'blue' : (t === '🚨异常账号' ? 'error' : undefined)}
+                      style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
+                      onClick={() => toggleSubTagInclude(t)}
+                    >
+                      {t}
+                    </Tag>
+                  </Tooltip>
+                );
+              })}
+            </div>
           );
-        }
-        const { resetTime, refreshedSinceUse, inCooldown, cooldownMessage } = getResetStatus(a);
-        if (!st) {
-          if (refreshedSinceUse) {
+        },
+      },
+      {
+        title: '轮换状态（单行紧凑 · 悬停看完整）', width: 340, ellipsis: true,
+        render: (_: any, a: AccountItem) => {
+          const slot = slotByAccountId.get(a.id);
+          const st = accountStates[a.id];
+          const reasons = slot?.failReasons?.length ? slot.failReasons : (st?.failReasons || EMPTY_STR_ARRAY);
+          const reasonShort = reasons.length ? `⚠️ ${reasons.join('；')}` : '';
+          if (slot) {
+            const total = slot.assignedTotal || slot.rowIds.length;
+            const rem = Math.max(0, total - slot.doneCount - slot.failCount - slot.returnedCount);
+            const brief = slot.phase === 'running' && total > 0
+              ? `${slot.doneCount}/${total} 完成${rem ? ` · 生成中 ${rem}` : ''}${slot.failCount ? ` · 败 ${slot.failCount}` : ''}`
+              : (slot.message || '');
+            const fullTip = [PHASE_TEXT[slot.phase], slot.message, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
             return (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新</Tag>
-                <Text type="secondary" style={{ fontSize: 12 }}>已过 {resetTime} 更新时间，可继续使用</Text>
-              </div>
-            );
-          }
-          if (inCooldown) {
-            return (
-              <Tooltip title={cooldownMessage}>
+              <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{fullTip}</div>}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-                  <Tag color="purple" style={{ margin: 0, flex: 'none' }}>冷却中</Tag>
-                  <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{cooldownMessage}</Text>
+                  <Tag style={{ margin: 0, flex: 'none' }} color={slot.pluginConnected ? 'processing' : 'warning'}>{PHASE_TEXT[slot.phase]}</Tag>
+                  {brief ? <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{brief}</Text> : null}
+                  {reasonShort ? <Text type="danger" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{reasonShort}</Text> : null}
                 </div>
               </Tooltip>
             );
           }
-          return selectedIdSet.has(a.id) ? <Tag style={{ margin: 0 }}>待运行</Tag> : <Text type="secondary">-</Text>;
-        }
-        // 若之前记录为 cooldown / exhausted，但当前已经跨过了每日更新时间（或已过冷却期），实时显示为已刷新/待运行
-        if ((st.state === 'cooldown' || st.state === 'exhausted') && refreshedSinceUse) {
+          const rs = metaMap.get(a.id)?.resetStatus;
+          const resetTime = rs?.resetTime || records[a.id]?.pointsResetTime || '';
+          const refreshedSinceUse = Boolean(rs?.refreshedSinceUse);
+          const inCooldown = Boolean(rs?.inCooldown);
+          const cooldownMessage = rs?.cooldownMessage || '';
+          if (!st) {
+            if (refreshedSinceUse) {
+              return (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新</Tag>
+                  <Text type="secondary" style={{ fontSize: 12 }}>已过 {resetTime} 更新时间，可继续使用</Text>
+                </div>
+              );
+            }
+            if (inCooldown) {
+              return (
+                <Tooltip title={cooldownMessage}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                    <Tag color="purple" style={{ margin: 0, flex: 'none' }}>冷却中</Tag>
+                    <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{cooldownMessage}</Text>
+                  </div>
+                </Tooltip>
+              );
+            }
+            return selectedIdSet.has(a.id) ? <Tag style={{ margin: 0 }}>待运行</Tag> : <Text type="secondary">-</Text>;
+          }
+          if ((st.state === 'cooldown' || st.state === 'exhausted') && refreshedSinceUse) {
+            return (
+              <Tooltip title={`每天 ${resetTime} 更新点数，当前已跨过更新时间，积分已刷新可直接使用`}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                  <Tag color="#722ed1" style={{ margin: 0, flex: 'none', fontWeight: 600 }}>🔄 已刷新</Tag>
+                  <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>已过 {resetTime} 更新时间，可继续使用</Text>
+                </div>
+              </Tooltip>
+            );
+          }
+          if (st.state === 'cooldown' && !inCooldown) {
+            return (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Tag style={{ margin: 0 }}>待运行</Tag>
+                <Text type="secondary" style={{ fontSize: 12 }}>冷却已满，可继续使用</Text>
+              </div>
+            );
+          }
+          const effectiveMsg = (st.state === 'cooldown' || st.state === 'exhausted') && cooldownMessage ? cooldownMessage : st.message;
+          const hasCounts = st.state !== 'cooldown' && ((st.assignedCount || 0) > 0 || (st.doneCount || 0) > 0 || (st.failCount || 0) > 0);
+          const ptsText = st.points != null ? `剩 ${st.points} 分` : '';
+          const countBrief = hasCounts
+            ? [
+                st.assignedCount ? `${st.doneCount ?? 0}/${st.assignedCount} 完成` : `完成 ${st.doneCount ?? 0}`,
+                st.failCount ? `败 ${st.failCount}` : '',
+                st.returnedCount ? `退 ${st.returnedCount}` : '',
+                ptsText,
+              ].filter(Boolean).join(' · ')
+            : [effectiveMsg?.replace(/\s*·\s*已关闭浏览器$/, ''), ptsText].filter(Boolean).join(' · ');
+          const fullTip = [ACCOUNT_STATE[st.state].text, effectiveMsg, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
           return (
-            <Tooltip title={`每天 ${resetTime} 更新点数，当前已跨过更新时间，积分已刷新可直接使用`}>
+            <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{fullTip}</div>}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-                <Tag color="#722ed1" style={{ margin: 0, flex: 'none', fontWeight: 600 }}>🔄 已刷新</Tag>
-                <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>已过 {resetTime} 更新时间，可继续使用</Text>
+                <Tag style={{ margin: 0, flex: 'none' }} color={ACCOUNT_STATE[st.state].color}>{ACCOUNT_STATE[st.state].text}</Tag>
+                {countBrief ? <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{countBrief}</Text> : null}
+                {reasonShort ? <Text type={st.state === 'exhausted' ? 'warning' : 'danger'} style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{reasonShort}</Text> : null}
               </div>
             </Tooltip>
           );
-        }
-        if (st.state === 'cooldown' && !inCooldown) {
-          return (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Tag style={{ margin: 0 }}>待运行</Tag>
-              <Text type="secondary" style={{ fontSize: 12 }}>冷却已满，可继续使用</Text>
-            </div>
-          );
-        }
-        const effectiveMsg = (st.state === 'cooldown' || st.state === 'exhausted') && cooldownMessage ? cooldownMessage : st.message;
-        const hasCounts = st.state !== 'cooldown' && ((st.assignedCount || 0) > 0 || (st.doneCount || 0) > 0 || (st.failCount || 0) > 0);
-        const ptsText = st.points != null ? `剩 ${st.points} 分` : '';
-        const countBrief = hasCounts
-          ? [
-              st.assignedCount ? `${st.doneCount ?? 0}/${st.assignedCount} 完成` : `完成 ${st.doneCount ?? 0}`,
-              st.failCount ? `败 ${st.failCount}` : '',
-              st.returnedCount ? `退 ${st.returnedCount}` : '',
-              ptsText,
-            ].filter(Boolean).join(' · ')
-          : [effectiveMsg?.replace(/\s*·\s*已关闭浏览器$/, ''), ptsText].filter(Boolean).join(' · ');
-        const fullTip = [ACCOUNT_STATE[st.state].text, effectiveMsg, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
-        return (
-          <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{fullTip}</div>}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-              <Tag style={{ margin: 0, flex: 'none' }} color={ACCOUNT_STATE[st.state].color}>{ACCOUNT_STATE[st.state].text}</Tag>
-              {countBrief ? <Text type="secondary" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{countBrief}</Text> : null}
-              {reasonShort ? <Text type={st.state === 'exhausted' ? 'warning' : 'danger'} style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{reasonShort}</Text> : null}
-            </div>
-          </Tooltip>
-        );
+        },
       },
-    },
-    {
-      title: '积分', width: 115,
-      render: (_: any, a: AccountItem) => {
-        const slot = slotOf(a.id);
-        const st = state.accountStates[a.id];
-        const v = slot ? slot.points : (st?.points ?? state.accountRecords[a.id]?.lastPoints);
-        const { resetTime, refreshedSinceUse } = getResetStatus(a);
-        if (v == null) return <Text type="secondary">-</Text>;
-        if (refreshedSinceUse && v < 50) {
-          return (
-            <Tooltip title={`上次用完剩余 ${v} 分，但已跨过 ${resetTime} 更新时间，积分已重置刷新！`}>
-              <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新 (原{v})</Tag>
-            </Tooltip>
-          );
-        }
-        if (v > 50) {
-          return <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>💎 {v}</Tag>;
-        }
-        return v;
-      },
-    },
-    {
-      title: '每日更新点数时间', width: 155,
-      render: (_: any, a: AccountItem) => {
-        const { resetTime, refreshedSinceUse } = getResetStatus(a);
-        if (!resetTime) {
-          return (
-            <Tooltip title="下次运行该账号读积分时会自动记录每日重置时间（24h制）">
-              <Text type="secondary">-</Text>
-            </Tooltip>
-          );
-        }
-        return (
-          <Tooltip title={refreshedSinceUse ? `每天 ${resetTime} 更新点数；自上次使用后已跨过更新时间，点数已刷新！` : `每天 ${resetTime}（24小时制）自动更新点数`}>
-            {refreshedSinceUse
-              ? <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 {resetTime} · 已刷新</Tag>
-              : <Tag style={{ margin: 0 }}>{resetTime}</Tag>}
-          </Tooltip>
-        );
-      },
-    },
-    {
-      title: timeBasis === 'any' ? '最近使用(综合)' : '最近使用(轮换池)', width: 175,
-      render: (_: any, a: AccountItem) => {
-        const rec = state.accountRecords[a.id];
-        const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
-        const ts = getAccountLastTime(a);
-        if (!ts) return <Text type="secondary">从未用过</Text>;
-        const d = new Date(ts);
-        const isToday = d.toDateString() === new Date().toDateString();
-        const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-        const todayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        const n = rec?.dayKey === todayKey ? (rec?.dayGenerated || 0) : 0;
-        const hoursAgo = Math.max(0, (Date.now() - ts) / 3600000);
-        const rel = hoursAgo < 1 ? `${Math.max(1, Math.round(hoursAgo * 60))}m前` : hoursAgo < 48 ? `${hoursAgo.toFixed(1)}h前` : `${Math.floor(hoursAgo / 24)}天前`;
-        const tipLines = [
-          poolTs ? `轮换池上次：${new Date(poolTs).toLocaleString()}` : '轮换池上次：从未跑过',
-          a.lastOpenedAt ? `浏览器打开：${new Date(a.lastOpenedAt).toLocaleString()}` : '',
-        ].filter(Boolean).join('\n');
-        return (
-          <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{tipLines}</div>}>
-            {isToday
-              ? <Tag color="orange" style={{ margin: 0 }}>{rel} · 今天{hm}{n ? ` (${n}条)` : ''}</Tag>
-              : <Text type="secondary">{rel} · {d.getMonth() + 1}/{d.getDate()} {hm}</Text>}
-          </Tooltip>
-        );
-      },
-    },
-    {
-      title: '本次/累计生成', width: 140,
-      render: (_: any, a: AccountItem) => {
-        const slot = slotOf(a.id);
-        const st = state.accountStates[a.id];
-        const doneThis = slot ? slot.doneCount : (st?.doneCount ?? 0);
-        const assignedThis = slot ? slot.assignedTotal : (st?.assignedCount ?? 0);
-        const total = state.accountRecords[a.id]?.totalGenerated ?? 0;
-        return `本次 ${doneThis}${assignedThis ? `/${assignedThis}` : ''} · 累计 ${total}`;
-      },
-    },
-    {
-      title: '上次项目链接（轮换池专用）', width: 240, ellipsis: true,
-      render: (_: any, a: AccountItem) => {
-        const rec = state.accountRecords[a.id];
-        if (!rec?.lastProjectUrl) return <Text type="secondary">首次运行会自动新建</Text>;
-        return (
-          <Space size={4}>
-            <Tooltip title={rec.lastProjectUrl}><Text style={{ maxWidth: 160 }} ellipsis>{rec.lastProjectUrl.replace('https://flow.google.com/project/', '')}</Text></Tooltip>
-            <Button size="small" type="link" onClick={() => IPC.send('flowPoolClearAccountProject', a.id)}>清除</Button>
-          </Space>
-        );
-      },
-    },
-    {
-      title: '操作', width: 310,
-      render: (_: any, a: AccountItem) => {
-        const abn = state.accountRecords[a.id]?.abnormalCount || 0;
-        const isActiveOrQueued = !!slotOf(a.id) || state.accountStates[a.id]?.state === 'queued';
-        return (
-          <Space size={4}>
-            <Tooltip title="单纯打开该账号的浏览器（直接进入上次的 Flow 项目页，不执行任何自动操作，绝不会清空或删除项目内的已有视频与素材）">
-              <Button
-                size="small"
-                style={{
-                  borderColor: '#0284c7',
-                  color: '#0369a1',
-                  background: '#f0f9ff',
-                  fontWeight: 600,
-                }}
-                onClick={async () => {
-                  try {
-                    const res = await IPC.send('flowPoolOpenAccountManual', {
-                      accountId: a.id,
-                      email: a.email,
-                    });
-                    if (res?.message) message.success(res.message);
-                  } catch (e: any) {
-                    message.error(e?.message || String(e));
-                  }
-                }}
-              >
-                🌐 仅打开
-              </Button>
-            </Tooltip>
-            {isActiveOrQueued ? (
-              <>
-                <Tooltip title="标记为【🚨异常账号】+ 从勾选队列剔除（重跑不再用）+ 关闭它的浏览器并换下一个号">
-                  <Button
-                    size="small"
-                    danger
-                    type="primary"
-                    onClick={() => IPC.send('flowPoolSkipAndMark', { accountId: a.id }, { markAbnormal: true, uncheckFromPool: true })}
-                  >
-                    🚫异常跳过
-                  </Button>
-                </Tooltip>
-                <Popconfirm title="仅跳过这个账号？（关闭它的浏览器，未完成的任务退回队列，保留勾选）" onConfirm={() => IPC.send('flowPoolSkipAccount', a.id)}>
-                  <Button size="small" danger>⏭跳过</Button>
-                </Popconfirm>
-              </>
-            ) : null}
-            <Tooltip title="记一次今日异常（当天无论触发或标记多少次只记 1 次，跨天累计），并同步贴上「🚨异常账号」标签">
-              <Button size="small" danger={abn > 0} onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'inc')}>+异常</Button>
-            </Tooltip>
-            {abn > 0 ? (
-              <Tooltip title={`清零异常次数 (×${abn} → 0) 并移除「🚨异常账号」标签`}>
-                <Button size="small" onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'clear')}>清异常</Button>
+      {
+        title: '积分', width: 115,
+        render: (_: any, a: AccountItem) => {
+          const m = metaMap.get(a.id);
+          const slot = slotByAccountId.get(a.id);
+          const st = accountStates[a.id];
+          const v = m ? m.pts : (slot ? slot.points : (st?.points ?? records[a.id]?.lastPoints));
+          const resetTime = m?.resetStatus.resetTime || '';
+          const refreshedSinceUse = Boolean(m?.resetStatus.refreshedSinceUse);
+          if (v == null) return <Text type="secondary">-</Text>;
+          if (refreshedSinceUse && v < 50) {
+            return (
+              <Tooltip title={`上次用完剩余 ${v} 分，但已跨过 ${resetTime} 更新时间，积分已重置刷新！`}>
+                <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新 (原{v})</Tag>
               </Tooltip>
-            ) : null}
-            {state.accountRecords[a.id]?.exhaustedAt
-              ? <Tooltip title="清除「积分用完」记录，下次可立即使用"><Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', a.id)}>清冷却</Button></Tooltip>
-              : null}
-          </Space>
-        );
+            );
+          }
+          if (v > 50) {
+            return <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>💎 {v}</Tag>;
+          }
+          return v;
+        },
       },
-    },
-  ];
+      {
+        title: '每日更新点数时间', width: 155,
+        render: (_: any, a: AccountItem) => {
+          const m = metaMap.get(a.id);
+          const resetTime = m?.resetStatus.resetTime || records[a.id]?.pointsResetTime || '';
+          const refreshedSinceUse = Boolean(m?.resetStatus.refreshedSinceUse);
+          if (!resetTime) {
+            return (
+              <Tooltip title="下次运行该账号读积分时会自动记录每日重置时间（24h制）">
+                <Text type="secondary">-</Text>
+              </Tooltip>
+            );
+          }
+          return (
+            <Tooltip title={refreshedSinceUse ? `每天 ${resetTime} 更新点数；自上次使用后已跨过更新时间，点数已刷新！` : `每天 ${resetTime}（24小时制）自动更新点数`}>
+              {refreshedSinceUse
+                ? <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 {resetTime} · 已刷新</Tag>
+                : <Tag style={{ margin: 0 }}>{resetTime}</Tag>}
+            </Tooltip>
+          );
+        },
+      },
+      {
+        title: timeBasis === 'any' ? '最近使用(综合)' : '最近使用(轮换池)', width: 175,
+        render: (_: any, a: AccountItem) => {
+          const rec = records[a.id];
+          const m = metaMap.get(a.id);
+          const poolTs = m ? m.poolTs : (rec?.lastUsedAt || rec?.lastRunAt || 0);
+          const ts = m ? m.lastTime : (timeBasis === 'any' ? Math.max(poolTs, a.lastOpenedAt || 0) : poolTs);
+          if (!ts) return <Text type="secondary">从未用过</Text>;
+          const d = new Date(ts);
+          const isToday = ts >= dayBounds.todayStartTs && ts < dayBounds.tomorrowStartTs;
+          const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+          const todayKey = isToday ? dayBounds.todayStr : `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+          const n = rec?.dayKey === todayKey ? (rec?.dayGenerated || 0) : 0;
+          const hoursAgo = Math.max(0, (Date.now() - ts) / 3600000);
+          const rel = hoursAgo < 1 ? `${Math.max(1, Math.round(hoursAgo * 60))}m前` : hoursAgo < 48 ? `${hoursAgo.toFixed(1)}h前` : `${Math.floor(hoursAgo / 24)}天前`;
+          const tipLines = [
+            poolTs ? `轮换池上次：${formatDateTimeFast(poolTs)}` : '轮换池上次：从未跑过',
+            a.lastOpenedAt ? `浏览器打开：${formatDateTimeFast(a.lastOpenedAt)}` : '',
+          ].filter(Boolean).join('\n');
+          return (
+            <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{tipLines}</div>}>
+              {isToday
+                ? <Tag color="orange" style={{ margin: 0 }}>{rel} · 今天{hm}{n ? ` (${n}条)` : ''}</Tag>
+                : <Text type="secondary">{rel} · {d.getMonth() + 1}/{d.getDate()} {hm}</Text>}
+            </Tooltip>
+          );
+        },
+      },
+      {
+        title: '本次/累计生成', width: 140,
+        render: (_: any, a: AccountItem) => {
+          const slot = slotByAccountId.get(a.id);
+          const st = accountStates[a.id];
+          const doneThis = slot ? slot.doneCount : (st?.doneCount ?? 0);
+          const assignedThis = slot ? slot.assignedTotal : (st?.assignedCount ?? 0);
+          const total = records[a.id]?.totalGenerated ?? 0;
+          return `本次 ${doneThis}${assignedThis ? `/${assignedThis}` : ''} · 累计 ${total}`;
+        },
+      },
+      {
+        title: '上次项目链接（轮换池专用）', width: 240, ellipsis: true,
+        render: (_: any, a: AccountItem) => {
+          const rec = records[a.id];
+          if (!rec?.lastProjectUrl) return <Text type="secondary">首次运行会自动新建</Text>;
+          return (
+            <Space size={4}>
+              <Tooltip title={rec.lastProjectUrl}><Text style={{ maxWidth: 160 }} ellipsis>{rec.lastProjectUrl.replace('https://flow.google.com/project/', '')}</Text></Tooltip>
+              <Button size="small" type="link" onClick={() => IPC.send('flowPoolClearAccountProject', a.id)}>清除</Button>
+            </Space>
+          );
+        },
+      },
+      {
+        title: '操作', width: 310,
+        render: (_: any, a: AccountItem) => {
+          const rec = records[a.id];
+          const abn = rec?.abnormalCount || 0;
+          const isActiveOrQueued = slotByAccountId.has(a.id) || accountStates[a.id]?.state === 'queued';
+          return (
+            <Space size={4}>
+              <Tooltip title="单纯打开该账号的浏览器（直接进入上次的 Flow 项目页，不执行任何自动操作，绝不会清空或删除项目内的已有视频与素材）">
+                <Button
+                  size="small"
+                  style={{
+                    borderColor: '#0284c7',
+                    color: '#0369a1',
+                    background: '#f0f9ff',
+                    fontWeight: 600,
+                  }}
+                  onClick={async () => {
+                    try {
+                      const res = await IPC.send('flowPoolOpenAccountManual', {
+                        accountId: a.id,
+                        email: a.email,
+                      });
+                      if (res?.message) message.success(res.message);
+                    } catch (e: any) {
+                      message.error(e?.message || String(e));
+                    }
+                  }}
+                >
+                  🌐 仅打开
+                </Button>
+              </Tooltip>
+              {isActiveOrQueued ? (
+                <>
+                  <Tooltip title="标记为【🚨异常账号】+ 从勾选队列剔除（重跑不再用）+ 关闭它的浏览器并换下一个号">
+                    <Button
+                      size="small"
+                      danger
+                      type="primary"
+                      onClick={() => IPC.send('flowPoolSkipAndMark', { accountId: a.id }, { markAbnormal: true, uncheckFromPool: true })}
+                    >
+                      🚫异常跳过
+                    </Button>
+                  </Tooltip>
+                  <Popconfirm title="仅跳过这个账号？（关闭它的浏览器，未完成的任务退回队列，保留勾选）" onConfirm={() => IPC.send('flowPoolSkipAccount', a.id)}>
+                    <Button size="small" danger>⏭跳过</Button>
+                  </Popconfirm>
+                </>
+              ) : null}
+              <Tooltip title="记一次今日异常（当天无论触发或标记多少次只记 1 次，跨天累计），并同步贴上「🚨异常账号」标签">
+                <Button size="small" danger={abn > 0} onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'inc')}>+异常</Button>
+              </Tooltip>
+              {abn > 0 ? (
+                <Tooltip title={`清零异常次数 (×${abn} → 0) 并移除「🚨异常账号」标签`}>
+                  <Button size="small" onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'clear')}>清异常</Button>
+                </Tooltip>
+              ) : null}
+              {rec?.exhaustedAt
+                ? <Tooltip title="清除「积分用完」记录，下次可立即使用"><Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', a.id)}>清冷却</Button></Tooltip>
+                : null}
+            </Space>
+          );
+        },
+      },
+    ];
+  }, [
+    state?.accountRecords,
+    state?.accountStates,
+    accountComputedBundle.metaMap,
+    dayBounds,
+    subTagsInclude,
+    toggleSubTagInclude,
+    slotByAccountId,
+    selectedIdSet,
+    timeBasis,
+  ]);
+
+  const runningNowFlag = Boolean(state?.running);
+  const accountRowSelection = useMemo(
+    () => ({
+      selectedRowKeys: pagedSelectedIds,
+      getCheckboxProps: (a: AccountItem) => ({ disabled: runningNowFlag && slotByAccountId.has(a.id) }),
+      onChange: (keys: React.Key[]) => {
+        const pageSet = new Set(pagedAccounts.map((a) => a.id));
+        setAccountSelectionRef.current([
+          ...selectedIdsRef.current.filter((id) => !pageSet.has(id)),
+          ...(keys as number[]),
+        ]);
+      },
+    }),
+    [pagedSelectedIds, pagedAccounts, runningNowFlag, slotByAccountId],
+  );
+
+  if (!state || !settings) return <Card loading />;
+
+  const running = state.running;
+  const taskTabs = state.taskTabs || [];
+  const activeTaskTabId = state.activeTaskTabId || taskTabs[0]?.id || '';
+  const activeTaskTab = taskTabs.find((t) => t.id === activeTaskTabId) || taskTabs[0];
+  const anyTabRunning = Boolean(state.anyTabRunning || state.running || taskTabs.some((t) => t.running));
+  const runningTabsCount = taskTabs.filter((t) => t.running).length;
+
+  const handleSwitchTaskTab = async (tabId: string) => {
+    if (tabId === activeTaskTabId) return;
+    await flushSettings();
+    const s = await IPC.send('flowPoolSwitchTaskTab', tabId);
+    setState(s);
+    setLocalSettings(s.settings);
+    setSelectedRowKeys([]);
+    setActiveRowGroup('');
+    setRowPage(1);
+  };
+
+  const handleAddTaskTab = async () => {
+    await flushSettings();
+    const s = await IPC.send('flowPoolAddTaskTab');
+    setState(s);
+    setLocalSettings(s.settings);
+    setSelectedRowKeys([]);
+    setActiveRowGroup('');
+    setRowPage(1);
+    message.success('🆕 已新建任务标签（表格与批次独立，共享下方账号池，支持多标签同时运行）');
+  };
+
+  const handleConfirmRenameTab = async (tabId: string) => {
+    const clean = renamingTabName.trim();
+    setRenamingTabId(null);
+    if (!clean) return;
+    const s = await IPC.send('flowPoolRenameTaskTab', tabId, clean);
+    setState(s);
+  };
+
+  const handleDeleteTaskTab = async (tabId: string) => {
+    await flushSettings();
+    try {
+      const s = await IPC.send('flowPoolDeleteTaskTab', tabId);
+      setState(s);
+      setLocalSettings(s.settings);
+      setSelectedRowKeys([]);
+      setActiveRowGroup('');
+      setRowPage(1);
+      message.success('已删除任务标签');
+    } catch (e: any) {
+      message.error(e?.message || String(e));
+    }
+  };
 
   const logColor = { info: undefined, warn: '#d48806', error: '#cf1322', success: '#389e0d' } as const;
 
   return (
     <ConfigProvider componentSize="small" theme={{ token: { fontSize: 12, controlHeight: 26, controlHeightSM: 24, borderRadius: 5, padding: 10, paddingSM: 8, margin: 10, marginSM: 6 } }}>
     <div className="p-2">
+      {/* 顶部一行式概览 + 可折叠生成设置抽屉 */}
       <Card size="small" style={{ marginBottom: 8 }}>
-        <Row gutter={8} align="middle" wrap>
-          <Col flex="auto">
-            <Space wrap>
-              <Text strong style={{ fontSize: 16 }}>🎬 Flow 批量（浏览器轮换池）</Text>
-              <StatusPill tone="neutral" onClick={() => { setRowFilter('all'); setRowPage(1); }}>共 {stats.total}</StatusPill>
-              <StatusPill tone="pending" onClick={() => { setRowFilter('pending'); setRowPage(1); }}>⏳ 待生成 {stats.pending}</StatusPill>
-              <StatusPill tone="regen" onClick={() => { setRowFilter('regen'); setRowPage(1); }}>🔁 待重新生成 {stats.forceRegen || 0}</StatusPill>
-              <StatusPill tone="running" onClick={() => { setRowFilter('running'); setRowPage(1); }}>🔄 进行中 {stats.running}</StatusPill>
-              <StatusPill tone="done" onClick={() => { setRowFilter('done'); setRowPage(1); }}>✅ 已完成 {stats.done}</StatusPill>
-              <StatusPill tone="failed" onClick={() => { setRowFilter('failed'); setRowPage(1); }}>❌ 失败 {stats.failed}</StatusPill>
-              {stats.missing ? <StatusPill tone="missing" onClick={() => { setRowFilter('missing'); setRowPage(1); }}>⚠️ 缺素材 {stats.missing}</StatusPill> : null}
-              {running ? <Tag color="processing">运行中浏览器 {state.slots.length}/{Math.min(10, settings.maxConcurrent)}</Tag> : null}
-              {running && state.consecutiveFailures ? <Tag color="red">连续失败 {state.consecutiveFailures}/{settings.alertThreshold}</Tag> : null}
-            </Space>
-          </Col>
-          <Col>
-            <Space>
-              {running && !state.paused && <Button onClick={() => run(() => IPC.send('flowPoolPause'))}>⏸ 暂停</Button>}
-              {running && state.paused && <Button type="primary" onClick={() => run(() => IPC.send('flowPoolResume'))}>▶ 继续</Button>}
-              {running && <Popconfirm title="停止并关闭轮换池打开的所有浏览器？" onConfirm={() => run(() => IPC.send('flowPoolStop'))}><Button danger>⏹ 停止</Button></Popconfirm>}
-            </Space>
-          </Col>
-        </Row>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <Space wrap size={6}>
+            <Text strong style={{ fontSize: 15 }}>🎬 Flow 批量工作台</Text>
+            {activeTaskTab ? (
+              <Tag color={running ? 'processing' : 'blue'} style={{ margin: 0, fontWeight: 700, fontSize: 12 }}>
+                🏷️ {activeTaskTab.name}
+              </Tag>
+            ) : null}
+            <Tag style={{ margin: 0 }}>
+              📐 {settings.aspectRatio} · ⏱ {settings.duration}s · 🤖 {MODEL_OPTIONS.find((m) => m.value === settings.model)?.label || settings.model}
+            </Tag>
+            <Tooltip title={settings.materialDir || '未设置素材文件夹'}>
+              <Button size="small" onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>
+                🖼 打开素材目录
+              </Button>
+            </Tooltip>
+            <Tooltip title={state.currentTaskOutputDir || settings.outputDir || '未设置保存位置'}>
+              <Button size="small" onClick={() => run(() => IPC.send('flowPoolOpenFolder', state.currentTaskOutputDir ? 'output_batch' : 'output'))}>
+                📂 打开视频保存目录
+              </Button>
+            </Tooltip>
+            <Tooltip title={miniSwitcher.open ? 'Mini 浏览器悬浮窗当前已打开，点击手动关闭' : 'Mini 浏览器悬浮窗默认不打开，点击可手动打开'}>
+              <Button
+                size="small"
+                danger={miniSwitcher.open}
+                onClick={() => miniSwitcher.toggleMini().catch((e) => message.error(String(e)))}
+              >
+                {miniSwitcher.open ? '✕ 关闭 Mini 窗' : '🌐 打开 Mini 窗'}
+              </Button>
+            </Tooltip>
+            {runningTabsCount > 1 ? (
+              <Tag color="volcano" style={{ margin: 0, fontWeight: 700 }}>
+                🔥 {runningTabsCount} 个任务标签并发运行中
+              </Tag>
+            ) : null}
+            {anyTabRunning ? <Tag color="processing" style={{ margin: 0 }}>🌐 运行中浏览器 {state.slots.length}/{Math.min(10, settings.maxConcurrent)}</Tag> : null}
+            {anyTabRunning && state.consecutiveFailures ? <Tag color="red" style={{ margin: 0 }}>连续失败 {state.consecutiveFailures}/{settings.alertThreshold}</Tag> : null}
+          </Space>
+          <Button
+            size="small"
+            type={settingsDrawerOpen ? 'primary' : 'default'}
+            ghost={settingsDrawerOpen}
+            onClick={() => setSettingsDrawerOpen((prev) => !prev)}
+            style={{ fontWeight: 600 }}
+          >
+            {settingsDrawerOpen ? '▴ 收起生成设置' : '⚙️ 展开生成设置 ▾'}
+          </Button>
+        </div>
         {state.serverError ? <Alert style={{ marginTop: 8 }} type="error" showIcon message={state.serverError} /> : null}
         {running && state.paused && !state.alert ? <Alert style={{ marginTop: 8 }} type="warning" showIcon message="已暂停：不再启动新浏览器、不再分配新任务，正在生成的会继续完成" /> : null}
         {running && state.strayClients > 0 ? (
           <Alert style={{ marginTop: 8 }} type="info" showIcon
             message={`有 ${state.strayClients} 个插件连接不属于轮换池（例如你手动打开的浏览器），它们不会被分配任务`} />
         ) : null}
-      </Card>
-
-      <Card size="small" title="生成设置" style={{ marginBottom: 8 }}>
-        <div style={{ display: 'grid', gap: 8 }}>
-          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
-            <Text strong>文件位置</Text>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))', gap: 8, marginTop: 6 }}>
-              <div><Text type="secondary" style={{ display: 'block', marginBottom: 5 }}>素材文件夹</Text><Space.Compact style={{ width: '100%' }}>
-                <Input value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="选择素材文件夹" />
-                <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) setLocalSettings((prev) => ({ ...(prev || state!.settings), materialDir: p })); }}>选择</Button>
-                <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>打开</Button>
-              </Space.Compact></div>
-              <div><Text type="secondary" style={{ display: 'block', marginBottom: 5 }}>视频保存位置（总目录）</Text><Space.Compact style={{ width: '100%' }}>
-                <Input value={settings.outputDir} readOnly placeholder="选择视频保存文件夹" />
-                <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'output'); if (p) patchSettings({ outputDir: p }); }}>选择</Button>
-                <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output'))}>打开总目录</Button>
-              </Space.Compact></div>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginTop: 10, paddingTop: 8, borderTop: '1px dashed #dce4ee' }}>
-              <Space size={6} wrap>
-                <Text type="secondary" style={{ fontSize: 12 }}>分批目录结构：</Text>
-                <Select
-                  size="small"
-                  style={{ width: 295 }}
-                  value={settings.outputBatchMode || 'date_batch'}
-                  onChange={(v) => patchSettings({ outputBatchMode: v as any })}
-                  options={[
-                    { value: 'date_batch', label: '📅 按日期 / 批次分文件夹（2026-11-07/第1批_09-22）' },
-                    { value: 'flat_date_batch', label: '📁 单层日期-批次文件夹（2026-11-07_第1批_09-22）' },
-                    { value: 'none', label: '📄 不额外分批次（直接存放在总目录下）' },
-                  ]}
-                />
-              </Space>
-              {(settings.outputBatchMode || 'date_batch') !== 'none' ? (
-                <Space size={6} wrap>
-                  <Tag color={settings.currentBatchSubdir ? 'blue' : 'default'} style={{ margin: 0, fontSize: 12, padding: '2px 8px' }}>
-                    📂 当前批次：{settings.currentBatchSubdir || '启动任务时按开始时间自动创建'}
-                  </Tag>
-                  <Tooltip title="直接打开当前这一批任务的保存子目录（含本批所有套文件夹与审核记录）">
-                    <Button
-                      size="small"
-                      disabled={!settings.outputDir}
-                      onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output_batch'))}
-                    >
-                      📂 打开当前批次
-                    </Button>
-                  </Tooltip>
-                  <Tooltip title="把保存总目录根下散落的当前任务套文件夹、审核批次与回收站一键归入「日期/批次」目录，并自动同步表格视频路径与已打标的审核记录">
-                    <Button
-                      size="small"
-                      disabled={!settings.outputDir}
-                      onClick={() =>
-                        run(
-                          () => IPC.send('flowPoolOrganizeOutputDir'),
-                          (r) =>
-                            r.movedFolders > 0
-                              ? `🧹 已将根目录 ${r.movedFolders} 个散落文件夹整理归入「${r.batchSubdir}」`
-                              : `当前根目录很整洁，已归属批次「${r.batchSubdir}」`,
-                        )
-                      }
-                    >
-                      🧹 整理根目录散落文件夹到批次
-                    </Button>
-                  </Tooltip>
-                  <Popconfirm
-                    title="新建下一批保存目录？"
-                    description="将以当前时间创建新的「第N批_HH-mm」文件夹，后续新生成的视频将存入新批次（粘贴覆盖新表格时也会自动新建批次）。"
-                    onConfirm={() =>
-                      run(
-                        () => IPC.send('flowPoolNewBatchFolder'),
-                        (r) => `🆕 已切换至新批次目录：${r.batchSubdir}`,
-                      )
-                    }
-                  >
-                    <Button size="small" disabled={!settings.outputDir}>
-                      🆕 新建下一批
-                    </Button>
-                  </Popconfirm>
-                </Space>
-              ) : null}
-            </div>
-          </section>
-          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
-            <Text strong>生成参数</Text>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
-              <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
-              <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
-              <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }]} /></div>
-              <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
-              <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
-            </div>
-          </section>
-          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
-            <Text strong>执行与重试</Text><Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>控制账号轮换、任务节奏和失败处理</Text>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: 8, marginTop: 6 }}>
-              <div><Text type="secondary">每批启动账号</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} addonAfter="个" /></div>
-              <div><Text type="secondary">同时运行上限</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} addonAfter="个" /></div>
-              <div><Text type="secondary">批次间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} addonAfter="秒" /></div>
-              <div><Text type="secondary">任务间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} addonAfter="秒" /></div>
-              <div><Text type="secondary">每账号最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerAccount || 4} onChange={(v) => patchSettings({ maxPerAccount: Number(v) || 4 })} addonAfter="条" /></div>
-              <div><Text type="secondary">每批最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} addonAfter="条" /></div>
-              <div><Text type="secondary">积分未知时任务数</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 4 })} addonAfter="条" /></div>
-              <div><Text type="secondary">失败重试</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={10} value={Math.max(3, settings.maxRetries || 3)} onChange={(v) => patchSettings({ maxRetries: Math.max(3, Number(v) || 3) })} addonAfter="次" /></div>
-              <div><Text type="secondary">卡住判定</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={120} value={settings.stuckMinutes} onChange={(v) => patchSettings({ stuckMinutes: Number(v) || 15 })} addonAfter="分钟" /></div>
-              <div><Text type="secondary">连续失败报警</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={20} value={settings.alertThreshold} onChange={(v) => patchSettings({ alertThreshold: Number(v) || 5 })} addonAfter="个账号" /></div>
-              <div><Tooltip title="每个账号的当前项目生成达到指定条数后自动新建项目；设为 0 则关闭"><Text type="secondary">新建项目间隔</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={500} value={settings.newProjectEvery} onChange={(v) => patchSettings({ newProjectEvery: Number(v) ?? 30 })} addonAfter="条" /></div>
-              <div><Text type="secondary">积分耗尽冷却</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={168} value={settings.exhaustedCooldownHours} onChange={(v) => patchSettings({ exhaustedCooldownHours: Number(v) ?? 24 })} addonAfter="小时" /></div>
-            </div>
-          </section>
-          <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
-            <Text strong>自动化与预览</Text>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: 8 }}>
-              <Tooltip title="每批前清空 Flow 项目中的素材与视频，已下载文件不受影响"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>每批前清空 Flow 项目</span><Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></div></Tooltip>
-              <Tooltip title="上传被拒时自动水平翻转素材"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>上传被拒时自动翻转</span><Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></div></Tooltip>
-              <Tooltip title="没有历史项目的账号自动创建项目"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>首次自动创建项目</span><Switch size="small" checked={settings.autoCreateFirstProject === true} onChange={(v) => patchSettings({ autoCreateFirstProject: v })} /></div></Tooltip>
-              <Tooltip title="自动处理浏览器权限和公告弹窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>自动处理权限与公告弹窗</span><Switch size="small" checked={settings.autoDismissPopups === true} onChange={(v) => patchSettings({ autoDismissPopups: v })} /></div></Tooltip>
-              <Tooltip title="后台启动浏览器，不置顶抢占焦点"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>浏览器后台启动</span><Switch size="small" checked={settings.backgroundLaunch === true} onChange={(v) => patchSettings({ backgroundLaunch: v })} /></div></Tooltip>
-              <Tooltip title="显示浏览器悬浮工具"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>显示悬浮工具</span><Switch size="small" checked={settings.showSwitcher !== false} onChange={(v) => patchSettings({ showSwitcher: v })} /></div></Tooltip>
-              <Tooltip title="开启预览视频声音"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>播放预览声音</span><Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></div></Tooltip>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, alignItems: 'center', marginTop: 10, paddingTop: 8, borderTop: '1px solid #e5eaf1' }}>
-              <Space><Text type="secondary">预览倍速</Text><Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })} options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} /></Space>
-              <Space><Text type="secondary">预览尺寸</Text><Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })} options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} /></Space>
-            </div>
-          </section>
-        </div>
+        {settingsDrawerOpen ? (
+          <div style={{ display: 'grid', gap: 8, marginTop: 10, paddingTop: 10, borderTop: '1px solid #e2e8f0' }}>
+            <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
+              <Text strong>文件位置</Text>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))', gap: 8, marginTop: 6 }}>
+                <div><Text type="secondary" style={{ display: 'block', marginBottom: 5 }}>素材文件夹</Text><Space.Compact style={{ width: '100%' }}>
+                  <Input value={settings.materialDir} allowClear onChange={(e) => patchSettings({ materialDir: e.target.value })} placeholder="选择素材文件夹" />
+                  <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'material'); if (p) setLocalSettings((prev) => ({ ...(prev || state!.settings), materialDir: p })); }}>选择</Button>
+                  <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>打开</Button>
+                </Space.Compact></div>
+                <div><Text type="secondary" style={{ display: 'block', marginBottom: 5 }}>视频保存位置（总目录）</Text><Space.Compact style={{ width: '100%' }}>
+                  <Input value={settings.outputDir} readOnly placeholder="选择视频保存文件夹" />
+                  <Button onClick={async () => { const p = await IPC.send('flowPoolPickFolder', 'output'); if (p) patchSettings({ outputDir: p }); }}>选择</Button>
+                  <Button onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output'))}>打开总目录</Button>
+                </Space.Compact></div>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 10, paddingTop: 8, borderTop: '1px dashed #dce4ee' }}>
+                <Text type="secondary">当前任务固定目录</Text>
+                <Text copyable style={{ overflowWrap: 'anywhere', flex: 1, minWidth: 160 }}>{state.currentTaskOutputDir || '首次执行时建立“日期-第N批”目录'}</Text>
+                <Button disabled={running} onClick={() => run(() => IPC.send('flowPoolBindTaskOutputFolder'), (result) => result.canceled ? '' : `当前任务已固定绑定：${result.folder}`)}>绑定任务目录</Button>
+                <Button disabled={!state.currentTaskOutputDir} onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'output_batch'))}>打开任务目录</Button>
+                <Tooltip title="同一任务标签的重启、补生成和重新生成均使用这个目录；新批次请新增任务标签。"><Text type="secondary" style={{ cursor: 'help' }}>固定保存 ⓘ</Text></Tooltip>
+              </div>
+            </section>
+            <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
+              <Text strong>生成参数</Text>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
+                <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
+                <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
+                <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }]} /></div>
+                <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
+                <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
+              </div>
+            </section>
+            <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
+              <Text strong>执行与重试</Text><Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>控制账号轮换、任务节奏和失败处理</Text>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: 8, marginTop: 6 }}>
+                <div><Text type="secondary">每批启动账号</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} addonAfter="个" /></div>
+                <div><Text type="secondary">同时运行上限</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} addonAfter="个" /></div>
+                <div><Text type="secondary">批次间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} addonAfter="秒" /></div>
+                <div><Text type="secondary">任务间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} addonAfter="秒" /></div>
+                <div><Text type="secondary">每账号最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerAccount || 4} onChange={(v) => patchSettings({ maxPerAccount: Number(v) || 4 })} addonAfter="条" /></div>
+                <div><Text type="secondary">每批最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} addonAfter="条" /></div>
+                <div><Text type="secondary">积分未知时任务数</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 4 })} addonAfter="条" /></div>
+                <div><Text type="secondary">失败重试</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={10} value={Math.max(3, settings.maxRetries || 3)} onChange={(v) => patchSettings({ maxRetries: Math.max(3, Number(v) || 3) })} addonAfter="次" /></div>
+                <div><Tooltip title="打开浏览器后若因验证账号、未注册、白屏或未进项目页等原因迟迟没进入 Flow 主界面，超过该秒数自动关闭浏览器释放名额（设为 0 则不限时）"><Text type="secondary" style={{ cursor: 'help' }}>进主界面超时 ⓘ</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={600} step={15} value={settings.enterFlowTimeoutSec ?? 90} onChange={(v) => patchSettings({ enterFlowTimeoutSec: v == null ? 90 : Math.max(0, Math.min(600, Math.floor(Number(v) || 0))) })} addonAfter="秒" /></div>
+                <div><Text type="secondary">卡住判定</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={120} value={settings.stuckMinutes} onChange={(v) => patchSettings({ stuckMinutes: Number(v) || 15 })} addonAfter="分钟" /></div>
+                <div><Text type="secondary">连续失败报警</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={20} value={settings.alertThreshold} onChange={(v) => patchSettings({ alertThreshold: Number(v) || 5 })} addonAfter="个账号" /></div>
+                <div><Tooltip title="每个账号的当前项目生成达到指定条数后自动新建项目；设为 0 则关闭"><Text type="secondary">新建项目间隔</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={500} value={settings.newProjectEvery ?? 0} onChange={(v) => patchSettings({ newProjectEvery: v == null ? 0 : Math.max(0, Number(v) || 0) })} addonAfter="条" /></div>
+                <div><Text type="secondary">积分耗尽冷却</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={168} value={settings.exhaustedCooldownHours} onChange={(v) => patchSettings({ exhaustedCooldownHours: Number(v) ?? 24 })} addonAfter="小时" /></div>
+              </div>
+            </section>
+            <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
+              <Text strong>自动化与预览</Text>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: 8 }}>
+                <Tooltip title="每批前清空 Flow 项目中的素材与视频，已下载文件不受影响"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>每批前清空 Flow 项目</span><Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></div></Tooltip>
+                <Tooltip title="上传被拒时自动水平翻转素材"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>上传被拒时自动翻转</span><Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></div></Tooltip>
+                <Tooltip title="没有历史项目的账号自动创建项目"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>首次自动创建项目</span><Switch size="small" checked={settings.autoCreateFirstProject === true} onChange={(v) => patchSettings({ autoCreateFirstProject: v })} /></div></Tooltip>
+                <Tooltip title="打开浏览器后若检测到谷歌身份验证/登录失效/账号停用，或 Flow 未注册引导页/地区无资格，无需等超时直接关闭浏览器换下一个号"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>验证/未注册直接关窗</span><Switch size="small" checked={settings.autoCloseInvalidAccount !== false} onChange={(v) => patchSettings({ autoCloseInvalidAccount: v })} /></div></Tooltip>
+                <Tooltip title="自动处理浏览器权限和公告弹窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>自动处理权限与公告弹窗</span><Switch size="small" checked={settings.autoDismissPopups === true} onChange={(v) => patchSettings({ autoDismissPopups: v })} /></div></Tooltip>
+                <Tooltip title="后台启动浏览器，不置顶抢占焦点"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>浏览器后台启动</span><Switch size="small" checked={settings.backgroundLaunch === true} onChange={(v) => patchSettings({ backgroundLaunch: v })} /></div></Tooltip>
+                <Tooltip title="默认关闭；开启后轮换池启动浏览器时会自动弹出 Mini 悬浮窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>运行自动弹出 Mini 窗</span><Switch size="small" checked={settings.showSwitcher === true} onChange={(v) => patchSettings({ showSwitcher: v })} /></div></Tooltip>
+                <Tooltip title="开启预览视频声音"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>播放预览声音</span><Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></div></Tooltip>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, alignItems: 'center', marginTop: 10, paddingTop: 8, borderTop: '1px solid #e5eaf1' }}>
+                <Space><Text type="secondary">预览倍速</Text><Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })} options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} /></Space>
+                <Space><Text type="secondary">预览尺寸</Text><Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })} options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} /></Space>
+              </div>
+            </section>
+          </div>
+        ) : null}
       </Card>
 
       <Card size="small">
         <Tabs
+          activeKey={mainTabKey}
+          onChange={setMainTabKey}
+          destroyInactiveTabPane
           items={[
             {
               key: 'rows',
-              label: `任务表格（${selectedRowKeys.length ? `已选 ${selectedRowKeys.length} / ` : ''}共 ${rows.length}）`,
-              children: (
+              label: `任务表格（${activeTaskTab ? `${activeTaskTab.name} · ` : ''}${selectedRowKeys.length ? `已选 ${selectedRowKeys.length} / ` : ''}共 ${rows.length}）`,
+              children: mainTabKey === 'rows' ? (
                 <>
-                  <div style={{ display: 'grid', gap: 6, marginBottom: 5 }}>
-                  <div style={{ padding: '7px 10px', border: '1px solid #e2e8f0', borderRadius: 8, background: '#fafcff' }}>
-                    <Text strong style={{ display: 'block', marginBottom: 5 }}>任务区</Text>
-                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
-                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>导入/导出</Text>
-                    <Button type="primary" onClick={pasteFromClipboard}>📋 粘贴表格</Button>
-                    <Tooltip title="将当前任务表中的全部生成数据按粘贴时的固定交付 4 列表格格式（图片名字 | 空白列 | 图片组名字 | 最终描述词）一键复制到剪贴板，可直接粘贴到表格或工具包">
-                      <Button
-                        disabled={!rows.length}
-                        onClick={() => copyRowsAsDeliveryTable(rows, '全部')}
+                  {/* 第 1 层：多任务标签栏 + VK打回实时提醒横幅 */}
+                  <div style={{ display: 'grid', gap: 6, marginBottom: 8 }}>
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        border: '1.5px solid #bfdbfe',
+                        borderRadius: 8,
+                        background: 'linear-gradient(90deg, #eff6ff 0%, #f8fafc 100%)',
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                        <Text strong style={{ color: '#1e3a8a', marginRight: 2 }}>
+                          🗂️ 多任务标签：
+                        </Text>
+                        {taskTabs.map((t) => {
+                          const isAct = t.id === activeTaskTabId;
+                          const isRenaming = renamingTabId === t.id;
+                          const allDone = t.total > 0 && t.done === t.total && !t.running && !t.forceRegen;
+                          const statusBadge = t.running
+                            ? t.paused
+                              ? `⏸ 已暂停 (${t.done}/${t.total})`
+                              : `🔄 运行中${t.runningCount ? ` ${t.runningCount}` : ''} (${t.done}/${t.total})`
+                            : allDone
+                              ? `✅ 完成 (${t.done}/${t.total})`
+                              : `(${t.done}/${t.total}${t.failed ? ` · 败${t.failed}` : ''})`;
+                          return (
+                            <div
+                              key={t.id}
+                              onClick={() => {
+                                if (!isRenaming) void handleSwitchTaskTab(t.id);
+                              }}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                padding: '4px 10px',
+                                borderRadius: 7,
+                                cursor: 'pointer',
+                                userSelect: 'none',
+                                border: isAct
+                                  ? '2px solid #1677ff'
+                                  : t.running
+                                    ? '1.5px solid #38bdf8'
+                                    : '1px solid #cbd5e1',
+                                background: isAct ? '#1677ff' : t.running ? '#e0f2fe' : '#ffffff',
+                                color: isAct ? '#ffffff' : '#1e293b',
+                                fontWeight: isAct ? 700 : 500,
+                                boxShadow: isAct ? '0 2px 6px rgba(22, 119, 255, 0.28)' : '0 1px 2px rgba(15, 23, 42, 0.05)',
+                                transition: 'all .15s',
+                              }}
+                            >
+                              {isRenaming ? (
+                                <Input
+                                  size="small"
+                                  autoFocus
+                                  value={renamingTabName}
+                                  onChange={(e) => setRenamingTabName(e.target.value)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onPressEnter={() => void handleConfirmRenameTab(t.id)}
+                                  onBlur={() => void handleConfirmRenameTab(t.id)}
+                                  style={{ width: 110, height: 22, fontSize: 12 }}
+                                />
+                              ) : (
+                                <Tooltip title="点击切换任务标签；双击名称可重命名（每个标签拥有独立表格、素材文件夹与批次目录，共用下方账号池）">
+                                  <span
+                                    onDoubleClick={(e) => {
+                                      e.stopPropagation();
+                                      setRenamingTabId(t.id);
+                                      setRenamingTabName(t.name);
+                                    }}
+                                  >
+                                    {isAct ? '✓ ' : ''}
+                                    {t.name}
+                                  </span>
+                                </Tooltip>
+                              )}
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  opacity: isAct ? 0.92 : 0.8,
+                                  fontWeight: t.running ? 700 : 500,
+                                  color: isAct ? '#e0f2fe' : t.running ? '#0284c7' : allDone ? '#15803d' : '#64748b',
+                                }}
+                              >
+                                {statusBadge}
+                              </span>
+                              {(t.vkReturnRunning || 0) > 0 ? (
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    padding: '1px 6px',
+                                    borderRadius: 999,
+                                    background: isAct ? '#ffffff' : '#0284c7',
+                                    color: isAct ? '#0284c7' : '#ffffff',
+                                  }}
+                                >
+                                  ⚡VK重跑中 {t.vkReturnRunning}
+                                </span>
+                              ) : (t.vkReturnPending || 0) > 0 ? (
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    padding: '1px 6px',
+                                    borderRadius: 999,
+                                    background: isAct ? '#ffffff' : '#7c3aed',
+                                    color: isAct ? '#6d28d9' : '#ffffff',
+                                  }}
+                                >
+                                  🔗VK打回 {t.vkReturnPending}
+                                </span>
+                              ) : null}
+                              {!isRenaming ? (
+                                <Tooltip title="重命名此任务标签">
+                                  <span
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRenamingTabId(t.id);
+                                      setRenamingTabName(t.name);
+                                    }}
+                                    style={{
+                                      fontSize: 11,
+                                      opacity: isAct ? 0.85 : 0.55,
+                                      padding: '0 2px',
+                                    }}
+                                  >
+                                    ✏️
+                                  </span>
+                                </Tooltip>
+                              ) : null}
+                              {taskTabs.length > 1 && !t.running ? (
+                                <Popconfirm
+                                  title={`确定删除任务标签「${t.name}」吗？`}
+                                  description="仅移除该标签页内的任务表格记录，已生成的硬盘视频文件不会删除。"
+                                  okText="删除标签"
+                                  cancelText="取消"
+                                  okButtonProps={{ danger: true }}
+                                  onConfirm={(e) => {
+                                    e?.stopPropagation();
+                                    void handleDeleteTaskTab(t.id);
+                                  }}
+                                >
+                                  <span
+                                    onClick={(e) => e.stopPropagation()}
+                                    title="删除此任务标签"
+                                    style={{
+                                      fontSize: 12,
+                                      lineHeight: 1,
+                                      opacity: isAct ? 0.9 : 0.55,
+                                      padding: '0 2px',
+                                      fontWeight: 700,
+                                    }}
+                                  >
+                                    ✕
+                                  </span>
+                                </Popconfirm>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                        <Tooltip title="新建一个独立的任务标签页：可粘贴另一批任务表格、单独指定素材文件夹，并与当前标签同时共享账号池运行">
+                          <Button
+                            size="small"
+                            type="dashed"
+                            style={{ borderColor: '#2563eb', color: '#1d4ed8', fontWeight: 600 }}
+                            onClick={handleAddTaskTab}
+                          >
+                            ➕ 新建任务标签
+                          </Button>
+                        </Tooltip>
+                      </div>
+                      <Space size={6} wrap>
+                        <Tag color="geekblue" style={{ margin: 0, fontSize: 11.5 }}>
+                          ♻️ 同图自动归类分包 · 坏片重跑/同图优先复用有积分原账号（0上传等待）
+                        </Tag>
+                        <Text type="secondary" style={{ fontSize: 11.5 }}>
+                          多标签共享账号池与总并发上限（{Math.min(10, settings.maxConcurrent)}窗口），互不抢号
+                        </Text>
+                      </Space>
+                    </div>
+
+                    {/* VK 打回实时联动提醒横幅 */}
+                    {stats.vkReturnPending > 0 || stats.vkReturnRunning > 0 || stats.vkReturnSynced > 0 ? (
+                      <div
+                        style={{
+                          padding: '8px 12px',
+                          borderRadius: 8,
+                          border:
+                            stats.vkReturnRunning > 0
+                              ? '1.5px solid #38bdf8'
+                              : stats.vkReturnPending > 0
+                                ? '1.5px solid #a855f7'
+                                : '1.5px solid #4ade80',
+                          background:
+                            stats.vkReturnRunning > 0
+                              ? 'linear-gradient(90deg, #e0f2fe 0%, #f0f9ff 100%)'
+                              : stats.vkReturnPending > 0
+                                ? 'linear-gradient(90deg, #f3e8ff 0%, #faf5ff 100%)'
+                                : 'linear-gradient(90deg, #dcfce7 0%, #f0fdf4 100%)',
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
                       >
-                        📄 一键复制全部生成数据（{rows.length}）
-                      </Button>
-                    </Tooltip>
-                    {selectedRowKeys.length > 0 && selectedRowKeys.length < rows.length ? (
-                      <Tooltip title="仅将已勾选的任务按固定交付 4 列表格格式（图片名字 | 空白列 | 图片组名字 | 最终描述词）复制到剪贴板">
-                        <Button
-                          onClick={() => {
+                        <Space wrap size={8}>
+                          {stats.vkReturnRunning > 0 ? (
+                            <Text strong style={{ color: '#0369a1', fontSize: 12.5 }}>
+                              ⚡ VK 打回联动提醒：收到 VideoKit 打回任务，正在直接重新生成中（进行中 <b>{stats.vkReturnRunning}</b> 条
+                              {stats.vkReturnPending > 0 ? ` · 排队待重跑 ${stats.vkReturnPending} 条` : ''}
+                              {stats.vkReturnSynced > 0 ? ` · 已完成并回传 VK ${stats.vkReturnSynced} 条` : ''}）
+                            </Text>
+                          ) : stats.vkReturnPending > 0 ? (
+                            <Text strong style={{ color: '#6b21a8', fontSize: 12.5 }}>
+                              🔗 VK 打回联动提醒：收到 VideoKit 打回 <b>{stats.vkReturnPending}</b> 条需要重新生成的片段（已标为「🔁 待重新生成」并自动同步改词/换图）
+                            </Text>
+                          ) : (
+                            <Text strong style={{ color: '#15803d', fontSize: 12.5 }}>
+                              ✅ VK 打回重跑已完成并自动回传 VK：共 <b>{stats.vkReturnSynced}</b> 条片段已重新生成完毕，新视频路径已实时同步回 VideoKit！
+                            </Text>
+                          )}
+                        </Space>
+                        <Space wrap size={6}>
+                          {stats.vkReturnPending > 0 ? (
+                            <Button
+                              size="small"
+                              type="primary"
+                              style={{ background: '#7c3aed', borderColor: '#7c3aed', fontWeight: 700 }}
+                              loading={busy}
+                              onClick={() => {
+                                const vkPendingIds = rows
+                                  .filter((r) => r.vkReturnState === 'pending_regen')
+                                  .map((r) => r.id);
+                                if (vkPendingIds.length) {
+                                  run(
+                                    () => IPC.send('flowPoolStartSelected', vkPendingIds, 'regenerate'),
+                                    (res) => `🚀 已立即开始重跑 VK 打回的 ${res.count} 条任务`,
+                                  );
+                                }
+                              }}
+                            >
+                              🚀 立即开始重跑这 {stats.vkReturnPending} 条
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              setRowGroupMode('flat');
+                              setRowFilter(
+                                rowFilter === 'vk_return_all' ? 'all' : 'vk_return_all',
+                              );
+                              setRowPage(1);
+                            }}
+                            style={{ fontWeight: 600 }}
+                          >
+                            {rowFilter === 'vk_return_all'
+                              ? '↩ 恢复显示全部任务'
+                              : `👁 只看 VK 打回任务 (${stats.vkReturnPending + stats.vkReturnRunning + stats.vkReturnSynced})`}
+                          </Button>
+                        </Space>
+                      </div>
+                    ) : null}
+
+                    {/* 第 2 层：4 步工作台卡片（① 任务导入与素材 → ② 生成执行 → ③ 成片审核与归档 → ④ VK 双向联动） */}
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(265px, 1fr))',
+                        gap: 10,
+                      }}
+                    >
+                      {/* 卡片 ①：任务导入与素材 */}
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 12,
+                          border: '1px solid #e2e8f0',
+                          background: '#ffffff',
+                          boxShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <span style={{ fontSize: 13, fontWeight: 700, color: '#1e293b' }}>① 任务导入与素材</span>
+                          <span
+                            style={{
+                              padding: '2px 8px',
+                              borderRadius: 4,
+                              fontSize: 11,
+                              fontWeight: 700,
+                              background: stats.missing > 0 ? '#fef3c7' : '#ecfdf5',
+                              color: stats.missing > 0 ? '#92400e' : '#047857',
+                              border: `1px solid ${stats.missing > 0 ? '#fde68a' : '#a7f3d0'}`,
+                            }}
+                          >
+                            {stats.missing > 0
+                              ? `🖼️ 缺原图 ${stats.missing}/${stats.total}`
+                              : `🖼️ 原图已齐 ${stats.total}/${stats.total}`}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                          <Button
+                            type="primary"
+                            onClick={pasteFromClipboard}
+                            style={{ background: '#2563eb', borderColor: '#2563eb', fontWeight: 700, borderRadius: 8 }}
+                          >
+                            📋 粘贴表格
+                          </Button>
+                          <Button
+                            loading={busy}
+                            style={{ borderRadius: 8, fontWeight: 600 }}
+                            onClick={() =>
+                              run(
+                                () => IPC.send('flowPoolFindAssets', true),
+                                (r) =>
+                                  r.canceled
+                                    ? ''
+                                    : `查找完成（${r.dir || '选定目录'}）：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`,
+                              )
+                            }
+                          >
+                            🖼 查找/刷新素材
+                          </Button>
+                          <Popover
+                            trigger="click"
+                            placement="bottomLeft"
+                            content={
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 230 }}>
+                                <Text type="secondary" style={{ fontSize: 11.5 }}>🖼 素材扫描</Text>
+                                <Button
+                                  size="small"
+                                  loading={busy}
+                                  onClick={() =>
+                                    run(
+                                      () => IPC.send('flowPoolFindAssets', false),
+                                      (r) =>
+                                        r.canceled
+                                          ? ''
+                                          : `刷新完成：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`,
+                                    )
+                                  }
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  🔄 重新扫描当前素材目录
+                                </Button>
+                                <Divider style={{ margin: '4px 0' }} />
+                                <Text type="secondary" style={{ fontSize: 11.5 }}>📄 导出 / 复制 4 列交付表格</Text>
+                                <Button
+                                  size="small"
+                                  disabled={!rows.length}
+                                  onClick={() => copyRowsAsDeliveryTable(rows, '全部')}
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  📄 一键复制全部生成数据 ({rows.length})
+                                </Button>
+                                <Button
+                                  size="small"
+                                  disabled={!rows.some((r) => r.status !== 'done' && r.status !== 'generated')}
+                                  onClick={() =>
+                                    copyRowsAsDeliveryTable(
+                                      rows.filter((r) => r.status !== 'done' && r.status !== 'generated'),
+                                      '未完成',
+                                    )
+                                  }
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  📄 复制未完成生成资料 ({rows.filter((r) => r.status !== 'done' && r.status !== 'generated').length})
+                                </Button>
+                                <Divider style={{ margin: '4px 0' }} />
+                                <Text type="secondary" style={{ fontSize: 11.5 }}>🔍 成片检测与一键归位</Text>
+                                <Button
+                                  size="small"
+                                  loading={busy}
+                                  onClick={() => run(() => IPC.send('flowPoolCheckGenerated'), (r) => `检测完成：已存在 ${r.generated} 个成片`)}
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  🔍 检测已有成片
+                                </Button>
+                                <Button
+                                  size="small"
+                                  loading={busy}
+                                  onClick={() =>
+                                    run(
+                                      async () => {
+                                        const result = await IPC.send('flowPoolCheckGenerated', true);
+                                        if (result.folder) setDetectedReviewDir(result.folder);
+                                        return result;
+                                      },
+                                      (r) =>
+                                        r.canceled
+                                          ? ''
+                                          : `检测完成：匹配 ${r.generated} 条${r.ambiguous ? `，${r.ambiguous} 条存在同名文件，未自动匹配` : ''}`,
+                                    )
+                                  }
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  📂 选择文件夹检测成片
+                                </Button>
+                                <Button
+                                  size="small"
+                                  disabled={running || !rows.length}
+                                  loading={busy}
+                                  onClick={async () => {
+                                    try {
+                                      const plan = await IPC.send('flowPoolOrganizeTaskMedia', false);
+                                      Modal.confirm({
+                                        title: `归位 ${plan.count} 个成片版本？`,
+                                        content: `目标：${plan.root}。同名文件自动增加编号，审核记录同步。`,
+                                        okText: '确认归位',
+                                        cancelText: '取消',
+                                        onOk: () => run(() => IPC.send('flowPoolOrganizeTaskMedia', true), (res) => `已归位 ${res.moved} 个成片版本`),
+                                      });
+                                    } catch (e: any) {
+                                      message.error(e.message || String(e));
+                                    }
+                                  }}
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  📦 成片一键归位
+                                </Button>
+                                <Button
+                                  size="small"
+                                  disabled={running || !rows.length}
+                                  loading={busy}
+                                  onClick={async () => {
+                                    try {
+                                      const detected = await IPC.send('flowPoolCheckGenerated', true);
+                                      if (detected.canceled || !detected.folder) return;
+                                      const source = detected.folder;
+                                      setDetectedReviewDir(source);
+                                      const plan = await IPC.send('flowPoolOrganizeTaskMedia', false, source);
+                                      Modal.confirm({
+                                        title: `将所选目录的 ${plan.count} 个成片归位？`,
+                                        content: `来源：${source}；目标：${plan.root}。仅移动匹配当前任务的文件，同名自动编号。`,
+                                        okText: '确认移动归位',
+                                        cancelText: '取消',
+                                        onOk: () =>
+                                          run(
+                                            async () => {
+                                              const result = await IPC.send('flowPoolOrganizeTaskMedia', true, source);
+                                              setDetectedReviewDir('');
+                                              return result;
+                                            },
+                                            (result) => `已移动归位 ${result.moved} 个成片版本`,
+                                          ),
+                                      });
+                                    } catch (e: any) {
+                                      message.error(e.message || String(e));
+                                    }
+                                  }}
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  📂 选择文件夹查找并归位成片
+                                </Button>
+                                <Button
+                                  size="small"
+                                  disabled={running}
+                                  onClick={() =>
+                                    run(
+                                      () => IPC.send('flowPoolBindTaskOutputFolder'),
+                                      (result) => (result.canceled ? '' : `当前任务已固定绑定：${result.folder}`),
+                                    )
+                                  }
+                                  style={{ textAlign: 'left' }}
+                                >
+                                  📌 绑定当前任务固定保存目录
+                                </Button>
+                                <Divider style={{ margin: '4px 0' }} />
+                                <Popconfirm
+                                  title={`确定清空全部 ${rows.length} 条任务？`}
+                                  description="将从任务表格中移除所有任务（硬盘已生成的视频文件不会删除）。"
+                                  okText="确认清空"
+                                  cancelText="取消"
+                                  okButtonProps={{ danger: true }}
+                                  disabled={running || !rows.length}
+                                  onConfirm={() => run(() => IPC.send('flowPoolSetRows', [], 'replace'))}
+                                >
+                                  <Button size="small" danger disabled={running || !rows.length} style={{ textAlign: 'left' }}>
+                                    🗑️ 清空全部任务 ({rows.length})
+                                  </Button>
+                                </Popconfirm>
+                              </div>
+                            }
+                          >
+                            <Button style={{ borderRadius: 8, background: '#f8fafc', color: '#475569' }}>更多维护 / 归位 ▾</Button>
+                          </Popover>
+                        </div>
+                      </div>
+
+                      {/* 卡片 ②：生成执行 */}
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 12,
+                          border: running ? '2px solid #34d399' : '1px solid #e2e8f0',
+                          background: running ? '#ecfdf5' : '#ffffff',
+                          boxShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: 13, fontWeight: 700, color: '#1e293b' }}>② 生成执行</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span
+                              style={{
+                                padding: '2px 6px',
+                                borderRadius: 4,
+                                fontSize: 11,
+                                fontWeight: 700,
+                                background: running ? (state.paused ? '#fef3c7' : '#d1fae5') : '#f1f5f9',
+                                color: running ? (state.paused ? '#92400e' : '#065f46') : '#475569',
+                              }}
+                            >
+                              {running
+                                ? state.paused
+                                  ? `⏸ 已暂停 (${state.slots.length}/${Math.min(10, settings.maxConcurrent)})`
+                                  : `🌐 运行窗口 ${state.slots.length}/${Math.min(10, settings.maxConcurrent)}`
+                                : `🌐 窗口 0/${Math.min(10, settings.maxConcurrent)}`}
+                            </span>
+                            {running && (activeTaskTab?.targetRounds || 1) > 1 ? (
+                              <span
+                                style={{
+                                  padding: '2px 6px',
+                                  borderRadius: 4,
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  background: '#e0f2fe',
+                                  color: '#0369a1',
+                                }}
+                              >
+                                {activeTaskTab?.multiRoundMode === 'by_clip'
+                                  ? `连跑 ${activeTaskTab.targetRounds} 遍`
+                                  : `第 ${activeTaskTab?.currentRound || 1}/${activeTaskTab?.targetRounds} 轮`}
+                              </span>
+                            ) : null}
+                            <span style={{ fontSize: 11, color: '#64748b', fontWeight: 600 }}>
+                              {running ? `🔄 生成中 ${stats.running} · 待跑 ${stats.pending}` : `待跑 ${stats.multiRoundReady + stats.failed}`}
+                            </span>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                          {!running ? (
+                            <>
+                              <Tooltip
+                                title={
+                                  selectedRowKeys.length > 0
+                                    ? `运行已勾选的 ${selectedRowKeys.length} 条任务（当前设定生成 ${targetRoundsSetting} 遍，共 ${selectedStats.multiRoundReady} 条就绪）`
+                                    : `未勾选特定行时，一键运行当前任务表待生成项（当前设定生成 ${targetRoundsSetting} 遍，共 ${stats.multiRoundReady} 条就绪）`
+                                }
+                              >
+                                <Button
+                                  type="primary"
+                                  loading={busy}
+                                  disabled={
+                                    !rows.length ||
+                                    (selectedRowKeys.length > 0
+                                      ? selectedStats.multiRoundReady === 0 && selectedStats.needSupplement === 0
+                                      : stats.multiRoundReady === 0 && stats.failed === 0)
+                                  }
+                                  onClick={() => {
+                                    const targetIds = selectedRowKeys.length > 0 ? (selectedRowKeys as string[]) : rows.map((r) => r.id);
+                                    run(() => IPC.send('flowPoolStart', startFromBeginning, targetIds));
+                                  }}
+                                  style={{ fontWeight: 700, background: '#059669', borderColor: '#059669', borderRadius: 8 }}
+                                >
+                                  ▶ 开始生成 (
+                                  {selectedRowKeys.length > 0 ? selectedStats.multiRoundReady : stats.multiRoundReady}
+                                  {targetRoundsSetting > 1 ? ` · ${targetRoundsSetting}遍` : ''})
+                                </Button>
+                              </Tooltip>
+                              <Tooltip title="设置每条任务生成几遍：默认 1 遍；设为多遍时文件保存在同一目录，自动以 (1)、(2)… 区分">
+                                <Select
+                                  size="small"
+                                  value={targetRoundsSetting}
+                                  onChange={handleChangeGenerateRounds}
+                                  style={{ width: 98 }}
+                                  options={[
+                                    { value: 1, label: '1 遍(默认)' },
+                                    { value: 2, label: '生成 2 遍' },
+                                    { value: 3, label: '生成 3 遍' },
+                                    { value: 4, label: '生成 4 遍' },
+                                    { value: 5, label: '生成 5 遍' },
+                                  ]}
+                                />
+                              </Tooltip>
+                              {targetRoundsSetting > 1 ? (
+                                <Tooltip title="多轮生成执行顺序：默认整批任务全部完成第 1 轮后再进入第 2 轮；也可设为单个片段生成完立即继续下一遍">
+                                  <Select
+                                    size="small"
+                                    value={settings.multiRoundMode === 'by_clip' ? 'by_clip' : 'by_round'}
+                                    onChange={handleChangeMultiRoundMode}
+                                    style={{ width: 146 }}
+                                    options={[
+                                      { value: 'by_round', label: '全部完成再下一轮' },
+                                      { value: 'by_clip', label: '单片完成直接下一遍' },
+                                    ]}
+                                  />
+                                </Tooltip>
+                              ) : null}
+                              <Select
+                                size="small"
+                                value={startFromBeginning ? 'from_start' : 'continue'}
+                                onChange={(v) => setStartFromBeginning(v === 'from_start')}
+                                style={{ width: 108 }}
+                                options={[
+                                  { value: 'continue', label: '继续上次轮换' },
+                                  { value: 'from_start', label: '从头开始轮换' },
+                                ]}
+                              />
+                              {stats.forceRegen > 0 ? (
+                                <Tooltip title="把所有标记为「🔁 待重新生成」的任务一键取消重跑，恢复原状态">
+                                  <Button
+                                    onClick={() =>
+                                      run(
+                                        () => IPC.send('flowPoolCancelRegenerate', null),
+                                        (r) => `已取消 ${r.restored} 条任务的「待重新生成」标记`,
+                                      )
+                                    }
+                                    style={{ borderRadius: 8, borderColor: '#d8b4fe', background: '#faf5ff', color: '#6b21a8', fontWeight: 600 }}
+                                  >
+                                    ↩ 取消待重跑 ({stats.forceRegen})
+                                  </Button>
+                                </Tooltip>
+                              ) : null}
+                              {stats.failed > 0 ? (
+                                <Tooltip title="立即重新生成所有失败任务">
+                                  <Button
+                                    danger
+                                    loading={busy}
+                                    style={{ borderRadius: 8, fontWeight: 600 }}
+                                    onClick={() => {
+                                      const failedIds = rows.filter((r) => r.status === 'failed').map((r) => r.id);
+                                      if (failedIds.length) {
+                                        run(
+                                          () => IPC.send('flowPoolStartSelected', failedIds, 'supplement'),
+                                          (r) => `已开始重新生成 ${r.count} 条失败任务`,
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    🔄 重试失败 ({stats.failed})
+                                  </Button>
+                                </Tooltip>
+                              ) : null}
+                            </>
+                          ) : null}
+                          {running && !state.paused ? (
+                            <Button
+                              onClick={() => run(() => IPC.send('flowPoolPause'))}
+                              style={{ borderRadius: 8, background: '#f59e0b', borderColor: '#f59e0b', color: '#fff', fontWeight: 700 }}
+                            >
+                              ⏸ 暂停分配
+                            </Button>
+                          ) : null}
+                          {running && state.paused ? (
+                            <Button
+                              type="primary"
+                              onClick={() => run(() => IPC.send('flowPoolResume'))}
+                              style={{ borderRadius: 8, background: '#059669', borderColor: '#059669', fontWeight: 700 }}
+                            >
+                              ▶ 继续生成
+                            </Button>
+                          ) : null}
+                          {running ? (
+                            <Popconfirm
+                              title={
+                                runningTabsCount > 1
+                                  ? `仅停止当前标签【${activeTaskTab?.name}】？（其他正在运行的标签不会中断）`
+                                  : '停止并关闭轮换池打开的所有浏览器？'
+                              }
+                              onConfirm={() => run(() => IPC.send('flowPoolStop', false))}
+                            >
+                              <Button danger type="primary" style={{ borderRadius: 8, fontWeight: 700 }}>
+                                ⏹ 停止当前
+                              </Button>
+                            </Popconfirm>
+                          ) : null}
+                          {running ? (
+                            <>
+                              <Tooltip title="运行中也可随时调整目标生成遍数">
+                                <Select
+                                  size="small"
+                                  value={targetRoundsSetting}
+                                  onChange={handleChangeGenerateRounds}
+                                  style={{ width: 98 }}
+                                  options={[
+                                    { value: 1, label: '1 遍(默认)' },
+                                    { value: 2, label: '生成 2 遍' },
+                                    { value: 3, label: '生成 3 遍' },
+                                    { value: 4, label: '生成 4 遍' },
+                                    { value: 5, label: '生成 5 遍' },
+                                  ]}
+                                />
+                              </Tooltip>
+                              {targetRoundsSetting > 1 ? (
+                                <Tooltip title="运行中也可切换多轮执行顺序">
+                                  <Select
+                                    size="small"
+                                    value={settings.multiRoundMode === 'by_clip' ? 'by_clip' : 'by_round'}
+                                    onChange={handleChangeMultiRoundMode}
+                                    style={{ width: 146 }}
+                                    options={[
+                                      { value: 'by_round', label: '全部完成再下一轮' },
+                                      { value: 'by_clip', label: '单片完成直接下一遍' },
+                                    ]}
+                                  />
+                                </Tooltip>
+                              ) : null}
+                            </>
+                          ) : null}
+                          {anyTabRunning && (runningTabsCount > 1 || !running) ? (
+                            <Popconfirm
+                              title="停止全部正在运行的任务标签，并关闭轮换池打开的所有浏览器？"
+                              onConfirm={() => run(() => IPC.send('flowPoolStop', true))}
+                            >
+                              <Button danger style={{ borderRadius: 8, fontWeight: 700 }}>
+                                ⏹ 全部停止 ({runningTabsCount})
+                              </Button>
+                            </Popconfirm>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {/* 卡片 ③：成片审核与归档（高频「未标合格移入不合格」+ 清晰区分未出片 vs 有片不合格） */}
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 12,
+                          border: '2px solid #2dd4bf',
+                          background: 'rgba(240, 253, 250, 0.75)',
+                          boxShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: 13, fontWeight: 700, color: '#134e4a' }}>③ 成片审核与归档</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11 }}>
+                            <span
+                              style={{
+                                padding: '2px 8px',
+                                borderRadius: 4,
+                                background: '#ffffff',
+                                border: '1px solid #99f6e4',
+                                color: '#134e4a',
+                                fontWeight: 600,
+                              }}
+                            >
+                              已出片 <b>{stats.hasClipCount}</b>：
+                              <span style={{ color: '#047857', fontWeight: 700 }}>✓合格 {stats.reviewPass + stats.reviewUsable}</span> ·{' '}
+                              <span style={{ color: '#0369a1', fontWeight: 700 }}>⏳待审 {stats.reviewPending}</span> ·{' '}
+                              <span style={{ color: '#e11d48', fontWeight: 700 }}>🗑️有片不合格 {stats.reviewReject}</span>
+                            </span>
+                            <span
+                              style={{
+                                padding: '2px 6px',
+                                borderRadius: 4,
+                                background: '#fef3c7',
+                                color: '#92400e',
+                                fontWeight: 700,
+                              }}
+                            >
+                              ⏳ 未出片 {stats.noClipCount}
+                            </span>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                          <Tooltip title="打开内置「🎬 素材快速审核」面板（多候选对比、悬停倍速预览、合格/勉强/淘汰打标、在线改词）">
+                            <Button
+                              disabled={!settings.outputDir && !detectedReviewDir}
+                              style={{ background: '#0f766e', borderColor: '#0f766e', color: '#fff', fontWeight: 700, borderRadius: 8 }}
+                              onClick={() => setVisualReviewOpen(true)}
+                            >
+                              🎬 打开快速审核面板
+                            </Button>
+                          </Tooltip>
+                          <Popconfirm
+                            title={`将${rowGroupMode === 'group' && currentGroupBucket ? `当前分组「${currentGroupBucket.key}」` : '全部'}未标合格的已有片段移入「不合格」目录？`}
+                            description="移动后主表会保留「🗑️ 有片段·但不合格（📁 已在「不合格」目录）」状态，不会混入「⏳ 未出片·待生成」，且仍可在主表预览或一键救回。"
+                            okText="确认移入不合格"
+                            cancelText="取消"
+                            okButtonProps={{ danger: true }}
+                            disabled={!scopedStats.unqualifiedWithClipCount}
+                            onConfirm={() =>
+                              run(
+                                () =>
+                                  IPC.send('flowPoolVisualReviewMove', {
+                                    mode: 'reject',
+                                    statuses: {},
+                                    ...(rowGroupMode === 'group' && currentGroupBucket ? { groupKey: currentGroupBucket.key } : {}),
+                                  }),
+                                (res) => `🗑️ 已将 ${res.movedCount} 个未标合格的视频片段移入「不合格」文件夹（可在筛选「🗑️ 有片段·但不合格」中查看）`,
+                              )
+                            }
+                          >
+                            <Tooltip title="常用高频操作：把已有视频但未标记合格的片段移到「不合格」文件夹，并同步标记为「🗑️ 有片段·但不合格」">
+                              <Button
+                                loading={busy}
+                                disabled={!scopedStats.unqualifiedWithClipCount}
+                                style={{
+                                  borderRadius: 8,
+                                  background: scopedStats.unqualifiedWithClipCount ? '#e11d48' : undefined,
+                                  borderColor: scopedStats.unqualifiedWithClipCount ? '#be123c' : undefined,
+                                  color: scopedStats.unqualifiedWithClipCount ? '#ffffff' : undefined,
+                                  fontWeight: 700,
+                                }}
+                              >
+                                🗑️ 将未标合格移入「不合格」({scopedStats.unqualifiedWithClipCount})
+                              </Button>
+                            </Tooltip>
+                          </Popconfirm>
+                          <Popconfirm
+                            title={`将${rowGroupMode === 'group' && currentGroupBucket ? `当前分组「${currentGroupBucket.key}」` : '全部'}已标合格/勉强的成片移入「已选素材」目录？`}
+                            okText="确认移入已选"
+                            cancelText="取消"
+                            disabled={!scopedStats.qualifiedNotMovedCount}
+                            onConfirm={() =>
+                              run(
+                                () =>
+                                  IPC.send('flowPoolVisualReviewMove', {
+                                    mode: 'selected',
+                                    statuses: {},
+                                    ...(rowGroupMode === 'group' && currentGroupBucket ? { groupKey: currentGroupBucket.key } : {}),
+                                  }),
+                                (res) => `📦 已将 ${res.movedCount} 个合格视频移入「已选素材」目录`,
+                              )
+                            }
+                          >
+                            <Button
+                              loading={busy}
+                              disabled={!scopedStats.qualifiedNotMovedCount}
+                              style={{ borderRadius: 8, borderColor: '#5eead4', background: '#ffffff', color: '#115e59', fontWeight: 600 }}
+                            >
+                              📦 合格移入已选 ({scopedStats.qualifiedNotMovedCount})
+                            </Button>
+                          </Popconfirm>
+                          {scopedStats.reviewReject > 0 ? (
+                            <>
+                              <Button
+                                onClick={() => {
+                                  setRowFilter(rowFilter === 'review_reject' ? 'all' : 'review_reject');
+                                  setRowPage(1);
+                                }}
+                                style={{ borderRadius: 8, borderColor: '#fda4af', background: '#fff1f2', color: '#be123c', fontWeight: 700 }}
+                              >
+                                👁 看有片但不合格 ({scopedStats.reviewReject})
+                              </Button>
+                              <Tooltip title="将当前范围所有「🗑️ 有片段·但不合格」任务标记为「🔁 待重新生成」（稍后一起跑）">
+                                <Button
+                                  onClick={() => {
+                                    const rejectIds = scopedRows.filter((r) => r.reviewStatus === 'reject').map((r) => r.id);
+                                    if (rejectIds.length) {
+                                      run(
+                                        () => IPC.send('flowPoolResetRows', rejectIds, false),
+                                        (res) => `🔁 已将 ${res.reset} 条不合格任务标记为「待重新生成」`,
+                                      );
+                                    }
+                                  }}
+                                  style={{ borderRadius: 8, borderColor: '#d8b4fe', background: '#faf5ff', color: '#6b21a8', fontWeight: 600 }}
+                                >
+                                  🔁 将不合格标为待重跑
+                                </Button>
+                              </Tooltip>
+                            </>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {/* 卡片 ④：VK 双向联动（含多实例选择 & VK 重启后重新推送本批） */}
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 12,
+                          border: '1px solid #c7d2fe',
+                          background: 'rgba(238, 242, 255, 0.65)',
+                          boxShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: 13, fontWeight: 700, color: '#312e81' }}>④ VK 双向联动</span>
+                          <Space size={4} wrap>
+                            <Tooltip title="点击立即刷新与 VideoKit（开发版/打包版）的实时联动连线状态">
+                              <span
+                                onClick={() => refreshVkStatus(true)}
+                                style={{
+                                  padding: '2px 7px',
+                                  borderRadius: 4,
+                                  fontSize: 11,
+                                  cursor: 'pointer',
+                                  userSelect: 'none',
+                                  fontWeight: 700,
+                                  background: vkStatus.connected ? '#d1fae5' : '#f1f5f9',
+                                  color: vkStatus.connected ? '#065f46' : '#64748b',
+                                }}
+                              >
+                                {formatVkStatusLabel(vkStatus)}
+                              </span>
+                            </Tooltip>
+                            <Select
+                              size="small"
+                              value={vkTarget}
+                              onChange={handleChangeVkTarget}
+                              onDropdownVisibleChange={(open) => {
+                                if (open) refreshVkStatus(false);
+                              }}
+                              style={{ width: 155 }}
+                              dropdownMatchSelectWidth={false}
+                              options={[
+                                { value: 'ask', label: '💬 多开VK时弹窗手动选' },
+                                ...(vkStatus.instances || []).map((inst) => ({
+                                  value: `inst:${inst.instanceId}`,
+                                  label: `🎯 在线：${inst.label}`,
+                                })),
+                                { value: 'mode:dev', label: '🛠️ 固定推：VK 开发版' },
+                                { value: 'mode:packaged', label: '📦 固定推：VK 打包版' },
+                                { value: 'all', label: '📡 广播给全部已开 VK' },
+                              ]}
+                            />
+                          </Space>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                          <Tooltip title="仅推送全部片段均合格或勉强可用的任务组；已确认推送或已在 VK 批次目录中的组自动跳过">
+                            <Button
+                              type="primary"
+                              loading={busy}
+                              disabled={running || !rows.length}
+                              style={{ background: '#4f46e5', borderColor: '#4f46e5', fontWeight: 700, borderRadius: 8 }}
+                              onClick={() => pushToVk({ scope: 'approved', autoAnalyze: false })}
+                            >
+                              ✂️ 推审核通过未推组 ({rowGroupBuckets.filter((g) => groupStatusMatches(g, 'approved') && !groupStatusMatches(g, 'vk')).length})
+                            </Button>
+                          </Tooltip>
+                          {selectedRowKeys.length > 0 ? (
+                            <Tooltip title="按已勾选任务所属分组推送整组视频和生成资料到 VK">
+                              <Button
+                                loading={busy}
+                                onClick={() => pushToVk({ scope: 'selected', rowIds: selectedRowKeys.map(String), autoAnalyze: false })}
+                                style={{ borderRadius: 8, borderColor: '#4f46e5', color: '#4f46e5', fontWeight: 700 }}
+                              >
+                                ✂️ 推已选所属组 ({selectedRowKeys.length}条)
+                              </Button>
+                            </Tooltip>
+                          ) : (
+                            <Tooltip title="将当前批次各套成片文件夹、生成资料表格、口播文案一键推送到 VideoKit">
+                              <Button
+                                loading={busy}
+                                disabled={!settings.outputDir && !rows.length}
+                                style={{ borderRadius: 8, fontWeight: 600 }}
+                                onClick={() => pushToVk({ scope: 'all', autoAnalyze: false })}
+                              >
+                                ✂️ 推全部到 VK
+                              </Button>
+                            </Tooltip>
+                          )}
+                          <Tooltip title="一键推送当前批次文件夹＋生成资料＋口播文案到 VideoKit，并自动开始批量分析">
+                            <Button
+                              loading={busy}
+                              disabled={!settings.outputDir && !rows.length}
+                              style={{ borderRadius: 8, borderColor: '#a5b4fc', background: '#ffffff', color: '#3730a3', fontWeight: 700 }}
+                              onClick={() => pushToVk({ scope: 'all', autoAnalyze: true })}
+                            >
+                              ⚡ 推并分析
+                            </Button>
+                          </Tooltip>
+                          {enrichedVkBatches.length > 0 ? (
+                            <Popover
+                              trigger="click"
+                              placement="bottomRight"
+                              content={(() => {
+                                const kw = vkBatchKeyword.trim().toLowerCase();
+                                const matchKw = (b: (typeof enrichedVkBatches)[number]) =>
+                                  !kw ||
+                                  b.parentFolder.toLowerCase().includes(kw) ||
+                                  b.readableTime.toLowerCase().includes(kw) ||
+                                  b.pushDirName.toLowerCase().includes(kw) ||
+                                  b.groups.some((g) => g.toLowerCase().includes(kw));
+                                const filteredCurrent = currentTabVkBatches.filter(matchKw);
+                                const filteredOther = otherVkBatches.filter(matchKw);
+                                const showOtherList =
+                                  Boolean(kw) || currentTabVkBatches.length === 0 || showAllHistoricalVkBatches;
+
+                                const renderBatchCard = (
+                                  b: (typeof enrichedVkBatches)[number],
+                                  highlightCurrent: boolean,
+                                ) => {
+                                  const isExpanded = Boolean(expandedVkBatchPaths[b.path]);
+                                  const previewLimit = 4;
+                                  const visibleGroups = isExpanded ? b.groups : b.groups.slice(0, previewLimit);
+                                  const hiddenCount = Math.max(0, b.groups.length - visibleGroups.length);
+
+                                  return (
+                                    <div
+                                      key={b.path}
+                                      style={{
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        gap: 6,
+                                        padding: '8px 10px',
+                                        borderRadius: 8,
+                                        background: highlightCurrent ? '#eef2ff' : b.duplicateOf ? '#fffbeb' : '#f8fafc',
+                                        border: highlightCurrent
+                                          ? '1.5px solid #818cf8'
+                                          : b.duplicateOf
+                                            ? '1px dashed #fcd34d'
+                                            : '1px solid #e2e8f0',
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          display: 'flex',
+                                          flexWrap: 'wrap',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          gap: 6,
+                                        }}
+                                      >
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                                          <span
+                                            style={{
+                                              padding: '1px 6px',
+                                              borderRadius: 4,
+                                              fontSize: 11,
+                                              fontWeight: 700,
+                                              background: highlightCurrent ? '#4f46e5' : '#e2e8f0',
+                                              color: highlightCurrent ? '#ffffff' : '#475569',
+                                            }}
+                                          >
+                                            {highlightCurrent ? (b.dirMatched ? '📌 本表推送' : '📌 含本表套') : '历史批次'}
+                                          </span>
+                                          <span style={{ fontSize: 12.5, fontWeight: 700, color: '#0f172a' }}>
+                                            🕒 {b.readableTime}
+                                          </span>
+                                          {b.timeInferred ? (
+                                            <span style={{ fontSize: 11, color: '#94a3b8' }} title={`原文件夹名为 ${b.pushDirName}，日期取自批次目录`}>
+                                              (按批次日期补全)
+                                            </span>
+                                          ) : null}
+                                          <span
+                                            style={{
+                                              padding: '1px 7px',
+                                              borderRadius: 4,
+                                              fontSize: 11.5,
+                                              fontWeight: 600,
+                                              background: '#ffffff',
+                                              border: '1px solid #cbd5e1',
+                                              color: '#334155',
+                                            }}
+                                            title={b.path}
+                                          >
+                                            📁 目录：{b.parentFolder || '根目录'}
+                                          </span>
+                                          <span
+                                            style={{
+                                              fontSize: 11.5,
+                                              fontWeight: 700,
+                                              color: highlightCurrent ? '#3730a3' : '#475569',
+                                            }}
+                                          >
+                                            共 {b.groups.length} 套
+                                            {highlightCurrent && !b.dirMatched && b.matchedCurrentGroups.length > 0
+                                              ? `（匹配本表 ${b.matchedCurrentGroups.length} 套）`
+                                              : ''}
+                                          </span>
+                                          {b.duplicateOf ? (
+                                            <span
+                                              style={{
+                                                padding: '1px 6px',
+                                                borderRadius: 4,
+                                                fontSize: 11,
+                                                background: '#fef3c7',
+                                                color: '#92400e',
+                                                border: '1px solid #fde68a',
+                                              }}
+                                              title="早期整理批次文件夹时留下的相同成片套副本"
+                                            >
+                                              ⚠️ 与「{b.duplicateOf}」同内容副本
+                                            </span>
+                                          ) : null}
+                                        </div>
+
+                                        <Space size={4} wrap>
+                                          <Button
+                                            size="small"
+                                            title={`在访达中定位该批次文件夹：\n${b.path}`}
+                                            onClick={() => IPC.send('flowPoolOpenPath', b.path)}
+                                          >
+                                            📂 打开目录
+                                          </Button>
+                                          <Button
+                                            size="small"
+                                            type="primary"
+                                            loading={busy}
+                                            disabled={running}
+                                            onClick={() => pushToVk({ vkBatchPath: b.path, autoAnalyze: false })}
+                                          >
+                                            🔄 原路重推
+                                          </Button>
+                                          <Button
+                                            size="small"
+                                            loading={busy}
+                                            disabled={running}
+                                            style={{ borderColor: '#a5b4fc', color: '#3730a3', fontWeight: 600 }}
+                                            onClick={() => pushToVk({ vkBatchPath: b.path, autoAnalyze: true })}
+                                          >
+                                            ⚡ 重推并分析
+                                          </Button>
+                                        </Space>
+                                      </div>
+
+                                      {b.groups.length > 0 ? (
+                                        <div
+                                          style={{
+                                            display: 'flex',
+                                            flexWrap: 'wrap',
+                                            alignItems: 'center',
+                                            gap: 4,
+                                            fontSize: 11.5,
+                                            color: '#475569',
+                                          }}
+                                        >
+                                          <span style={{ color: '#64748b', fontWeight: 600 }}>包含成片套：</span>
+                                          {visibleGroups.map((gName) => (
+                                            <span
+                                              key={gName}
+                                              style={{
+                                                padding: '1px 6px',
+                                                borderRadius: 4,
+                                                background: '#ffffff',
+                                                border: '1px solid #e2e8f0',
+                                                color: '#1e293b',
+                                                fontSize: 11,
+                                                maxWidth: 230,
+                                                overflow: 'hidden',
+                                                textOverflow: 'ellipsis',
+                                                whiteSpace: 'nowrap',
+                                              }}
+                                              title={gName}
+                                            >
+                                              {gName}
+                                            </span>
+                                          ))}
+                                          {hiddenCount > 0 ? (
+                                            <a
+                                              style={{ fontSize: 11, fontWeight: 600, color: '#4f46e5' }}
+                                              onClick={() =>
+                                                setExpandedVkBatchPaths((prev) => ({ ...prev, [b.path]: true }))
+                                              }
+                                            >
+                                              展开全部 {b.groups.length} 套 (+{hiddenCount}) ▾
+                                            </a>
+                                          ) : b.groups.length > previewLimit && isExpanded ? (
+                                            <a
+                                              style={{ fontSize: 11, fontWeight: 600, color: '#64748b' }}
+                                              onClick={() =>
+                                                setExpandedVkBatchPaths((prev) => ({ ...prev, [b.path]: false }))
+                                              }
+                                            >
+                                              收起 ▴
+                                            </a>
+                                          ) : null}
+                                        </div>
+                                      ) : null}
+                                    </div>
+                                  );
+                                };
+
+                                return (
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: 8,
+                                      width: 560,
+                                      maxWidth: '88vw',
+                                    }}
+                                  >
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                      <div>
+                                        <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a' }}>
+                                          🔄 VK 已推送批次记录（VideoKit 重启后原路恢复专用）
+                                        </div>
+                                        <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 2 }}>
+                                          点「原路重推」直接发送当时已归档的文件夹与口播文案，不新建文件夹、不重复移动视频
+                                        </div>
+                                      </div>
+                                      <Button size="small" onClick={refreshVkBatches}>
+                                        刷新记录
+                                      </Button>
+                                    </div>
+
+                                    {enrichedVkBatches.length > 3 ? (
+                                      <Input
+                                        size="small"
+                                        allowClear
+                                        value={vkBatchKeyword}
+                                        onChange={(e) => setVkBatchKeyword(e.target.value)}
+                                        placeholder="🔍 搜索批次目录（如 第12批）、推送日期时间或套名（如 女牧师、账号3）..."
+                                      />
+                                    ) : null}
+
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        gap: 8,
+                                        maxHeight: 440,
+                                        overflowY: 'auto',
+                                        paddingRight: 2,
+                                      }}
+                                    >
+                                      {/* 第一部分：当前任务表的推送记录 */}
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                        <div style={{ fontSize: 12, fontWeight: 700, color: '#312e81' }}>
+                                          📌 当前打开任务表的推送记录（{filteredCurrent.length} 批）
+                                        </div>
+                                        {filteredCurrent.length > 0 ? (
+                                          filteredCurrent.map((b) => renderBatchCard(b, true))
+                                        ) : (
+                                          <div
+                                            style={{
+                                              padding: '8px 10px',
+                                              borderRadius: 8,
+                                              background: '#f8fafc',
+                                              border: '1px dashed #cbd5e1',
+                                              fontSize: 12,
+                                              color: '#64748b',
+                                            }}
+                                          >
+                                            {kw
+                                              ? '当前任务表没有匹配搜索词的推送记录。'
+                                              : '当前打开的任务表尚未推送过 VK（下方为以前其他日期/批次的历史推送记录）。'}
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      {/* 第二部分：其他历史批次的推送记录 */}
+                                      {filteredOther.length > 0 ? (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
+                                          <div
+                                            style={{
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'space-between',
+                                              padding: '5px 8px',
+                                              borderRadius: 6,
+                                              background: '#f1f5f9',
+                                              cursor: currentTabVkBatches.length > 0 && !kw ? 'pointer' : 'default',
+                                            }}
+                                            onClick={() => {
+                                              if (currentTabVkBatches.length > 0 && !kw) {
+                                                setShowAllHistoricalVkBatches((prev) => !prev);
+                                              }
+                                            }}
+                                          >
+                                            <span style={{ fontSize: 12, fontWeight: 700, color: '#475569' }}>
+                                              🗂️ 其他日期/任务表的历史推送记录（共 {filteredOther.length} 批，按推送时间从新到旧）
+                                            </span>
+                                            {currentTabVkBatches.length > 0 && !kw ? (
+                                              <span style={{ fontSize: 11.5, fontWeight: 600, color: '#4f46e5' }}>
+                                                {showOtherList ? '收起 ▴' : '点击展开查看 ▾'}
+                                              </span>
+                                            ) : null}
+                                          </div>
+
+                                          {showOtherList
+                                            ? filteredOther.map((b) => renderBatchCard(b, false))
+                                            : null}
+                                        </div>
+                                      ) : null}
+                                    </div>
+                                  </div>
+                                );
+                              })()}
+                            >
+                              <Button
+                                style={
+                                  currentTabVkBatches.length > 0
+                                    ? {
+                                        borderRadius: 8,
+                                        borderColor: '#818cf8',
+                                        color: '#312e81',
+                                        background: '#e0e7ff',
+                                        fontWeight: 700,
+                                      }
+                                    : {
+                                        borderRadius: 8,
+                                        borderColor: '#cbd5e1',
+                                        color: '#475569',
+                                        background: '#f8fafc',
+                                        fontWeight: 600,
+                                      }
+                                }
+                              >
+                                {currentTabVkBatches.length > 0
+                                  ? `🔄 VK重推记录 (本表${currentTabVkBatches.length}批${otherVkBatches.length > 0 ? ` · 历史${otherVkBatches.length}批` : ''}) ▾`
+                                  : `🕘 VK历史推送记录 (本表未推 · 历史${otherVkBatches.length}批) ▾`}
+                              </Button>
+                            </Popover>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  {/* 第 3 层：分组筛选漏斗 + 完整分组名胶囊 + VK批次重推 + 0结果防丢提示 */}
+                  {rowGroupBuckets.length > 0 ? (
+                    <div
+                      style={{
+                        marginBottom: 10,
+                        padding: 14,
+                        background: '#ffffff',
+                        borderRadius: 12,
+                        border: '1px solid #e2e8f0',
+                        boxShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          marginBottom: 10,
+                          paddingBottom: 10,
+                          borderBottom: '1px solid #f1f5f9',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontWeight: 700, fontSize: 12, color: '#334155' }}>分组筛选（流水线漏斗）：</span>
+                          <div
+                            role="group"
+                            aria-label="分组状态筛选"
+                            style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 4, padding: 4, borderRadius: 8, background: '#f1f5f9' }}
+                          >
+                            {([
+                              ['all', '📁 全部分组'],
+                              ['vk_returned', '🔗 VK打回需重跑'],
+                              ['has_rejected_video', '🗑️ 有片但不合格'],
+                              ['incomplete', '⏳ 未出片/生成未完'],
+                              ['review_pending', '🎬 有片·待审核'],
+                              ['approved', '✅ 全部合格·待推VK'],
+                              ['vk', '📦 已推送 VK'],
+                            ] as const).map(([value, label]) => {
+                              const cnt = searchedGroupBuckets.filter((g) => groupStatusMatches(g, value)).length;
+                              const isAct = rowGroupStatus === value;
+                              const isVkHighlight = value === 'vk_returned' && cnt > 0 && !isAct;
+                              const isRejectHighlight = value === 'has_rejected_video' && cnt > 0 && !isAct;
+                              return (
+                                <button
+                                  key={value}
+                                  type="button"
+                                  aria-pressed={isAct}
+                                  onClick={() => {
+                                    setRowGroupStatus(value);
+                                    if (value === 'vk' || value === 'approved') refreshVkBatches();
+                                  }}
+                                  style={{
+                                    border: isAct
+                                      ? '1px solid #93c5fd'
+                                      : isVkHighlight
+                                        ? '1px solid #a5b4fc'
+                                        : isRejectHighlight
+                                          ? '1px solid #fecdd3'
+                                          : '1px solid transparent',
+                                    borderRadius: 6,
+                                    padding: '4px 10px',
+                                    cursor: 'pointer',
+                                    fontSize: 12,
+                                    lineHeight: '18px',
+                                    background: isAct
+                                      ? '#ffffff'
+                                      : isVkHighlight
+                                        ? '#e0e7ff'
+                                        : isRejectHighlight
+                                          ? '#fff1f2'
+                                          : 'transparent',
+                                    color: isAct
+                                      ? '#2563eb'
+                                      : isVkHighlight
+                                        ? '#3730a3'
+                                        : isRejectHighlight
+                                          ? '#be123c'
+                                          : cnt === 0
+                                            ? '#94a3b8'
+                                            : '#475569',
+                                    fontWeight: isAct || isVkHighlight ? 700 : 600,
+                                    boxShadow: isAct ? '0 1px 2px rgba(15,23,42,.08)' : 'none',
+                                    opacity: cnt === 0 && !isAct ? 0.65 : 1,
+                                    transition: 'all 0.15s',
+                                  }}
+                                >
+                                  {label} ({cnt})
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                          <Input
+                            allowClear
+                            placeholder="🔍 搜组名 / 片段名 / 口播文案 / 描述词..."
+                            value={rowGroupSearch}
+                            onChange={(e) => {
+                              setRowGroupSearch(e.target.value);
+                              setRowPage(1);
+                            }}
+                            style={{ width: 260, borderRadius: 8 }}
+                            aria-label="搜索任务分组、片段或口播文案"
+                          />
+                          {(() => {
+                            const allGroupRowIds = filteredGroupBuckets.flatMap((g) => g.rows.map((r) => r.id));
+                            const hitIds = searchMatchedRowIdsInFilteredGroups;
+                            const isPartialHit =
+                              Boolean(rowGroupSearch.trim()) &&
+                              hitIds.length > 0 &&
+                              hitIds.length < allGroupRowIds.length;
+                            if (!isPartialHit) return null;
                             const selSet = new Set(selectedRowKeys.map(String));
-                            copyRowsAsDeliveryTable(
-                              rows.filter((r) => selSet.has(String(r.id))),
-                              '已勾选',
+                            const allHitsChecked = hitIds.every((id) => selSet.has(String(id)));
+                            return (
+                              <Button
+                                size="small"
+                                title="仅勾选或取消勾选搜索词命中的具体片段（不勾选同组其他未命中片段）"
+                                style={{
+                                  borderRadius: 8,
+                                  borderColor: '#a5b4fc',
+                                  background: '#eef2ff',
+                                  color: '#312e81',
+                                  fontWeight: 700,
+                                  padding: '0 10px',
+                                }}
+                                onClick={() => {
+                                  if (allHitsChecked) {
+                                    const removeSet = new Set(hitIds.map(String));
+                                    setSelectedRowKeys((prev) => prev.filter((k) => !removeSet.has(String(k))));
+                                  } else {
+                                    setSelectedRowKeys((prev) => Array.from(new Set([...prev, ...hitIds])));
+                                  }
+                                }}
+                              >
+                                🎯 {allHitsChecked ? '取消勾选命中片段' : '勾选命中片段'} ({hitIds.length}条)
+                              </Button>
                             );
+                          })()}
+                          <Button
+                            size="small"
+                            disabled={!filteredGroupBuckets.length}
+                            title="一键勾选或取消勾选当前漏斗筛出的所有分组内的整组任务"
+                            style={{
+                              borderRadius: 8,
+                              borderColor: '#fdba74',
+                              background: '#fff7ed',
+                              color: '#9a3412',
+                              fontWeight: 700,
+                              padding: '0 10px',
+                            }}
+                            onClick={() => {
+                              const allGroupRowIds = filteredGroupBuckets.flatMap((g) => g.rows.map((r) => r.id));
+                              if (!allGroupRowIds.length) return;
+                              const selSet = new Set(selectedRowKeys.map(String));
+                              const allChecked = allGroupRowIds.every((id) => selSet.has(String(id)));
+                              if (allChecked) {
+                                const removeSet = new Set(allGroupRowIds.map(String));
+                                setSelectedRowKeys((prev) => prev.filter((k) => !removeSet.has(String(k))));
+                              } else {
+                                setSelectedRowKeys((prev) => Array.from(new Set([...prev, ...allGroupRowIds])));
+                              }
+                            }}
+                          >
+                            ☑️ 勾选当前筛出组 ({filteredGroupBuckets.length}组)
+                          </Button>
+                          <Button
+                            size="small"
+                            disabled={!filteredGroupBuckets.length}
+                            title="复制当前分类及搜索条件筛选后的全部任务组名称，每行一个，不受勾选影响"
+                            style={{
+                              borderRadius: 8,
+                              borderColor: '#6ee7b7',
+                              background: '#ecfdf5',
+                              color: '#065f46',
+                              fontWeight: 600,
+                              padding: '0 10px',
+                            }}
+                            onClick={async () => {
+                              const names = [...new Set(filteredGroupBuckets.map((group) => group.key))];
+                              try {
+                                await IPC.send('writeToClipboard', names.join('\n'));
+                                message.success(`已复制当前筛选的 ${names.length} 个任务组名称`);
+                              } catch {
+                                message.error('复制失败，请重试');
+                              }
+                            }}
+                          >
+                            📄 复制当前筛选组名 ({filteredGroupBuckets.length})
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* 任务分组表格区（以最长任务组名为基准等宽对齐单元格 + 极简低噪状态） */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                            <span style={{ fontWeight: 700, fontSize: 12, color: '#475569' }}>任务分组：</span>
+                            <button
+                              type="button"
+                              className="flow-group-tab"
+                              aria-pressed={rowGroupMode === 'flat'}
+                              style={{
+                                padding: '4px 12px',
+                                borderRadius: 6,
+                                border: rowGroupMode === 'flat' ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                                background: rowGroupMode === 'flat' ? '#2563eb' : '#ffffff',
+                                color: rowGroupMode === 'flat' ? '#ffffff' : '#334155',
+                                fontWeight: 600,
+                                fontSize: 12,
+                                lineHeight: '18px',
+                                cursor: 'pointer',
+                                boxShadow: rowGroupMode === 'flat' ? '0 1px 2px rgba(37,99,235,0.2)' : 'none',
+                              }}
+                              onClick={() => {
+                                setRowGroupMode('flat');
+                                localStorage.setItem('flowPool_rowGroupMode', 'flat');
+                                setRowPage(1);
+                              }}
+                            >
+                              {rowGroupMode === 'flat' ? '✓ ' : ''}全部任务 ({rows.length})
+                            </button>
+                            <span style={{ fontSize: 12, color: '#64748b' }}>共 {filteredGroupBuckets.length} 组</span>
+                          </div>
+                        </div>
+
+                        {/* 分组筛选为 0 组时的明确防丢提示横幅 */}
+                        {!filteredGroupBuckets.length ? (
+                          <div
+                            style={{
+                              width: '100%',
+                              padding: '8px 14px',
+                              borderRadius: 8,
+                              background: searchedGroupBuckets.length > 0 ? '#fffbeb' : '#f8fafc',
+                              border: searchedGroupBuckets.length > 0 ? '1.5px dashed #f59e0b' : '1px dashed #cbd5e1',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            {searchedGroupBuckets.length > 0 ? (
+                              <>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', color: '#78350f', fontSize: 12 }}>
+                                  <span style={{ padding: '2px 8px', borderRadius: 4, background: '#fef3c7', color: '#92400e', fontWeight: 700 }}>
+                                    🔍 已在其他状态中搜到 {searchedGroupBuckets.length} 组
+                                  </span>
+                                  <span>
+                                    已在 <b>{searchedGroupBuckets.slice(0, 2).map((g) => g.key).join('、')}{searchedGroupBuckets.length > 2 ? ' 等' : ''}</b> 中命中该文案/关键词，仅被当前左侧状态筛选隐藏。
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRowGroupStatus('all');
+                                    setRowFilter('all');
+                                    setRowPage(1);
+                                  }}
+                                  style={{
+                                    padding: '4px 10px',
+                                    borderRadius: 6,
+                                    border: 'none',
+                                    background: '#d97706',
+                                    color: '#ffffff',
+                                    fontWeight: 700,
+                                    fontSize: 12,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  🔍 保留搜索词并查看命中结果 ({searchedGroupBuckets.length}组)
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', color: '#334155', fontSize: 12 }}>
+                                  <span style={{ padding: '2px 8px', borderRadius: 4, background: '#e2e8f0', color: '#1e293b', fontWeight: 700 }}>
+                                    📭 当前筛选为 0 组
+                                  </span>
+                                  <span>
+                                    {rowGroupSearch.trim()
+                                      ? `当前任务表（共 ${rowGroupBuckets.length} 组、${rows.length} 条）未搜到包含「${rowGroupSearch.trim()}」的组名、片段或口播文案。`
+                                      : '当前漏斗筛选下暂无满足条件的分组。'}
+                                    <span style={{ color: '#1d4ed8', fontWeight: 700 }}>
+                                      （全部 {rowGroupBuckets.length} 个分组、共 {rows.length} 条任务均完好保留，未丢失！）
+                                    </span>
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRowGroupStatus('all');
+                                    setRowGroupSearch('');
+                                  }}
+                                  style={{
+                                    padding: '4px 10px',
+                                    borderRadius: 6,
+                                    border: 'none',
+                                    background: '#2563eb',
+                                    color: '#ffffff',
+                                    fontWeight: 700,
+                                    fontSize: 12,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  ↩ 清空筛选显示全部 ({rowGroupBuckets.length})
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        ) : (
+                          (rowGroupStatus === 'vk' ? vkGroupSections : [{ key: 'all', label: '', groups: rowGroupBuckets }]).map((section) => {
+                            const visibleEntries = section.groups
+                              .map((g, idx) => ({ g, idx }))
+                              .filter(({ g }) => filteredGroupBuckets.includes(g));
+                            if (!visibleEntries.length && !section.label) return null;
+                            return (
+                              <React.Fragment key={section.key}>
+                                {section.label ? (
+                                  <div
+                                    style={{
+                                      width: '100%',
+                                      marginTop: 2,
+                                      padding: '8px 12px',
+                                      borderRadius: 8,
+                                      background: 'rgba(238, 242, 255, 0.9)',
+                                      border: '1px solid #a5b4fc',
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      gap: 10,
+                                      flexWrap: 'wrap',
+                                    }}
+                                  >
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                      <span style={{ padding: '2px 8px', borderRadius: 4, background: '#4f46e5', color: '#ffffff', fontWeight: 700, fontSize: 12 }}>
+                                        📦 VK 推送批次文件夹
+                                      </span>
+                                      <strong style={{ fontSize: 12, color: '#1e1b4b', wordBreak: 'break-all' }} title={section.key}>
+                                        {section.label}（{section.groups.length} 组）
+                                      </strong>
+                                      <span style={{ fontSize: 11.5, color: '#4338ca' }}>
+                                        （VK 重启后无需重新移动文件，直接点右侧「重新推送本批」即可原位恢复）
+                                      </span>
+                                    </div>
+                                    <Space size={6} wrap>
+                                      <Button
+                                        size="small"
+                                        style={{ borderRadius: 8, borderColor: '#a5b4fc', color: '#312e81', fontWeight: 600 }}
+                                        title="复制本批次所有任务组的完整名称，每行一个，不附带序号和状态"
+                                        onClick={async () => {
+                                          const names = [
+                                            ...new Set(
+                                              vkBatches.find((batch) => batch.path === section.key)?.groups ||
+                                                section.groups.map((group) => group.key),
+                                            ),
+                                          ];
+                                          try {
+                                            await IPC.send('writeToClipboard', names.join('\n'));
+                                            message.success(`已复制 ${names.length} 个任务组名称`);
+                                          } catch {
+                                            message.error('复制失败，请重试');
+                                          }
+                                        }}
+                                      >
+                                        📄 复制本批组名 ({section.groups.length})
+                                      </Button>
+                                      {vkBatches.some((batch) => batch.path === section.key) ? (
+                                        <>
+                                          <Button
+                                            size="small"
+                                            type="primary"
+                                            loading={busy}
+                                            disabled={running}
+                                            style={{ borderRadius: 8, background: '#4f46e5', borderColor: '#4f46e5', fontWeight: 700 }}
+                                            title="重新发送本批原文件夹、生成资料和整组文案；不新建批次，不移动文件，不自动开始分析"
+                                            onClick={() => pushToVk({ vkBatchPath: section.key, autoAnalyze: false })}
+                                          >
+                                            🔄 重新推送本批到 VK（不新建批次）
+                                          </Button>
+                                          <Button
+                                            size="small"
+                                            loading={busy}
+                                            disabled={running}
+                                            style={{ borderRadius: 8, background: '#7c3aed', borderColor: '#7c3aed', color: '#fff', fontWeight: 700 }}
+                                            title="重新发送本批原文件夹并让 VideoKit 直接开始分析"
+                                            onClick={() => pushToVk({ vkBatchPath: section.key, autoAnalyze: true })}
+                                          >
+                                            ⚡ 重新推送本批并直接分析
+                                          </Button>
+                                        </>
+                                      ) : null}
+                                    </Space>
+                                  </div>
+                                ) : null}
+
+                                {visibleEntries.length > 0 ? (
+                                  <div
+                                    className="flow-group-grid"
+                                    style={{
+                                      gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${groupCellLayout.cellMinWidth}px), 1fr))`,
+                                    }}
+                                  >
+                                    {visibleEntries.map(({ g, idx }) => {
+                                      const isAct = rowGroupMode === 'group' && currentGroupBucket?.key === g.key;
+                                      const meta = groupCellLayout.metaByKey.get(g.key);
+                                      const selectedCount = g.rows.filter((r) => selectedRowKeys.includes(r.id)).length;
+                                      const isAllChecked = selectedCount === g.total && g.total > 0;
+                                      const isPartialChecked = selectedCount > 0 && selectedCount < g.total;
+                                      const searchHitCount = (() => {
+                                        if (!rowGroupSearch.trim()) return 0;
+                                        const hit = groupSearchHitMap.get(g.key);
+                                        if (!hit || hit.groupNameMatched) return 0;
+                                        return hit.matchedRowIds.length;
+                                      })();
+
+                                      const tooltipLines = [
+                                        `${idx + 1}. ${g.key}`,
+                                        [
+                                          ...(meta?.tooltipParts || [`共 ${g.total} 条`]),
+                                          selectedCount > 0 ? `已勾选 ${selectedCount}/${g.total}` : '',
+                                          searchHitCount > 0 ? `文案/片段命中 ${searchHitCount} 条` : '',
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · '),
+                                      ];
+
+                                      const inlineItems: Array<{ text: string; tone?: 'muted' | 'success' | 'danger' | 'accent' }> = [];
+                                      if (searchHitCount > 0) {
+                                        inlineItems.push({ text: `命中 ${searchHitCount}`, tone: 'accent' });
+                                      }
+                                      if (meta?.detailItems?.length) {
+                                        inlineItems.push(...meta.detailItems);
+                                      } else {
+                                        inlineItems.push({ text: `共 ${g.total}` });
+                                      }
+                                      if (selectedCount > 0) {
+                                        inlineItems.push({ text: `已勾 ${selectedCount}/${g.total}`, tone: 'accent' });
+                                      }
+
+                                      return (
+                                        <div
+                                          key={g.key}
+                                          className={`flow-group-grid-cell${isAct ? ' is-active' : ''}${isAllChecked ? ' is-checked' : ''}`}
+                                          title={tooltipLines.join('\n')}
+                                          onClick={() => {
+                                            setActiveRowGroup(g.key);
+                                            setRowGroupMode('group');
+                                            localStorage.setItem('flowPool_rowGroupMode', 'group');
+                                            setRowPage(1);
+                                          }}
+                                        >
+                                          <Checkbox
+                                            checked={isAllChecked}
+                                            indeterminate={isPartialChecked}
+                                            aria-label={`勾选任务组 ${g.key} 的全部任务`}
+                                            title="勾选/取消勾选本组全部任务（不切换当前查看分组）"
+                                            onClick={(e) => e.stopPropagation()}
+                                            onChange={(e) => {
+                                              const ids = g.rows.map((r) => r.id);
+                                              const idSet = new Set(ids);
+                                              setSelectedRowKeys((prev) =>
+                                                e.target.checked
+                                                  ? Array.from(new Set([...prev, ...ids]))
+                                                  : prev.filter((key) => !idSet.has(String(key))),
+                                              );
+                                            }}
+                                          />
+                                          <span
+                                            style={{
+                                              flexShrink: 0,
+                                              minWidth: groupCellLayout.indexColWidth,
+                                              fontSize: 12,
+                                              lineHeight: '18px',
+                                              color: isAct ? '#2563eb' : '#94a3b8',
+                                              fontVariantNumeric: 'tabular-nums',
+                                            }}
+                                          >
+                                            {idx + 1}.
+                                          </span>
+                                          <span
+                                            style={{
+                                              fontWeight: isAct ? 600 : 500,
+                                              color: isAct ? '#1d4ed8' : '#1e293b',
+                                              fontSize: 12.5,
+                                              lineHeight: '18px',
+                                              wordBreak: 'break-all',
+                                            }}
+                                          >
+                                            {g.key}
+                                          </span>
+                                          <span
+                                            style={{
+                                              marginLeft: 'auto',
+                                              display: 'inline-flex',
+                                              flexWrap: 'wrap',
+                                              justifyContent: 'flex-end',
+                                              alignItems: 'center',
+                                              paddingLeft: 8,
+                                              fontSize: 11.5,
+                                              lineHeight: '18px',
+                                              fontVariantNumeric: 'tabular-nums',
+                                              color: '#64748b',
+                                            }}
+                                          >
+                                            {inlineItems.map((item, itemIdx) => {
+                                              const itemColor =
+                                                item.tone === 'danger'
+                                                  ? '#dc2626'
+                                                  : item.tone === 'success'
+                                                    ? '#15803d'
+                                                    : item.tone === 'accent'
+                                                      ? '#2563eb'
+                                                      : '#64748b';
+                                              return (
+                                                <React.Fragment key={`${item.text}-${itemIdx}`}>
+                                                  {itemIdx > 0 ? (
+                                                    <span style={{ color: '#cbd5e1', margin: '0 5px' }}>·</span>
+                                                  ) : null}
+                                                  <span style={{ color: itemColor, whiteSpace: 'nowrap' }}>{item.text}</span>
+                                                </React.Fragment>
+                                              );
+                                            })}
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                ) : null}
+                              </React.Fragment>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {/* 选中单个分组时的本组快捷操作条 */}
+                      {rowGroupMode === 'group' && currentGroupBucket ? (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            padding: '8px 12px',
+                            borderRadius: 8,
+                            background: 'rgba(239, 246, 255, 0.85)',
+                            border: '1px solid #bfdbfe',
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
                           }}
                         >
-                          📄 复制已勾选生成数据（{selectedRowKeys.length}）
-                        </Button>
-                      </Tooltip>
-                    ) : null}
-                    <Text type="secondary">点击按钮读取或复制 4 列图＋词交付表格（不会拦截其他地方的 ⌘V 粘贴）</Text>
-                  </Space>
-                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
-                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>删除</Text>
-                    <Popconfirm title={`确定删除已勾选的 ${selectedRowKeys.length} 条任务？`} description="将从任务表格中移除这些任务。" okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={!selectedRowKeys.length}
-                      onConfirm={() => run(async () => { await IPC.send('flowPoolDeleteRows', selectedRowKeys as string[]); setSelectedRowKeys([]); })}>
-                      <Button danger disabled={!selectedRowKeys.length}>
-                        删除选中{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
-                      </Button>
-                    </Popconfirm>
-                    {rowGroupMode === 'group' && currentGroupBucket ? (
-                            <Popconfirm okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+                            <span style={{ padding: '2px 8px', borderRadius: 4, background: '#2563eb', color: '#ffffff', fontWeight: 700 }}>
+                              当前组：{currentGroupBucket.key}
+                            </span>
+                            <span style={{ color: '#334155' }}>
+                              共 <b>{currentGroupBucket.total}</b> 条 ＝ 🎬已有片段 <b>{currentGroupBucket.hasClipCount}</b> 条（
+                              <span style={{ color: '#047857', fontWeight: 700 }}>✓合格 {currentGroupBucket.reviewPass + currentGroupBucket.reviewUsable}</span> ·{' '}
+                              <span style={{ color: '#e11d48', fontWeight: 700 }}>🗑️有片但不合格 {currentGroupBucket.reviewReject}</span> ·{' '}
+                              <span style={{ color: '#0369a1', fontWeight: 700 }}>⏳有片待审 {currentGroupBucket.reviewPending}</span>）＋{' '}
+                              <span style={{ color: '#92400e', fontWeight: 700 }}>⏳未出片 {currentGroupBucket.noClipCount}</span> 条
+                              {currentGroupBucket.vkReturnPending + currentGroupBucket.vkReturnRunning > 0 ? (
+                                <span style={{ color: '#4338ca', fontWeight: 700 }}>
+                                  {' '}
+                                  ｜ 🔗 VK打回需重跑 {currentGroupBucket.vkReturnPending + currentGroupBucket.vkReturnRunning} 条
+                                </span>
+                              ) : null}
+                            </span>
+                          </div>
+                          <Space size={6} wrap>
+                            <Button
+                              size="small"
+                              disabled={!currentGroupBucket.hasClipCount}
+                              onClick={() => {
+                                const clipIds = currentGroupBucket.rows
+                                  .filter((r) => Boolean(r.outputPath || r.rejectedOutputPath))
+                                  .map((r) => r.id);
+                                if (clipIds.length) {
+                                  IPC.send('flowPoolSetRowReviewStatus', clipIds, 'pass').then(() => {
+                                    message.success(`✓ 已将「${currentGroupBucket.key}」全部 ${clipIds.length} 条成片标为审核合格`);
+                                    refresh();
+                                  });
+                                }
+                              }}
+                              style={{ borderRadius: 6, borderColor: '#34d399', color: '#065f46', fontWeight: 600 }}
+                            >
+                              ✓ 本组已有片全部标合格
+                            </Button>
+                            {currentGroupBucket.unqualifiedWithClipCount > 0 ? (
+                              <Popconfirm
+                                title={`将本组「${currentGroupBucket.key}」未标合格的 ${currentGroupBucket.unqualifiedWithClipCount} 个视频片段移入「不合格」目录？`}
+                                okText="确认移入"
+                                cancelText="取消"
+                                okButtonProps={{ danger: true }}
+                                onConfirm={() =>
+                                  run(
+                                    () =>
+                                      IPC.send('flowPoolVisualReviewMove', {
+                                        mode: 'reject',
+                                        statuses: {},
+                                        groupKey: currentGroupBucket.key,
+                                      }),
+                                    (res) => `🗑️ 已将本组 ${res.movedCount} 个未标合格片段移入「不合格」目录`,
+                                  )
+                                }
+                              >
+                                <Button size="small" style={{ borderRadius: 6, borderColor: '#fda4af', color: '#be123c', fontWeight: 600 }}>
+                                  🗑️ 本组未标合格移入「不合格」
+                                </Button>
+                              </Popconfirm>
+                            ) : null}
+                            <Tooltip title={`仅推送当前组「${currentGroupBucket.key}」的文件夹、生成资料和提取文案到 VideoKit 文案自动剪辑`}>
+                              <Button
+                                size="small"
+                                loading={busy}
+                                style={{ borderRadius: 6, borderColor: '#a5b4fc', color: '#3730a3', fontWeight: 600 }}
+                                onClick={() => pushToVk({ scope: 'suite', suiteName: currentGroupBucket.key, autoAnalyze: false })}
+                              >
+                                ✂️ 推送本组到 VK
+                              </Button>
+                            </Tooltip>
+                            <Button
+                              size="small"
+                              style={{ borderRadius: 6 }}
+                              onClick={() => copyRowsAsDeliveryTable(currentGroupBucket.rows, `分组「${currentGroupBucket.key}」`)}
+                            >
+                              📄 复制本组 4 列数据
+                            </Button>
+                            <Popconfirm
+                              okText="确认删除"
+                              cancelText="取消"
+                              okButtonProps={{ danger: true }}
                               title={`确定删除「${currentGroupBucket.key}」整组共 ${currentGroupBucket.total} 条任务？`}
                               onConfirm={() => {
                                 const groupIds = currentGroupBucket.rows.map((r) => r.id);
@@ -2389,558 +6002,655 @@ export default function FlowPool() {
                                 });
                               }}
                             >
-                              <Button size="small" danger>删除当前组</Button>
-                            </Popconfirm>
-                    ) : null}
-                    <Popconfirm title={`确定清空全部 ${rows.length} 条任务？`} description="将从任务表格中移除所有任务，包括未勾选的任务。" okText="确认清空" cancelText="取消" okButtonProps={{ danger: true }} disabled={running || !rows.length} onConfirm={() => run(() => IPC.send('flowPoolSetRows', [], 'replace'))}>
-                      <Button danger disabled={running || !rows.length}>清空全部任务</Button>
-                    </Popconfirm>
-                  </Space>
-                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
-                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>素材</Text>
-                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', true), (r) => r.canceled ? '' : `查找完成（${r.dir || '选定目录'}）：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>选择文件夹并查找素材</Button>
-                    <Tooltip title={settings.materialDir ? `重新扫描「${settings.materialDir}」并刷新全部图片缩略图（同名替换图片后点此立即更新）` : '尚未选择素材文件夹，点击将弹出文件夹选择'}>
-                      <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolFindAssets', false), (r) => r.canceled ? '' : `刷新完成：匹配成功 ${r.found} 行${r.missing ? `，未找到 ${r.missing} 行` : ''}`)}>刷新素材和缩略图</Button>
-                    </Tooltip>
-                  </Space>
-                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
-                    <Text type="secondary" style={{ display: 'inline-block', width: 76 }}>审核与结果</Text>
-                    <Button loading={busy} onClick={() => run(() => IPC.send('flowPoolCheckGenerated'), (r) => `检测完成：已存在 ${r.generated} 个成片`)}>检测已有成片</Button>
-                    <Tooltip title="打开内置「🎬 素材快速审核」面板（支持多候选对比、悬停倍速预览、合格/勉强/淘汰打标、在线改词、一键将未合格＋缺失片段重新生成）">
-                      <Button
-                        disabled={!settings.outputDir}
-                        style={{ background: '#0f766e', borderColor: '#0f766e', color: '#fff', fontWeight: 600 }}
-                        onClick={() => setVisualReviewOpen(true)}
-                      >
-                        🎬 素材快速审核{stats.reviewTotal > 0 ? `（已审 ${stats.reviewReviewed}/${stats.reviewTotal}）` : ''}
-                      </Button>
-                    </Tooltip>
-                    {stats.reviewTotal > 0 ? (
-                      <Tag color={stats.reviewPending === 0 ? 'success' : 'processing'} style={{ margin: 0, fontSize: 12, padding: '2px 8px' }}>
-                        审核进度：已审 <b>{stats.reviewReviewed}</b> / <b>{stats.reviewTotal}</b>
-                        （✓合格 {stats.reviewPass}
-                        {stats.reviewUsable ? ` · △勉强 ${stats.reviewUsable}` : ''}
-                        {stats.reviewReject ? ` · ✕不合格 ${stats.reviewReject}` : ''}
-                        {stats.reviewPending ? ` · ⏳待审 ${stats.reviewPending}` : ' · 🎉全部审完'}）
-                      </Tag>
-                    ) : null}
-                  </Space>
-                  </div>
-                  {rowGroupBuckets.length > 0 ? (
-                    <div style={{ marginBottom: 10, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                        <Text strong style={{ fontSize: 12, marginRight: 2 }}>任务分组：</Text>
-                        <Button
-                          className="flow-group-tab"
-                          size="small"
-                          type={rowGroupMode === 'flat' ? 'primary' : 'default'}
-                          aria-pressed={rowGroupMode === 'flat'}
-                          style={rowGroupMode === 'flat' ? { background: '#1677ff', borderColor: '#1677ff', color: '#fff', fontWeight: 700 } : undefined}
-                          onClick={() => { setRowGroupMode('flat'); localStorage.setItem('flowPool_rowGroupMode', 'flat'); setRowPage(1); }}
-                        >
-                          {rowGroupMode === 'flat' ? '✓ ' : ''}全部任务（{rows.length}）
-                        </Button>
-                        {rowGroupBuckets.map((g, idx) => {
-                          const isAct = rowGroupMode === 'group' && currentGroupBucket?.key === g.key;
-                          const allDone = g.total > 0 && g.done === g.total;
-                          const icon = allDone ? '✅' : g.running > 0 ? '⚡' : g.failed > 0 ? '❌' : '📁';
-                          return (
-                            <Button
-                              key={g.key}
-                              className="flow-group-tab"
-                              size="small"
-                              type={isAct ? 'primary' : 'default'}
-                              aria-pressed={isAct}
-                              onClick={() => {
-                                setActiveRowGroup(g.key);
-                                setRowGroupMode('group');
-                                localStorage.setItem('flowPool_rowGroupMode', 'group');
-                                setRowPage(1);
-                              }}
-                              style={{
-                                fontWeight: isAct ? 600 : 400,
-                                borderColor: isAct ? '#1677ff' : (g.failed > 0 ? '#ffccc7' : (allDone ? '#b7eb8f' : undefined)),
-                                background: isAct ? '#1677ff' : (allDone ? '#f6ffed' : undefined),
-                                color: isAct ? '#fff' : undefined,
-                              }}
-                            >
-                              <span>{isAct ? '✓ ' : ''}{idx + 1}. {icon} {g.key}</span>
-                              <span style={{ marginLeft: 6, opacity: 0.85, fontSize: 12 }}>
-                                ({g.done}/{g.total}{g.reviewTotal > 0 ? ` · 审${g.reviewReviewed}/${g.reviewTotal}` : ''}{g.failed ? ` · 败${g.failed}` : ''}{g.running ? ` · 跑${g.running}` : ''})
-                              </span>
-                            </Button>
-                          );
-                        })}
-                      </div>
-                      {rowGroupMode === 'group' && currentGroupBucket ? (
-                        <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed #cbd5e1', display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
-                          <Space size={6} wrap>
-                            <Tag color="blue">当前组：{currentGroupBucket.key}</Tag>
-                            <Text type="secondary" style={{ fontSize: 12 }}>
-                              共 {currentGroupBucket.total} 条 · 已完成 {currentGroupBucket.done} · 待生成 {currentGroupBucket.pending} · 生成中 {currentGroupBucket.running} · 失败 {currentGroupBucket.failed}
-                              {currentGroupBucket.reviewTotal > 0
-                                ? ` ｜ 🎬 审核进度 ${currentGroupBucket.reviewReviewed}/${currentGroupBucket.reviewTotal}（✓合格 ${currentGroupBucket.reviewPass}${currentGroupBucket.reviewUsable ? ` · △勉强 ${currentGroupBucket.reviewUsable}` : ''}${currentGroupBucket.reviewReject ? ` · ✕不合格 ${currentGroupBucket.reviewReject}` : ''} · ⏳待审 ${currentGroupBucket.reviewPending}）`
-                                : ''}
-                            </Text>
-                          </Space>
-                          <Space size={6} wrap>
-                            {currentGroupBucket.failed > 0 ? (
-                              <Button
-                                size="small"
-                                type="primary"
-                                ghost
-                                onClick={() => {
-                                  const failedIds = currentGroupBucket.rows.filter((r) => r.status === 'failed').map((r) => r.id);
-                                  if (failedIds.length) {
-                                    run(() => IPC.send('flowPoolResetRows', failedIds, true), (r) => `已把本组 ${r.reset} 条失败任务重新加入队列`);
-                                  }
-                                }}
-                              >
-                                🔁 重跑本组失败（{currentGroupBucket.failed}）
+                              <Button size="small" danger style={{ borderRadius: 6 }}>
+                                🗑️ 删除本组
                               </Button>
-                            ) : null}
+                            </Popconfirm>
                           </Space>
                         </div>
                       ) : null}
                     </div>
                   ) : null}
-                  <div style={{ padding: '7px 10px', border: '1px solid #e2e8f0', borderRadius: 8, background: '#fafcff' }}>
-                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
-                    <Text strong style={{ marginRight: 4 }}>选择区</Text>
-                    <Tag color="blue" style={{ margin: 0, fontSize: 12, padding: '2px 8px' }}>
-                      全部任务 <b>{rows.length}</b> 条 · 已勾选 <b>{selectedRowKeys.length}</b> 条
-                    </Tag>
-                    <div
-                      style={{
-                        display: 'inline-flex',
-                        borderRadius: 8,
-                        overflow: 'hidden',
-                        border: '1.5px solid #94a3b8',
-                        boxShadow: '0 1px 3px rgba(0,0,0,0.08)',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowSelectedOnly(false);
-                          setRowPage(1);
-                        }}
-                        style={{
-                          padding: '3px 9px',
-                          fontSize: 12,
-                          fontWeight: !showSelectedOnly ? 700 : 500,
-                          border: 0,
-                          borderRight: '1px solid #cbd5e1',
-                          cursor: 'pointer',
-                          transition: 'all .15s',
-                          background: !showSelectedOnly ? '#1677ff' : '#ffffff',
-                          color: !showSelectedOnly ? '#ffffff' : '#334155',
-                        }}
-                      >
-                        {!showSelectedOnly ? '✓ ' : ''}{rowGroupMode === 'group' ? '本组所有任务' : '所有任务'}（{scopedRows.length}）
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowSelectedOnly((prev) => !prev);
-                          setRowPage(1);
-                        }}
-                        title={showSelectedOnly ? '当前仅显示已勾选，再次点击可恢复显示全部' : '点击只显示当前已勾选的任务'}
-                        style={{
-                          padding: '3px 9px',
-                          fontSize: 12,
-                          fontWeight: showSelectedOnly ? 700 : 500,
-                          border: 0,
-                          cursor: 'pointer',
-                          transition: 'all .15s',
-                          background: showSelectedOnly ? '#ea580c' : '#ffffff',
-                          color: showSelectedOnly ? '#ffffff' : '#334155',
-                        }}
-                      >
-                        {showSelectedOnly ? '✓ ' : ''}{rowGroupMode === 'group' ? '本组已勾选' : '所有已勾选'}（{scopedRows.filter((r) => selectedRowKeys.includes(r.id)).length}）
-                      </button>
-                    </div>
-                    {showSelectedOnly ? (
-                      <Tag color="orange" style={{ margin: 0, fontWeight: 600 }}>
-                        🎯 当前仅展示已勾选任务
-                      </Tag>
-                    ) : null}
-                    <Button
-                      size="small"
-                      disabled={!rows.length || selectedRowKeys.length === rows.length}
-                      onClick={() => setSelectedRowKeys(rows.map((r) => r.id))}
-                    >
-                      勾选全部任务（{rows.length}）
-                    </Button>
-                    <Button
-                      size="small"
-                      disabled={!filteredRows.length}
-                      onClick={() => {
-                        const curIds = filteredRows.map((r) => r.id);
-                        setSelectedRowKeys(Array.from(new Set([...selectedRowKeys, ...curIds])));
-                      }}
-                    >
-                      勾选当前列表（{filteredRows.length}）
-                    </Button>
-                    {rowGroupMode === 'group' && currentGroupBucket ? (
-                            <Button
-                              size="small"
-                              onClick={() => {
-                                const groupIds = currentGroupBucket.rows.map((r) => r.id);
-                                const allSelected = groupIds.length > 0 && groupIds.every((id) => selectedRowKeys.includes(id));
-                                if (allSelected) {
-                                  const removeSet = new Set(groupIds);
-                                  setSelectedRowKeys(selectedRowKeys.filter((k) => !removeSet.has(String(k))));
-                                } else {
-                                  setSelectedRowKeys(Array.from(new Set([...selectedRowKeys, ...groupIds])));
-                                }
-                              }}
-                            >
-                              勾选/取消本组全部（{currentGroupBucket.total}）
-                            </Button>
-                    ) : null}
-                    <Button size="small" disabled={!selectedRowKeys.length} onClick={() => setSelectedRowKeys([])}>取消所有勾选</Button>
-                  </Space>
-                  </div>
-                  <div style={{ padding: '7px 10px', border: '1px solid #e2e8f0', borderRadius: 8, background: '#fafcff' }}>
-                    <Text strong style={{ display: 'block', marginBottom: 5 }}>执行区</Text>
-                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
-                    <Tooltip title="待生成：只运行待生成项；未完成：包含失败项，跳过已有成片；重新生成：包含已完成项，可能覆盖已有成片。"><Text type="secondary" style={{ display: 'inline-block', width: 76, cursor: 'help' }}>立即执行 ⓘ</Text></Tooltip>
-              {!running && (() => {
-                const lastId = settings.lastLaunchedAccountId || 0;
-                const lastIdx = lastId ? selectedIds.indexOf(lastId) : -1;
-                if (lastIdx >= 0 && selectedIds.length > 1) {
-                  return (
-                    <>
-                      <Tooltip title="从上次轮换位置继续，只运行已选的待生成任务；素材文件不可用的任务会跳过">
-                        <Button type="primary" loading={busy} disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolStart', false, selectedRowKeys as string[]))}>
-                          开始待生成 · 继续轮换（{selectedStats.ready}）
-                        </Button>
-                      </Tooltip>
-                      <Tooltip title="从头开始轮换，只运行已选的待生成任务；素材文件不可用的任务会跳过">
-                        <Button loading={busy} disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolStart', true, selectedRowKeys as string[]))}>
-                          开始待生成 · 从头轮换（{selectedStats.ready}）
-                        </Button>
-                      </Tooltip>
-                    </>
-                  );
-                }
-                return <Button type="primary" loading={busy} disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolStart', true, selectedRowKeys as string[]))}>开始已选待生成（{selectedStats.ready}）</Button>;
-              })()}
-                    <Tooltip title="立即重新生成所有失败任务，不受当前分组、筛选和勾选影响；其他任务不会加入本次生成">
-                      <Button
-                        loading={busy}
-                        disabled={!stats.failed}
-                        onClick={() => {
-                          const failedIds = rows.filter((r) => r.status === 'failed').map((r) => r.id);
-                          if (failedIds.length) {
-                            run(() => IPC.send('flowPoolStartSelected', failedIds, 'supplement'), (r) => `已开始重新生成 ${r.count} 条失败任务`);
-                          }
-                        }}
-                      >
-                        立即重试全部失败任务（{stats.failed}）
-                      </Button>
-                    </Tooltip>
-                    <Tooltip title="直接开始生成：只生成已勾选任务中「未完成（待生成 + 失败）」的任务，已完成的自动跳过，没勾选的任务不生成">
-                      <Button
-                        type="primary"
-                        loading={busy}
-                        disabled={!selectedRowKeys.length}
-                        onClick={() =>
-                          run(
-                            () => IPC.send('flowPoolStartSelected', selectedRowKeys as string[], 'supplement'),
-                            (r) => `🚀 已直接开始补生成选中的任务（待生成 ${r.count} 条，未勾选的不生成）`,
-                          )
-                        }
-                      >
-                        生成已选未完成{selectedRowKeys.length ? ` (${selectedStats.needSupplement})` : ''}
-                      </Button>
-                    </Tooltip>
-                    <Popconfirm
-                      title={`确定重新生成选中的 ${selectedRowKeys.length} 条任务并直接开始生成？（含已完成 ${selectedStats.done} 条，没勾选的不生成）`}
-                      disabled={!selectedRowKeys.length}
-                      onConfirm={() =>
-                        run(
-                          () => IPC.send('flowPoolStartSelected', selectedRowKeys as string[], 'regenerate'),
-                          (r) => `🚀 已直接开始重新生成选中的 ${r.count} 条任务（未勾选的不生成）`,
-                        )
-                      }
-                    >
-                      <Tooltip title="直接开始生成：将已勾选的任务全部重新生成（包括覆盖已完成的视频），没勾选的任务不生成">
-                        <Button
-                          type="primary"
-                          style={{ background: selectedRowKeys.length ? '#722ed1' : undefined, borderColor: selectedRowKeys.length ? '#722ed1' : undefined }}
-                          loading={busy}
-                          disabled={!selectedRowKeys.length}
-                        >
-                          重新生成全部已选{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
-                        </Button>
-                      </Tooltip>
-                    </Popconfirm>
-                  </Space>
-                  <Space wrap align="center" style={{ display: 'flex', marginBottom: 5 }}>
-                    <Tooltip title="仅调整任务状态，不会立即启动；之后可点击“开始已选待生成”。"><Text type="secondary" style={{ display: 'inline-block', width: 76, cursor: 'help' }}>稍后执行 ⓘ</Text></Tooltip>
-                    <Tooltip title="将全部失败任务改为待生成，不会立即启动；范围不受当前分组或勾选影响">
-                    <Button onClick={() => run(() => IPC.send('flowPoolResetRows', null, true), (r) => `已把 ${r.reset} 行失败任务重新加入队列`)}>全部失败任务改为待生成（{stats.failed}）</Button>
-                    </Tooltip>
-                    {stats.forceRegen > 0 ? (
-                      <Tooltip title="把所有误标为「🔁 待重新生成」的任务一键取消重跑，恢复为「✅ 已完成」状态">
-                        <Button
-                          type="primary"
-                          ghost
-                          onClick={() =>
-                            run(
-                              () => IPC.send('flowPoolCancelRegenerate', null),
-                              (r) => `已取消 ${r.restored} 条任务的「待重新生成」标记，恢复为已完成`,
-                            )
-                          }
-                        >
-                          ↩ 取消全部待重跑 ({stats.forceRegen})
-                        </Button>
-                      </Tooltip>
-                    ) : null}
-                    <Tooltip title="将已选任务改为待生成，不会立即启动；已有成片会在之后生成时被覆盖，生成中的任务会跳过">
-                      <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false), (r) => `已标记 ${r.reset} 行重新生成`)}>
-                        已选改为待生成{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
-                      </Button>
-                    </Tooltip>
-                    {selectedStats.forceRegen > 0 ? (
-                      <Tooltip title="取消已勾选任务的「🔁 待重新生成」标记，恢复为「✅ 已完成」状态">
-                        <Button
-                          onClick={() =>
-                            run(
-                              () => IPC.send('flowPoolCancelRegenerate', selectedRowKeys as string[]),
-                              (r) => `已取消 ${r.restored} 条选中任务的「待重新生成」标记`,
-                            )
-                          }
-                        >
-                          ↩ 取消选中待重跑 ({selectedStats.forceRegen})
-                        </Button>
-                      </Tooltip>
-                    ) : null}
-                    <Tooltip title="水平翻转已选任务的素材并改为待生成，不会立即启动；没有可用素材或正在生成的任务会跳过">
-                      <Button disabled={!selectedRowKeys.length} onClick={() => run(() => IPC.send('flowPoolFlipRows', selectedRowKeys as string[], true, true), (r) => `已将 ${r.count} 行水平翻转并加入待生成`)}>
-                        翻转素材并设为待生成{selectedRowKeys.length ? ` (${selectedRowKeys.length})` : ''}
-                      </Button>
-                    </Tooltip>
-                  </Space>
-                  </div>
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
-                      <Space wrap size={6}>
-                        <Text strong>状态筛选</Text>
-                        {([
-                          { value: 'all', label: `${rowGroupMode === 'group' ? '本组全部' : '全部'} ${scopedStats.total}`, activeBg: '#1e293b', activeBorder: '#0f172a', textColor: '#334155', dotColor: '#64748b' },
-                          { value: 'pending', label: `⏳ 待生成 ${scopedStats.pending}`, activeBg: '#475569', activeBorder: '#334155', textColor: '#475569', dotColor: '#64748b' },
-                          { value: 'regen', label: `🔁 待重新生成 ${scopedStats.forceRegen || 0}`, activeBg: '#7c3aed', activeBorder: '#6d28d9', textColor: '#6d28d9', dotColor: '#8b5cf6' },
-                          { value: 'running', label: `🔄 进行中 ${scopedStats.running}`, activeBg: '#1677ff', activeBorder: '#0958d9', textColor: '#0958d9', dotColor: '#1677ff' },
-                          { value: 'done', label: `✅ 已完成 ${scopedStats.done}`, activeBg: '#16a34a', activeBorder: '#15803d', textColor: '#15803d', dotColor: '#16a34a' },
-                          { value: 'failed', label: `❌ 失败 ${scopedStats.failed}`, activeBg: '#dc2626', activeBorder: '#b91c1c', textColor: '#b91c1c', dotColor: '#ef4444' },
-                          { value: 'missing', label: `⚠️ 缺素材 ${scopedStats.missing}`, activeBg: '#d97706', activeBorder: '#b45309', textColor: '#b45309', dotColor: '#f59e0b' },
-                        ] as const).map((item) => {
-                          const active = rowFilter === item.value;
-                          return (
-                            <button
-                              key={item.value}
-                              type="button"
-                              onClick={() => {
-                                setRowFilter(item.value);
-                                setRowPage(1);
-                              }}
-                              style={{
-                                height: 26,
-                                padding: '0 11px',
-                                borderRadius: 999,
-                                fontSize: 12,
-                                fontWeight: active ? 700 : 600,
-                                cursor: 'pointer',
-                                border: `1.5px solid ${active ? item.activeBorder : '#cbd5e1'}`,
-                                background: active ? item.activeBg : '#ffffff',
-                                color: active ? '#ffffff' : item.textColor,
-                                boxShadow: active ? '0 2px 5px rgba(15, 23, 42, 0.22)' : 'none',
-                                transition: 'all 0.15s ease',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 5,
-                              }}
-                            >
-                              <span
-                                style={{
-                                  width: 7,
-                                  height: 7,
-                                  borderRadius: '50%',
-                                  background: active ? '#ffffff' : item.dotColor,
-                                  display: 'inline-block',
-                                }}
-                              />
-                              {item.label}
-                            </button>
-                          );
-                        })}
-                      </Space>
-                    </div>
+
+                  {/* 第 4 层：一条龙单选流水线筛选条 + 橙色悬浮已勾选操作条 & 隐藏勾选位置一键定位 + 完整文件名表格 */}
+                  <div
+                    style={{
+                      padding: 14,
+                      borderRadius: 12,
+                      background: '#ffffff',
+                      border: '1px solid #e2e8f0',
+                      boxShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 12,
+                      marginBottom: 8,
+                    }}
+                  >
+                    {/* 一条龙流水线筛选栏（单选，彻底杜绝双行条件打架） */}
                     <div
                       style={{
                         display: 'flex',
                         flexWrap: 'wrap',
-                        gap: 10,
+                        gap: 8,
                         alignItems: 'center',
                         justifyContent: 'space-between',
-                        padding: '6px 10px',
-                        borderRadius: 8,
-                        background: '#f0fdfa',
-                        border: '1px solid #99f6e4',
                       }}
                     >
-                      <Space wrap size={6} align="center">
-                        <Text strong style={{ color: '#0f766e' }}>🎬 审核进度</Text>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                        <span style={{ fontWeight: 700, fontSize: 12, color: '#334155', marginRight: 2 }}>一条龙流水线筛选（单选）：</span>
                         {(() => {
-                          const total = scopedStats.reviewTotal;
-                          const reviewed = scopedStats.reviewReviewed;
-                          const pct = total > 0 ? Math.round((reviewed / total) * 100) : 0;
-                          const passPct = total > 0 ? (scopedStats.reviewPass / total) * 100 : 0;
-                          const usablePct = total > 0 ? (scopedStats.reviewUsable / total) * 100 : 0;
-                          const rejectPct = total > 0 ? (scopedStats.reviewReject / total) * 100 : 0;
+                          const selectedSet = new Set(selectedRowKeys.map(String));
+                          const countSelectedInStage = (val: string) =>
+                            selectedSet.size > 0
+                              ? scopedRows.filter(
+                                  (r) =>
+                                    selectedSet.has(String(r.id)) &&
+                                    (val === 'all' ? true : matchRowFilter(r, val)),
+                                ).length
+                              : 0;
+
+                          const allAct = rowFilter === 'all' && !showSelectedOnly;
+                          const vkTotalInScope =
+                            scopedStats.vkReturnPending + scopedStats.vkReturnRunning + scopedStats.vkReturnSynced;
+
+                          const preVideoItems = [
+                            ...(vkTotalInScope > 0
+                              ? [
+                                  {
+                                    key: 'vk_return_all',
+                                    label:
+                                      scopedStats.vkReturnRunning > 0
+                                        ? `⚡ VK打回重跑中 ${scopedStats.vkReturnRunning} (待跑 ${scopedStats.vkReturnPending})`
+                                        : scopedStats.vkReturnPending > 0
+                                          ? `🔗 VK打回待重跑 ${scopedStats.vkReturnPending}`
+                                          : `✅ VK打回已回传 ${scopedStats.vkReturnSynced}`,
+                                    activeBg: '#4f46e5',
+                                    activeBorder: '#4338ca',
+                                    highlightVk: true,
+                                  },
+                                ]
+                              : []),
+                            {
+                              key: 'pending',
+                              label: `⏳ 未出片·待生成 ${scopedStats.purePending}`,
+                              activeBg: '#d97706',
+                              activeBorder: '#b45309',
+                            },
+                            {
+                              key: 'regen',
+                              label: `🔁 已标待重新生成 ${scopedStats.forceRegen}${scopedStats.vkReturnPending > 0 ? ` (含🔗VK ${scopedStats.vkReturnPending})` : ''}`,
+                              activeBg: '#9333ea',
+                              activeBorder: '#7e22ce',
+                            },
+                            {
+                              key: 'running',
+                              label: `🔄 进行中 ${scopedStats.running}${scopedStats.vkReturnRunning > 0 ? ` (含⚡VK ${scopedStats.vkReturnRunning})` : ''}`,
+                              activeBg: '#2563eb',
+                              activeBorder: '#1d4ed8',
+                            },
+                            {
+                              key: 'failed',
+                              label: `❌ 失败 ${scopedStats.failed}`,
+                              activeBg: '#dc2626',
+                              activeBorder: '#b91c1c',
+                            },
+                            {
+                              key: 'missing',
+                              label: `🖼️ 缺原图素材 ${scopedStats.missing}`,
+                              activeBg: '#be123c',
+                              activeBorder: '#9f1239',
+                            },
+                          ];
+
+                          const postVideoItems = [
+                            {
+                              key: 'done',
+                              label: `🎬 全部已有片段 ${scopedStats.hasClipCount}`,
+                              activeBg: '#1e293b',
+                              activeBorder: '#0f172a',
+                            },
+                            {
+                              key: 'review_pending',
+                              label: `⏳ 有片段·待审核 ${scopedStats.reviewPending}`,
+                              activeBg: '#0284c7',
+                              activeBorder: '#0369a1',
+                            },
+                            {
+                              key: 'review_pass',
+                              label: `✓ 有片段·审核合格 ${scopedStats.reviewPass + scopedStats.reviewUsable}`,
+                              activeBg: '#059669',
+                              activeBorder: '#047857',
+                            },
+                            {
+                              key: 'review_reject',
+                              label: `🗑️ 有片段·但不合格 ${scopedStats.reviewReject}${scopedStats.movedToRejectedCount > 0 ? ` (📁已在不合格目录 ${scopedStats.movedToRejectedCount})` : ''}`,
+                              activeBg: '#e11d48',
+                              activeBorder: '#be123c',
+                              highlightReject: scopedStats.reviewReject > 0,
+                            },
+                          ];
+
                           return (
-                            <div
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 8,
-                                padding: '2px 10px',
-                                borderRadius: 999,
-                                background: '#ffffff',
-                                border: '1px solid #5eead4',
-                                fontSize: 12,
-                              }}
-                            >
-                              <span style={{ fontWeight: 700, color: '#0f766e' }}>
-                                已审 {reviewed} / {total} ({pct}%)
-                              </span>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowSelectedOnly(false);
+                                  setRowFilter('all');
+                                  setRowPage(1);
+                                }}
+                                style={{
+                                  padding: '6px 14px',
+                                  borderRadius: 8,
+                                  fontSize: 12,
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                  border: `1px solid ${allAct ? '#0f172a' : '#cbd5e1'}`,
+                                  background: allAct ? '#1e293b' : '#ffffff',
+                                  color: allAct ? '#ffffff' : '#334155',
+                                  boxShadow: allAct ? '0 1px 2px rgba(15, 23, 42, 0.2)' : 'none',
+                                }}
+                              >
+                                {rowGroupMode === 'group' ? '本组全部' : '全部任务'} ({scopedStats.total})
+                              </button>
+
+                              {/* 第一段：缺片 / 重跑 / VK打回 */}
                               <div
                                 style={{
-                                  width: 90,
-                                  height: 8,
-                                  borderRadius: 999,
-                                  background: '#e2e8f0',
-                                  overflow: 'hidden',
-                                  display: 'flex',
+                                  display: 'inline-flex',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: 4,
+                                  borderRadius: 12,
+                                  background: '#f1f5f9',
+                                  border: '1px solid #e2e8f0',
                                 }}
-                                title={`合格 ${scopedStats.reviewPass} · 勉强 ${scopedStats.reviewUsable} · 不合格 ${scopedStats.reviewReject} · 待审核 ${scopedStats.reviewPending}`}
                               >
-                                {passPct > 0 ? <div style={{ width: `${passPct}%`, background: '#16a34a' }} /> : null}
-                                {usablePct > 0 ? <div style={{ width: `${usablePct}%`, background: '#d97706' }} /> : null}
-                                {rejectPct > 0 ? <div style={{ width: `${rejectPct}%`, background: '#dc2626' }} /> : null}
+                                <span style={{ padding: '0 8px', color: '#475569', fontWeight: 700, fontSize: 12 }}>
+                                  ① 缺片 / 重跑 / VK打回：
+                                </span>
+                                {preVideoItems.map((item) => {
+                                  const act = rowFilter === item.key && !showSelectedOnly;
+                                  const selInStage = countSelectedInStage(item.key);
+                                  return (
+                                    <button
+                                      key={item.key}
+                                      type="button"
+                                      onClick={() => {
+                                        setShowSelectedOnly(false);
+                                        setRowFilter(act ? 'all' : item.key);
+                                        setRowPage(1);
+                                      }}
+                                      style={{
+                                        padding: '4px 10px',
+                                        borderRadius: 8,
+                                        fontSize: 12,
+                                        fontWeight: act || (item as any).highlightVk ? 700 : 600,
+                                        cursor: 'pointer',
+                                        border: `1px solid ${
+                                          act
+                                            ? item.activeBorder
+                                            : (item as any).highlightVk
+                                              ? '#818cf8'
+                                              : '#e2e8f0'
+                                        }`,
+                                        background: act
+                                          ? item.activeBg
+                                          : (item as any).highlightVk
+                                            ? '#e0e7ff'
+                                            : '#ffffff',
+                                        color: act
+                                          ? '#ffffff'
+                                          : (item as any).highlightVk
+                                            ? '#3730a3'
+                                            : '#334155',
+                                        boxShadow: act ? '0 0 0 2px #a5b4fc' : 'none',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: 4,
+                                      }}
+                                    >
+                                      <span>{item.label}</span>
+                                      {selInStage > 0 ? (
+                                        <span
+                                          style={{
+                                            padding: '0 6px',
+                                            borderRadius: 999,
+                                            background: '#f97316',
+                                            color: '#ffffff',
+                                            fontSize: 11,
+                                            fontWeight: 700,
+                                          }}
+                                        >
+                                          🎯{selInStage}
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                  );
+                                })}
                               </div>
-                            </div>
+
+                              {/* 第二段：已有视频片段的审核细分 */}
+                              <div
+                                style={{
+                                  display: 'inline-flex',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: 4,
+                                  borderRadius: 12,
+                                  background: '#f0fdfa',
+                                  border: '1px solid #5eead4',
+                                }}
+                              >
+                                <span style={{ padding: '0 8px', color: '#134e4a', fontWeight: 700, fontSize: 12 }}>
+                                  ② 已有视频片段 (共 {scopedStats.hasClipCount})：
+                                </span>
+                                {postVideoItems.map((item) => {
+                                  const act = rowFilter === item.key && !showSelectedOnly;
+                                  const selInStage = countSelectedInStage(item.key);
+                                  return (
+                                    <button
+                                      key={item.key}
+                                      type="button"
+                                      onClick={() => {
+                                        setShowSelectedOnly(false);
+                                        setRowFilter(act ? 'all' : item.key);
+                                        setRowPage(1);
+                                      }}
+                                      style={{
+                                        padding: '4px 10px',
+                                        borderRadius: 8,
+                                        fontSize: 12,
+                                        fontWeight: act || item.highlightReject ? 700 : 600,
+                                        cursor: 'pointer',
+                                        border: `1px solid ${
+                                          act
+                                            ? item.activeBorder
+                                            : item.highlightReject
+                                              ? '#fda4af'
+                                              : '#99f6e4'
+                                        }`,
+                                        background: act
+                                          ? item.activeBg
+                                          : item.highlightReject
+                                            ? '#fff1f2'
+                                            : '#ffffff',
+                                        color: act
+                                          ? '#ffffff'
+                                          : item.highlightReject
+                                            ? '#be123c'
+                                            : '#334155',
+                                        boxShadow: act ? '0 0 0 2px #fda4af' : 'none',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: 4,
+                                      }}
+                                    >
+                                      <span>{item.label}</span>
+                                      {selInStage > 0 ? (
+                                        <span
+                                          style={{
+                                            padding: '0 6px',
+                                            borderRadius: 999,
+                                            background: '#f97316',
+                                            color: '#ffffff',
+                                            fontSize: 11,
+                                            fontWeight: 700,
+                                          }}
+                                        >
+                                          🎯{selInStage}
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </>
                           );
                         })()}
-                        {([
-                          {
-                            value: 'review_pending',
-                            label: `⏳ 待审核 ${scopedStats.reviewPending}`,
-                            activeBg: '#0284c7',
-                            activeBorder: '#0369a1',
-                            textColor: '#0369a1',
-                            dotColor: '#38bdf8',
-                          },
-                          {
-                            value: 'review_pass',
-                            label: `✓ 审核合格 ${scopedStats.reviewPass + scopedStats.reviewUsable}${scopedStats.reviewUsable ? ` (含勉强${scopedStats.reviewUsable})` : ''}`,
-                            activeBg: '#16a34a',
-                            activeBorder: '#15803d',
-                            textColor: '#15803d',
-                            dotColor: '#16a34a',
-                          },
-                          {
-                            value: 'review_reject',
-                            label: `✕ 审核不合格 ${scopedStats.reviewReject}`,
-                            activeBg: '#dc2626',
-                            activeBorder: '#b91c1c',
-                            textColor: '#b91c1c',
-                            dotColor: '#ef4444',
-                          },
-                        ] as const).map((item) => {
-                          const active = rowFilter === item.value;
-                          return (
-                            <button
-                              key={item.value}
-                              type="button"
-                              onClick={() => {
-                                setRowFilter(active ? 'all' : item.value);
-                                setRowPage(1);
-                              }}
-                              style={{
-                                height: 26,
-                                padding: '0 11px',
-                                borderRadius: 999,
-                                fontSize: 12,
-                                fontWeight: active ? 700 : 600,
-                                cursor: 'pointer',
-                                border: `1.5px solid ${active ? item.activeBorder : '#cbd5e1'}`,
-                                background: active ? item.activeBg : '#ffffff',
-                                color: active ? '#ffffff' : item.textColor,
-                                boxShadow: active ? '0 2px 5px rgba(15, 23, 42, 0.22)' : 'none',
-                                transition: 'all 0.15s ease',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 5,
-                              }}
-                            >
-                              <span
-                                style={{
-                                  width: 7,
-                                  height: 7,
-                                  borderRadius: '50%',
-                                  background: active ? '#ffffff' : item.dotColor,
-                                  display: 'inline-block',
-                                }}
-                              />
-                              {item.label}
-                            </button>
-                          );
-                        })}
-                      </Space>
+                      </div>
+
+                      {/* 右侧快捷勾选辅助按钮 */}
                       <Space wrap size={6}>
-                        {scopedStats.reviewReject > 0 ? (
-                          <Tooltip title="直接重新生成当前范围所有标记为「✕ 审核不合格」的任务">
-                            <Button
-                              size="small"
-                              type="primary"
-                              danger
-                              loading={busy}
-                              onClick={() => {
-                                const rejectIds = scopedRows.filter((r) => r.reviewStatus === 'reject').map((r) => r.id);
-                                if (rejectIds.length) {
-                                  run(
-                                    () => IPC.send('flowPoolStartSelected', rejectIds, 'regenerate'),
-                                    (res) => `🚀 已直接开始重新生成 ${res.count} 条审核不合格任务`,
-                                  );
-                                }
-                              }}
-                            >
-                              🚀 立即重跑不合格（{scopedStats.reviewReject}）
-                            </Button>
-                          </Tooltip>
-                        ) : null}
                         <Button
                           size="small"
-                          disabled={!settings.outputDir}
-                          style={{ background: '#0f766e', borderColor: '#0f766e', color: '#fff', fontWeight: 600 }}
-                          onClick={() => setVisualReviewOpen(true)}
+                          disabled={!filteredRows.length}
+                          style={{ borderRadius: 8, background: '#f8fafc', borderColor: '#cbd5e1', fontWeight: 600, padding: '0 10px' }}
+                          onClick={() => {
+                            const curIds = filteredRows.map((r) => r.id);
+                            const selSet = new Set(selectedRowKeys.map(String));
+                            const allSelected = curIds.every((id) => selSet.has(String(id)));
+                            if (allSelected) {
+                              const removeSet = new Set(curIds.map(String));
+                              setSelectedRowKeys((prev) => prev.filter((k) => !removeSet.has(String(k))));
+                            } else {
+                              setSelectedRowKeys(Array.from(new Set([...selectedRowKeys, ...curIds])));
+                            }
+                          }}
                         >
-                          🎬 打开快速审核面板
+                          ☑️ 勾选当前筛选全部 ({filteredRows.length})
                         </Button>
                       </Space>
                     </div>
+
+                    {/* 橙色悬浮「已勾选任务」操作条 + 不在当前筛选内的已勾选任务位置一键跳转定位 */}
+                    {selectedRowKeys.length > 0 ? (
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 12,
+                          background: '#fff7ed',
+                          border: '2px solid #fb923c',
+                          boxShadow: '0 1px 3px rgba(234, 88, 12, 0.12)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                padding: '4px 10px',
+                                borderRadius: 999,
+                                background: '#ea580c',
+                                color: '#ffffff',
+                                fontWeight: 700,
+                                fontSize: 12,
+                              }}
+                            >
+                              🎯 已勾选 {selectedRowKeys.length} 条任务
+                            </span>
+                            {showSelectedOnly ? (
+                              <span style={{ fontSize: 12, fontWeight: 600, color: '#047857' }}>
+                                （当前已开启【跨筛选仅看已勾选】，正在展示全部 {selectedRowKeys.length} 条已勾任务）
+                              </span>
+                            ) : selectionVisibilityInfo.hiddenCount === 0 ? (
+                              <span style={{ fontSize: 12, fontWeight: 600, color: '#047857' }}>
+                                （✓ 这 {selectedRowKeys.length} 条已勾任务全部在当前列表中可见）
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: 12, fontWeight: 700, color: '#dc2626' }}>
+                                ⚠️ 注意：当前列表仅显示其中 {selectionVisibilityInfo.visibleCount} 条，另有 {selectionVisibilityInfo.hiddenCount} 条已勾选任务不在当前筛选范围！
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowSelectedOnly((prev) => !prev);
+                                setRowPage(1);
+                              }}
+                              style={{
+                                padding: '4px 10px',
+                                borderRadius: 8,
+                                fontSize: 12,
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                border: showSelectedOnly
+                                  ? '1px solid #ea580c'
+                                  : selectionVisibilityInfo.hiddenCount > 0
+                                    ? '1px solid #f97316'
+                                    : '1px solid #fb923c',
+                                background: showSelectedOnly
+                                  ? '#ea580c'
+                                  : selectionVisibilityInfo.hiddenCount > 0
+                                    ? '#f97316'
+                                    : '#ffffff',
+                                color: showSelectedOnly || selectionVisibilityInfo.hiddenCount > 0 ? '#ffffff' : '#9a3412',
+                              }}
+                            >
+                              {showSelectedOnly
+                                ? '↩ 退出「仅看已勾选」，恢复原筛选列表'
+                                : selectionVisibilityInfo.hiddenCount > 0
+                                  ? `👁 跨筛选直接查看全部已勾选 (${selectedRowKeys.length})`
+                                  : `👁 仅看已勾选 (${selectedRowKeys.length})`}
+                            </button>
+                          </div>
+
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                            <span style={{ fontSize: 12, color: '#9a3412' }}>对已勾选任务执行：</span>
+                            <Popconfirm
+                              title={`确定立即重新生成已勾选的 ${selectedRowKeys.length} 条任务？（包含覆盖已完成视频 ${selectedStats.done} 条）`}
+                              onConfirm={() =>
+                                run(
+                                  () => IPC.send('flowPoolStartSelected', selectedRowKeys as string[], 'regenerate'),
+                                  (r) => `🚀 已直接开始重新生成选中的 ${r.count} 条任务`,
+                                )
+                              }
+                            >
+                              <Button
+                                size="small"
+                                type="primary"
+                                loading={busy}
+                                style={{ borderRadius: 8, background: '#ea580c', borderColor: '#ea580c', fontWeight: 700 }}
+                              >
+                                🚀 立即强制重跑
+                              </Button>
+                            </Popconfirm>
+                            <Button
+                              size="small"
+                              style={{ borderRadius: 8, borderColor: '#cbd5e1', background: '#ffffff', color: '#1e293b', fontWeight: 600 }}
+                              onClick={() =>
+                                run(
+                                  () => IPC.send('flowPoolResetRows', selectedRowKeys as string[], false),
+                                  (r) => `🔁 已将 ${r.reset} 条已勾选任务标记为「待重新生成」（稍后一起跑）`,
+                                )
+                              }
+                            >
+                              🔁 标为待重跑（稍后一起跑）
+                            </Button>
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                IPC.send('flowPoolSetRowReviewStatus', selectedRowKeys as string[], 'pass').then(() => {
+                                  message.success(`✓ 已将选中的 ${selectedRowKeys.length} 条任务标记为审核合格`);
+                                  refresh();
+                                });
+                              }}
+                              style={{ borderRadius: 8, borderColor: '#34d399', background: '#ffffff', color: '#065f46', fontWeight: 700 }}
+                            >
+                              ✓ 标为合格
+                            </Button>
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                IPC.send('flowPoolSetRowReviewStatus', selectedRowKeys as string[], 'reject').then(() => {
+                                  message.success(`🗑️ 已将选中的 ${selectedRowKeys.length} 条任务标为审核不合格`);
+                                  refresh();
+                                });
+                              }}
+                              style={{ borderRadius: 8, borderColor: '#fda4af', background: '#ffffff', color: '#be123c', fontWeight: 700 }}
+                            >
+                              🗑️ 移入「不合格」目录
+                            </Button>
+                            <Button
+                              size="small"
+                              style={{ borderRadius: 8 }}
+                              onClick={() =>
+                                run(
+                                  () => IPC.send('flowPoolFlipRows', selectedRowKeys as string[], true, true),
+                                  (r) => `已将 ${r.count} 行水平翻转并加入待生成`,
+                                )
+                              }
+                            >
+                              ↔ 翻转素材并标重跑
+                            </Button>
+                            <Button
+                              size="small"
+                              loading={busy}
+                              onClick={() => pushToVk({ scope: 'selected', rowIds: selectedRowKeys.map(String), autoAnalyze: false })}
+                              style={{ borderRadius: 8, borderColor: '#a5b4fc', background: '#ffffff', color: '#3730a3', fontWeight: 600 }}
+                            >
+                              ✂️ 推所属组到 VK
+                            </Button>
+                            <Button
+                              size="small"
+                              style={{ borderRadius: 8 }}
+                              onClick={() => {
+                                const selSet = new Set(selectedRowKeys.map(String));
+                                copyRowsAsDeliveryTable(
+                                  rows.filter((r) => selSet.has(String(r.id))),
+                                  '已勾选',
+                                );
+                              }}
+                            >
+                              📄 复制 4 列数据
+                            </Button>
+                            <Popconfirm
+                              title={`确定删除已勾选的 ${selectedRowKeys.length} 条任务？`}
+                              okText="确认删除"
+                              cancelText="取消"
+                              okButtonProps={{ danger: true }}
+                              onConfirm={() =>
+                                run(async () => {
+                                  await IPC.send('flowPoolDeleteRows', selectedRowKeys as string[]);
+                                  setSelectedRowKeys([]);
+                                })
+                              }
+                            >
+                              <Button size="small" danger style={{ borderRadius: 8 }}>
+                                🗑️ 删除所选
+                              </Button>
+                            </Popconfirm>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedRowKeys([]);
+                                setShowSelectedOnly(false);
+                              }}
+                              style={{
+                                padding: '4px 8px',
+                                border: 'none',
+                                background: 'transparent',
+                                color: '#475569',
+                                fontWeight: 600,
+                                fontSize: 12,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              ✕ 取消勾选
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 当有已勾选任务被当前分组或状态筛选隐藏时，明确告知位置并提供一键跳转按钮 */}
+                        {selectionVisibilityInfo.hiddenCount > 0 && !showSelectedOnly ? (
+                          <div
+                            style={{
+                              paddingTop: 8,
+                              borderTop: '1px solid #fed7aa',
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              alignItems: 'center',
+                              gap: 8,
+                            }}
+                          >
+                            <span style={{ fontSize: 12, color: '#7c2d12', fontWeight: 700 }}>
+                              🔍 未显示的已勾选任务在这里：
+                            </span>
+                            {selectionVisibilityInfo.hiddenBuckets.map((b) => (
+                              <button
+                                key={b.key}
+                                type="button"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  padding: '4px 12px',
+                                  borderRadius: 8,
+                                  border: '1px solid #fdba74',
+                                  background: '#ffedd5',
+                                  color: '#431407',
+                                  fontWeight: 600,
+                                  fontSize: 12,
+                                  cursor: 'pointer',
+                                  textAlign: 'left',
+                                  wordBreak: 'break-all',
+                                }}
+                                onClick={() => {
+                                  setActiveRowGroup(b.groupKey);
+                                  setRowGroupMode('group');
+                                  localStorage.setItem('flowPool_rowGroupMode', 'group');
+                                  setRowFilter(b.filterKey);
+                                  setShowSelectedOnly(false);
+                                  setRowPage(1);
+                                }}
+                              >
+                                <span>
+                                  📍 在分组【<b>{b.groupKey}</b>】· 状态【<b>{b.filterLabel}</b>】中有 <b>{b.count}</b> 条
+                                </span>
+                                <span
+                                  style={{
+                                    padding: '2px 6px',
+                                    borderRadius: 4,
+                                    background: '#ea580c',
+                                    color: '#ffffff',
+                                    fontWeight: 700,
+                                    fontSize: 11,
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  点击直接跳过去看 ➔
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
+
                   {rows.length ? (
                     <Table
                       size="small"
                       rowKey="id"
                       dataSource={filteredRows}
                       columns={rowColumns as any}
+                      locale={{
+                        emptyText: (
+                          <div style={{ padding: '20px 12px', textAlign: 'center' }}>
+                            <div style={{ fontSize: 14, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                              📭 当前筛选条件下暂无匹配任务（共 0 条）
+                            </div>
+                            <div style={{ fontSize: 12.5, color: '#64748b', marginBottom: 10 }}>
+                              {rowGroupMode === 'group' && currentGroupBucket
+                                ? `当前查看分组「${currentGroupBucket.key}」（本组共 ${currentGroupBucket.total} 条任务），但在当前状态筛选下为 0 条；全部 ${rows.length} 条任务均完好未丢失！`
+                                : `当前任务表共有 ${rows.length} 条任务，均完好保存在其他状态分类中，没有丢失！`}
+                            </div>
+                            <Space wrap>
+                              {rowFilter !== 'all' ? (
+                                <Button
+                                  type="primary"
+                                  onClick={() => {
+                                    setRowFilter('all');
+                                    setShowSelectedOnly(false);
+                                    setRowPage(1);
+                                  }}
+                                >
+                                  ↩ 显示{rowGroupMode === 'group' && currentGroupBucket ? `本组全部任务 (${currentGroupBucket.total})` : `全部任务 (${rows.length})`}
+                                </Button>
+                              ) : null}
+                              {rowGroupMode === 'group' ? (
+                                <Button
+                                  onClick={() => {
+                                    setRowGroupMode('flat');
+                                    localStorage.setItem('flowPool_rowGroupMode', 'flat');
+                                    setRowFilter('all');
+                                    setShowSelectedOnly(false);
+                                    setRowPage(1);
+                                  }}
+                                >
+                                  📂 切回「全部任务 ({rows.length})」
+                                </Button>
+                              ) : null}
+                            </Space>
+                          </div>
+                        ),
+                      }}
                       pagination={{
                         position: ['topRight', 'bottomRight'],
                         current: rowPage,
@@ -2957,16 +6667,16 @@ export default function FlowPool() {
                         },
                       }}
                       rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys, preserveSelectedRowKeys: true }}
-                      scroll={{ x: 2150 }}
+                      scroll={{ x: 2220 }}
                     />
                   ) : <Empty description="还没有任务：在 AI 创作工具包复制「图＋词交付表格」，回到这里点「📋 粘贴表格」按钮" />}
                 </>
-              ),
+              ) : null,
             },
             {
               key: 'accounts',
               label: `账号池（已选 ${selectedIds.length} / 参与组共 ${groupFilteredAccounts.length}）`,
-              children: (
+              children: mainTabKey === 'accounts' ? (
                 <>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', paddingBottom: 6, borderBottom: '1px dashed #cbd5e1' }}>
@@ -3043,10 +6753,7 @@ export default function FlowPool() {
                         style={{ minWidth: 240, flex: 1 }}
                         value={excludedGroups}
                         onChange={(vals) => updateGroupFilter(enabledGroups, vals)}
-                        options={[
-                          ...allTags.map((t) => ({ value: t, label: `${t} (${tagCounts.map.get(t) || 0})` })),
-                          ...(tagCounts.untagged > 0 ? [{ value: UNTAGGED_KEY, label: `无分组标签 (${tagCounts.untagged})` }] : []),
-                        ]}
+                        options={excludedGroupSelectOptions}
                       />
                     </div>
                     {poolSubTags.entries.length > 0 ? (
@@ -3227,7 +6934,15 @@ export default function FlowPool() {
                         <Button size="small" type="primary" ghost onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.map((a) => a.id)])}>追加全选 ({shownAccounts.length})</Button>
                       </Tooltip>
                       <Button size="small" onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.filter((a) => !isUsedToday(a.id)).map((a) => a.id)])}>勾选今日未用</Button>
-                      <Button size="small" onClick={() => setAccountSelection(selectedIds.filter((id) => !shownAccounts.some((a) => a.id === id)))}>取消当前列表</Button>
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          const shownSet = new Set(shownAccounts.map((a) => a.id));
+                          setAccountSelection(selectedIds.filter((id) => !shownSet.has(id)));
+                        }}
+                      >
+                        取消当前列表
+                      </Button>
                       {filterCounts.abn_1 > 0 ? (
                         <Tooltip title="一键把所有带「🚨异常」记录的账号从已勾选队列中剔除（不参与轮换）">
                           <Button
@@ -3261,47 +6976,49 @@ export default function FlowPool() {
                   <Table
                     size="small"
                     rowKey="id"
-                    dataSource={shownAccounts}
+                    dataSource={pagedAccounts}
                     columns={accountColumns as any}
-                    pagination={{
-                      current: accountPage,
-                      pageSize: accountPageSize,
-                      showSizeChanger: true,
-                      pageSizeOptions: [20, 50, 100, 200, 500],
-                      showTotal: (t) => `共 ${t} 个账号`,
-                      onChange: (page, size) => {
-                        setAccountPage(page);
-                        if (size && size !== accountPageSize) {
-                          setAccountPageSize(size);
-                          localStorage.setItem('flowPool_accountPageSize', String(size));
-                        }
-                      },
-                    }}
-                    rowSelection={{
-                      selectedRowKeys: selectedIds,
-                      getCheckboxProps: (a: AccountItem) => ({ disabled: running && !!slotOf(a.id) }),
-                      onChange: (keys) => {
-                        const shownSet = new Set(shownAccounts.map((a) => a.id));
-                        setAccountSelection([...selectedIds.filter((id) => !shownSet.has(id)), ...(keys as number[])]);
-                      },
-                    }}
+                    pagination={false}
+                    rowSelection={accountRowSelection}
                   />
+                  {shownAccounts.length > 0 ? (
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
+                      <Pagination
+                        size="small"
+                        current={effectiveAccountPage}
+                        pageSize={accountPageSize}
+                        total={shownAccounts.length}
+                        showSizeChanger
+                        pageSizeOptions={[20, 50, 100, 200, 500]}
+                        showTotal={(t, range) => `第 ${range[0]}-${range[1]} 个 / 共 ${t} 个账号`}
+                        onChange={(page, size) => {
+                          if (size && size !== accountPageSize) {
+                            setAccountPageSize(size);
+                            setAccountPage(1);
+                            localStorage.setItem('flowPool_accountPageSize', String(size));
+                          } else {
+                            setAccountPage(page);
+                          }
+                        }}
+                      />
+                    </div>
+                  ) : null}
                 </>
-              ),
+              ) : null,
             },
             {
               key: 'logs',
               label: '运行日志',
-              children: (
+              children: mainTabKey === 'logs' ? (
                 <div style={{ maxHeight: 520, overflow: 'auto', fontFamily: 'Menlo, monospace', fontSize: 12 }}>
                   {[...state.logs].reverse().map((l, i) => (
                     <div key={i} style={{ color: logColor[l.level] }}>
-                      [{new Date(l.ts).toLocaleTimeString()}] {l.text}
+                      [{formatTimeFast(l.ts)}] {l.text}
                     </div>
                   ))}
                   {!state.logs.length ? <Empty description="暂无日志" /> : null}
                 </div>
-              ),
+              ) : null,
             },
           ]}
         />
@@ -3309,13 +7026,76 @@ export default function FlowPool() {
 
       <Modal
         open={!!pastePreview}
-        title={`识别到 ${pastePreview?.rows.length || 0} 行 · ${pastePreview?.format || ''}`}
-        width={980}
+        title={`识别到 ${pastePreview?.rows.length || 0} 行 · ${pastePreview?.format || ''}${pasteMatchAnalysis.explicitScriptCount > 0 ? ` · 📋 含独立文案列 ${pasteMatchAnalysis.explicitScriptCount} 条` : ''}`}
+        width={1360}
+        style={{ maxWidth: '96vw' }}
         onCancel={() => setPastePreview(null)}
         footer={[
           <Button key="c" onClick={() => setPastePreview(null)}>取消</Button>,
           <Button key="a" disabled={!rows.length} onClick={() => confirmPaste('append')}>追加到表格末尾</Button>,
-          <Button key="r" type={pasteMatchAnalysis.matchedCount > 0 ? 'default' : 'primary'} disabled={running && rows.length > 0} onClick={() => confirmPaste('replace')}>覆盖当前表格</Button>,
+          rows.length > 0 && pasteMatchAnalysis.matchedExplicitScriptCount > 0 ? (
+            <Tooltip
+              key="sync-script-only-tip"
+              title="仅将本次粘贴的「独立文案列」补充/更新到当前已匹配任务中（供审核、核对、搜索与发送到 VK 剪辑使用）；生成视频仍使用原第 4 列描述词，不重置任务状态、不影响任何已有成片！"
+            >
+              <Button
+                key="sync-script-only"
+                type="primary"
+                style={{ background: '#059669', borderColor: '#059669' }}
+                onClick={confirmSyncSpokenScriptsOnly}
+              >
+                📋 仅同步独立文案列 ({pasteMatchAnalysis.matchedExplicitScriptCount}条 · 不重跑)
+              </Button>
+            </Tooltip>
+          ) : null,
+          pasteMatchAnalysis.matchedCount > 0 &&
+          (pasteMatchAnalysis.scriptChangedCount > 0 || pasteMatchAnalysis.promptChangedCount > 0) ? (
+            <Popover
+              key="r-guard"
+              trigger="click"
+              placement="top"
+              title="⚠️ 注意：「覆盖当前表格」不会重跑已有同名旧视频！"
+              content={
+                <div style={{ maxWidth: 420, fontSize: 12.5, lineHeight: 1.6 }}>
+                  <div style={{ color: '#475569', marginBottom: 10 }}>
+                    本次粘贴有 <b style={{ color: '#cf1322' }}>{pasteMatchAnalysis.scriptChangedCount || pasteMatchAnalysis.promptChangedCount}</b> 条修改了文案/描述词，且同名成片文件已存在于输出目录。
+                    <br />
+                    如果直接点「覆盖当前表格」，程序只会替换表格文字，文件夹里的同名旧视频会被直接识别为「已生成」而<b>不会重新生成</b>（审核时会出现<b>画面说旧词、下方显示新词</b>）！
+                  </div>
+                  <Space wrap>
+                    <Button
+                      size="small"
+                      type="primary"
+                      style={{ background: '#fa8c16', borderColor: '#fa8c16' }}
+                      onClick={() => confirmMarkProblemRows(false, effectiveProblemTargetRows)}
+                    >
+                      ⚠️ 同步新词并标为「待重新生成」（推荐）
+                    </Button>
+                    <Button
+                      size="small"
+                      danger
+                      onClick={() => confirmPaste('replace')}
+                    >
+                      仍仅覆盖表格（沿用旧视频不重跑）
+                    </Button>
+                  </Space>
+                </div>
+              }
+            >
+              <Button key="r" disabled={running && rows.length > 0}>
+                覆盖当前表格
+              </Button>
+            </Popover>
+          ) : (
+            <Button
+              key="r"
+              type={pasteMatchAnalysis.matchedCount > 0 ? 'default' : 'primary'}
+              disabled={running && rows.length > 0}
+              onClick={() => confirmPaste('replace')}
+            >
+              覆盖当前表格
+            </Button>
+          ),
           rows.length > 0 ? (
             <Tooltip
               key="prob-mark-tip"
@@ -3325,10 +7105,10 @@ export default function FlowPool() {
                 key="prob-mark"
                 type="primary"
                 style={{ background: '#fa8c16', borderColor: '#fa8c16' }}
-                disabled={pasteMatchAnalysis.matchedCount === 0 && !appendUnmatchedOnProblem}
-                onClick={() => confirmMarkProblemRows(false)}
+                disabled={effectiveProblemMatchedCount === 0 && !appendUnmatchedOnProblem}
+                onClick={() => confirmMarkProblemRows(false, effectiveProblemTargetRows)}
               >
-                ⚠️ 匹配标记「片段有问题」待重新生成 ({pasteMatchAnalysis.matchedCount + (appendUnmatchedOnProblem ? pasteMatchAnalysis.unmatchedCount : 0)})
+                ⚠️ {onlyMarkScriptChanged && pasteMatchAnalysis.scriptChangedCount > 0 && pasteMatchAnalysis.scriptChangedCount < pasteMatchAnalysis.matchedCount ? '仅标记文案已变片段' : '匹配标记「片段有问题」'}待重新生成 ({effectiveProblemMatchedCount + (appendUnmatchedOnProblem ? pasteMatchAnalysis.unmatchedCount : 0)})
               </Button>
             </Tooltip>
           ) : null,
@@ -3341,10 +7121,10 @@ export default function FlowPool() {
                 key="prob-start"
                 type="primary"
                 style={{ background: '#722ed1', borderColor: '#722ed1' }}
-                disabled={pasteMatchAnalysis.matchedCount === 0 && !appendUnmatchedOnProblem}
-                onClick={() => confirmMarkProblemRows(true)}
+                disabled={effectiveProblemMatchedCount === 0 && !appendUnmatchedOnProblem}
+                onClick={() => confirmMarkProblemRows(true, effectiveProblemTargetRows)}
               >
-                🚀 匹配并直接重新生成 ({pasteMatchAnalysis.matchedCount + (appendUnmatchedOnProblem ? pasteMatchAnalysis.unmatchedCount : 0)})
+                🚀 {onlyMarkScriptChanged && pasteMatchAnalysis.scriptChangedCount > 0 && pasteMatchAnalysis.scriptChangedCount < pasteMatchAnalysis.matchedCount ? '仅重跑文案已变片段' : '匹配并直接重新生成'} ({effectiveProblemMatchedCount + (appendUnmatchedOnProblem ? pasteMatchAnalysis.unmatchedCount : 0)})
               </Button>
             </Tooltip>
           ) : null,
@@ -3354,56 +7134,193 @@ export default function FlowPool() {
           <div
             style={{
               marginBottom: 10,
-              padding: '8px 12px',
-              background: pasteMatchAnalysis.matchedCount > 0 ? '#fff7e6' : '#f8fafc',
-              border: `1px solid ${pasteMatchAnalysis.matchedCount > 0 ? '#ffd591' : '#e2e8f0'}`,
+              padding: '10px 12px',
+              background:
+                pasteMatchAnalysis.scriptChangedCount > 0
+                  ? '#fff2f0'
+                  : pasteMatchAnalysis.matchedCount > 0
+                    ? '#fff7e6'
+                    : '#f8fafc',
+              border: `1px solid ${
+                pasteMatchAnalysis.scriptChangedCount > 0
+                  ? '#ffccc7'
+                  : pasteMatchAnalysis.matchedCount > 0
+                    ? '#ffd591'
+                    : '#e2e8f0'
+              }`,
               borderRadius: 6,
               display: 'flex',
-              flexWrap: 'wrap',
+              flexDirection: 'column',
               gap: 8,
-              alignItems: 'center',
-              justifyContent: 'space-between',
             }}
           >
-            <Space wrap size={6}>
-              <Text strong style={{ color: pasteMatchAnalysis.matchedCount > 0 ? '#d46b08' : undefined }}>
-                🎯 问题片段匹配识别：已在当前任务表（共 {rows.length} 条）中匹配到 {pasteMatchAnalysis.matchedCount} / {pastePreview?.rows.length || 0} 个任务
+            {/* 第一行：总体匹配 + 口播文案核对结论 */}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+              <Space wrap size={6}>
+                <Text
+                  strong
+                  style={{
+                    color:
+                      pasteMatchAnalysis.scriptChangedCount > 0
+                        ? '#cf1322'
+                        : pasteMatchAnalysis.matchedCount > 0
+                          ? '#d46b08'
+                          : undefined,
+                  }}
+                >
+                  🎯 问题片段匹配识别：已在当前任务表（共 {rows.length} 条）中匹配到 {pasteMatchAnalysis.matchedCount} / {pastePreview?.rows.length || 0} 个任务
+                </Text>
+
+                {pasteMatchAnalysis.explicitScriptCount > 0 ? (
+                  <Tag color="cyan" style={{ fontWeight: 700, fontSize: 12.5, padding: '2px 8px' }}>
+                    📋 已识别独立文案列 {pasteMatchAnalysis.explicitScriptCount} 条（仅用于审核/核对/搜索/VK剪辑，生成仍用描述词列）
+                  </Tag>
+                ) : null}
+
+                {/* 口播文案核对结果标签 */}
+                {pasteMatchAnalysis.scriptChangedCount > 0 ? (
+                  <Tag color="error" style={{ fontWeight: 700, fontSize: 12.5, padding: '2px 8px' }}>
+                    🚨 核对文案：发现 {pasteMatchAnalysis.scriptChangedCount} 条口播文案已变化！（另有 {pasteMatchAnalysis.scriptSameCount} 条一致 · 已去标点忽略大小写）
+                  </Tag>
+                ) : pasteMatchAnalysis.scriptSameCount > 0 ? (
+                  <Tag color="success" style={{ fontWeight: 700, fontSize: 12.5, padding: '2px 8px' }}>
+                    ✅ 核对文案：全部 {pasteMatchAnalysis.scriptSameCount} 条口播文案一致（已去标点忽略大小写）
+                  </Tag>
+                ) : null}
+
+                {pasteMatchAnalysis.onlyPresetChangedCount > 0 ? (
+                  <Tag color="blue">
+                    ✏️ {pasteMatchAnalysis.onlyPresetChangedCount} 条仅修改了描述词/预设模板（文案未变）
+                  </Tag>
+                ) : pasteMatchAnalysis.promptChangedCount > 0 ? (
+                  <Tag color="blue">✏️ {pasteMatchAnalysis.promptChangedCount} 条修改了描述词（将同步更新）</Tag>
+                ) : null}
+
+                {pasteMatchAnalysis.imageChangedCount > 0 ? (
+                  <Tag color="purple">🖼️ {pasteMatchAnalysis.imageChangedCount} 条更换了图片（将自动重找素材）</Tag>
+                ) : null}
+                {pasteMatchAnalysis.unmatchedCount > 0 ? (
+                  <Tag color="default">🆕 {pasteMatchAnalysis.unmatchedCount} 条未在当前表中找到</Tag>
+                ) : null}
+              </Space>
+
+              <Space wrap size={12}>
+                {pasteMatchAnalysis.scriptChangedCount > 0 &&
+                pasteMatchAnalysis.scriptChangedCount < pasteMatchAnalysis.matchedCount ? (
+                  <Checkbox
+                    checked={onlyMarkScriptChanged}
+                    onChange={(e) => setOnlyMarkScriptChanged(e.target.checked)}
+                    style={{ fontWeight: 600, color: '#cf1322' }}
+                  >
+                    仅针对「文案已变」的 {pasteMatchAnalysis.scriptChangedCount} 条标记/重跑（跳过文案一致片段）
+                  </Checkbox>
+                ) : null}
+                {pasteMatchAnalysis.unmatchedCount > 0 ? (
+                  <Checkbox
+                    checked={appendUnmatchedOnProblem}
+                    onChange={(e) => setAppendUnmatchedOnProblem(e.target.checked)}
+                  >
+                    未匹配到的 {pasteMatchAnalysis.unmatchedCount} 行同时作为新问题片段追加
+                  </Checkbox>
+                ) : null}
+              </Space>
+            </div>
+
+            {/* 第二行：快速筛选（按文案变化状态 + 多套时按套筛选） */}
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 8,
+                alignItems: 'center',
+                paddingTop: 6,
+                borderTop: '1px dashed rgba(0, 0, 0, 0.09)',
+              }}
+            >
+              <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
+                🔍 核对文案筛选：
               </Text>
-              {pasteMatchAnalysis.promptChangedCount > 0 ? (
-                <Tag color="blue">✏️ {pasteMatchAnalysis.promptChangedCount} 条修改了描述词（将同步更新）</Tag>
+              <Segmented
+                size="small"
+                value={pasteScriptFilter}
+                onChange={(val) => setPasteScriptFilter(val as any)}
+                options={[
+                  { label: `全部 (${pasteMatchAnalysis.items.length})`, value: 'all' },
+                  {
+                    label: `🚨 文案已变 (${pasteMatchAnalysis.scriptChangedCount})`,
+                    value: 'script_changed',
+                  },
+                  {
+                    label: `✓ 文案一致 (${pasteMatchAnalysis.scriptSameCount})`,
+                    value: 'script_same',
+                  },
+                  ...(pasteMatchAnalysis.unmatchedCount > 0
+                    ? [
+                        {
+                          label: `🆕 未匹配新片段 (${pasteMatchAnalysis.unmatchedCount})`,
+                          value: 'unmatched',
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+
+              {pasteMatchAnalysis.suites.length > 1 ? (
+                <Space wrap size={4} style={{ marginLeft: 6 }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    分套核对：
+                  </Text>
+                  <Tag
+                    color={!pasteSuiteFilter ? 'blue' : undefined}
+                    style={{ margin: 0, cursor: 'pointer', userSelect: 'none' }}
+                    onClick={() => setPasteSuiteFilter('')}
+                  >
+                    全部套 ({pasteMatchAnalysis.suites.length})
+                  </Tag>
+                  {pasteMatchAnalysis.suites.map((s) => {
+                    const active = pasteSuiteFilter === s.suiteName;
+                    const hasDiff = s.scriptChanged > 0 || s.unmatched > 0;
+                    return (
+                      <Tag
+                        key={s.suiteName}
+                        color={active ? 'blue' : s.scriptChanged > 0 ? 'error' : s.unmatched > 0 ? 'warning' : 'success'}
+                        style={{
+                          margin: 0,
+                          cursor: 'pointer',
+                          userSelect: 'none',
+                          fontWeight: active || hasDiff ? 600 : 400,
+                        }}
+                        onClick={() => setPasteSuiteFilter(active ? '' : s.suiteName)}
+                      >
+                        {s.suiteName} ·{' '}
+                        {s.scriptChanged > 0
+                          ? `🚨${s.scriptChanged}条文案变`
+                          : s.unmatched > 0
+                            ? `🆕${s.unmatched}条新增`
+                            : `✓全一致(${s.scriptSame || s.total})`}
+                      </Tag>
+                    );
+                  })}
+                </Space>
               ) : null}
-              {pasteMatchAnalysis.imageChangedCount > 0 ? (
-                <Tag color="purple">🖼️ {pasteMatchAnalysis.imageChangedCount} 条更换了图片（将自动重找素材）</Tag>
-              ) : null}
-              {pasteMatchAnalysis.unmatchedCount > 0 ? (
-                <Tag color="default">🆕 {pasteMatchAnalysis.unmatchedCount} 条未在当前表中找到</Tag>
-              ) : null}
-            </Space>
-            {pasteMatchAnalysis.unmatchedCount > 0 ? (
-              <Checkbox
-                checked={appendUnmatchedOnProblem}
-                onChange={(e) => setAppendUnmatchedOnProblem(e.target.checked)}
-              >
-                未匹配到的 {pasteMatchAnalysis.unmatchedCount} 行同时作为新问题片段追加
-              </Checkbox>
-            ) : null}
+            </div>
           </div>
         ) : null}
         <Table
           size="small"
-          rowKey={(_, i) => String(i)}
-          dataSource={pasteMatchAnalysis.items.slice(0, 200)}
+          rowKey={(item) => String(item.rowIdx)}
+          dataSource={filteredPasteItems.slice(0, 500)}
           pagination={false}
-          scroll={{ y: 400 }}
+          scroll={{ y: 440 }}
           columns={[
             ...(rows.length > 0
               ? [
                   {
-                    title: '匹配当前表状态',
-                    width: 185,
+                    title: '匹配与文案状态',
+                    width: 190,
                     render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => {
                       if (!item.matched) {
-                        return <Tag>🆕 未匹配（新片段）</Tag>;
+                        return <Tag color="warning">🆕 未匹配（新片段）</Tag>;
                       }
                       const st = item.matched.status;
                       const stLabel =
@@ -3413,7 +7330,20 @@ export default function FlowPool() {
                           <Tag color="orange" style={{ margin: 0 }}>
                             🎯 已匹配 ({stLabel})
                           </Tag>
-                          {item.promptChanged ? (
+                          {item.scriptChanged ? (
+                            <Tag color="error" style={{ margin: 0, fontWeight: 700 }}>
+                              🚨 文案已变
+                            </Tag>
+                          ) : item.scriptSame ? (
+                            <Tag color="success" style={{ margin: 0 }}>
+                              ✓ 文案一致
+                            </Tag>
+                          ) : null}
+                          {item.onlyPresetChanged ? (
+                            <Tag color="blue" style={{ margin: 0 }}>
+                              ✏️ 仅改预设
+                            </Tag>
+                          ) : item.promptChanged && !item.scriptChanged ? (
                             <Tag color="blue" style={{ margin: 0 }}>
                               ✏️ 词已改
                             </Tag>
@@ -3429,12 +7359,198 @@ export default function FlowPool() {
                   },
                 ]
               : []),
-            { title: '图片名字', width: 200, ellipsis: true, render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => item.p.imageName },
-            { title: '图片组名字', width: 220, ellipsis: true, render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => item.p.groupName },
-            { title: '最终描述词', ellipsis: true, render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => item.p.prompt || <Text type="secondary">（沿用原任务描述词）</Text> },
+            {
+              title: '图片组 / 片段名',
+              width: 235,
+              render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => {
+                const gName = item.p.groupName || '';
+                const segMatch = gName.match(/^(.*?)([-_—\s]*片段\s*\d+(?:[(（]\d+[)）])?.*)$/i);
+                return (
+                  <div style={{ lineHeight: 1.35 }}>
+                    <div style={{ fontSize: 12, wordBreak: 'break-all', color: '#1e293b' }}>
+                      {segMatch ? (
+                        <>
+                          <span>{segMatch[1]}</span>
+                          <strong style={{ color: '#1677ff' }}>{segMatch[2]}</strong>
+                        </>
+                      ) : (
+                        gName
+                      )}
+                    </div>
+                    {item.p.imageName ? (
+                      <div
+                        title={item.p.imageName}
+                        style={{
+                          fontSize: 11,
+                          color: '#64748b',
+                          wordBreak: 'break-all',
+                          marginTop: 2,
+                        }}
+                      >
+                        🖼️ {item.p.imageName}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              },
+            },
+            {
+              title: '📜 老文案（当前表）',
+              width: 285,
+              render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => {
+                if (!item.matched) {
+                  return (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      —（当前表无此片段）
+                    </Text>
+                  );
+                }
+                if (!item.oldScript) {
+                  return (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      （原表未识别到独立文案）
+                    </Text>
+                  );
+                }
+                return (
+                  <div
+                    style={{
+                      padding: '4px 8px',
+                      borderRadius: 4,
+                      background: item.scriptChanged ? '#fff1f0' : '#f8fafc',
+                      borderLeft: `3px solid ${item.scriptChanged ? '#ff4d4f' : '#94a3b8'}`,
+                      color: item.scriptChanged ? '#cf1322' : '#334155',
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        marginRight: 5,
+                        padding: '0 4px',
+                        borderRadius: 3,
+                        fontSize: 10,
+                        fontWeight: 700,
+                        background: item.oldScriptSource === 'column' ? '#d1fae5' : '#e0e7ff',
+                        color: item.oldScriptSource === 'column' ? '#065f46' : '#3730a3',
+                      }}
+                    >
+                      {item.oldScriptSource === 'column' ? '📋 文案列' : '🤖 自动提取'}
+                    </span>
+                    {item.oldScript}
+                  </div>
+                );
+              },
+            },
+            {
+              title: '🆕 新文案（本次粘贴）',
+              width: 285,
+              render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) => {
+                if (!String(item.p.prompt || '').trim() && !item.newScript) {
+                  return (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      —（未粘描述词/文案，沿用老文案）
+                    </Text>
+                  );
+                }
+                if (!item.newScript) {
+                  return (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      （未识别到独立文案，请看右侧描述词）
+                    </Text>
+                  );
+                }
+                const sourceBadge = (
+                  <span
+                    style={{
+                      display: 'inline-block',
+                      marginRight: 5,
+                      padding: '0 4px',
+                      borderRadius: 3,
+                      fontSize: 10,
+                      fontWeight: 700,
+                      background: item.newScriptSource === 'column' ? '#d1fae5' : '#e0e7ff',
+                      color: item.newScriptSource === 'column' ? '#065f46' : '#3730a3',
+                    }}
+                  >
+                    {item.newScriptSource === 'column' ? '📋 文案列' : '🤖 自动提取'}
+                  </span>
+                );
+                if (!item.matched) {
+                  return (
+                    <div
+                      style={{
+                        padding: '4px 8px',
+                        borderRadius: 4,
+                        background: '#eff6ff',
+                        borderLeft: '3px solid #3b82f6',
+                        color: '#1e3a8a',
+                        fontSize: 12,
+                        lineHeight: 1.45,
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {sourceBadge}
+                      {item.newScript}
+                    </div>
+                  );
+                }
+                if (item.scriptChanged) {
+                  return (
+                    <div
+                      style={{
+                        padding: '4px 8px',
+                        borderRadius: 4,
+                        background: '#fffbe6',
+                        borderLeft: '3px solid #faad14',
+                        color: '#ad6800',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        lineHeight: 1.45,
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {sourceBadge}
+                      {item.newScript}
+                    </div>
+                  );
+                }
+                return (
+                  <div
+                    style={{
+                      padding: '4px 8px',
+                      borderRadius: 4,
+                      background: '#f6ffed',
+                      borderLeft: '3px solid #52c41a',
+                      color: '#1e293b',
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {sourceBadge}
+                    {item.newScript}
+                  </div>
+                );
+              },
+            },
+            {
+              title: '最终描述词',
+              ellipsis: true,
+              render: (_: any, item: (typeof pasteMatchAnalysis.items)[number]) =>
+                item.p.prompt ? (
+                  <span title={item.p.prompt}>{item.p.prompt}</span>
+                ) : (
+                  <Text type="secondary">（沿用原任务描述词）</Text>
+                ),
+            },
           ]}
         />
-        {(pastePreview?.rows.length || 0) > 200 ? <Text type="secondary">只预览前 200 行</Text> : null}
+        {filteredPasteItems.length > 500 ? (
+          <Text type="secondary">当前共 {filteredPasteItems.length} 行，只预览前 500 行</Text>
+        ) : null}
       </Modal>
 
       <Modal
@@ -3517,6 +7633,17 @@ export default function FlowPool() {
                 type={promptEdit.isSplitNew ? 'primary' : 'default'}
                 onClick={async () => {
                   const cur = promptEdit;
+                  const origRow = rows.find((r) => r.id === cur.rowId);
+                  const contentChanged = Boolean(
+                    origRow &&
+                      (String(cur.prompt || '').trim() !== String(origRow.prompt || '').trim() ||
+                        String(cur.imagePath || '').trim() !== String(origRow.imagePath || '').trim() ||
+                        String(cur.imageName || '').trim() !== String(origRow.imageName || '').trim()),
+                  );
+                  const wasInFlight = origRow?.status === 'assigned' || origRow?.status === 'running';
+                  const wasCompletedOrFailed =
+                    origRow?.status === 'done' || origRow?.status === 'generated' || origRow?.status === 'failed';
+                  updateRowSpokenScriptOnEdit(origRow, cur.prompt, cur.spokenScript, state?.activeTaskTabId);
                   setPromptEdit(null);
                   await run(
                     () =>
@@ -3531,10 +7658,18 @@ export default function FlowPool() {
                         markRegen: false,
                         autoStart: false,
                       }),
-                    () =>
-                      cur.isSplitNew
-                        ? `✅ 已保存拆分新任务「${cur.groupName}」（图片：${cur.imageName}）`
-                        : `💾 已保存「${cur.groupName}」的修改`,
+                    () => {
+                      if (cur.isSplitNew) {
+                        return `✅ 已保存拆分新任务「${cur.groupName}」（图片：${cur.imageName}）`;
+                      }
+                      if (contentChanged && wasInFlight) {
+                        return `💾 已保存「${cur.groupName}」的新内容，将在当前批次结束后自动重新生成`;
+                      }
+                      if (contentChanged && wasCompletedOrFailed) {
+                        return `💾 已保存「${cur.groupName}」的修改，并已自动转为「待重新生成」`;
+                      }
+                      return `💾 已保存「${cur.groupName}」的修改`;
+                    },
                   );
                 }}
               >
@@ -3546,6 +7681,8 @@ export default function FlowPool() {
                   style={{ background: '#fa8c16', borderColor: '#fa8c16', color: '#fff' }}
                   onClick={async () => {
                     const cur = promptEdit;
+                    const origRow = rows.find((r) => r.id === cur.rowId);
+                    updateRowSpokenScriptOnEdit(origRow, cur.prompt, cur.spokenScript, state?.activeTaskTabId);
                     setPromptEdit(null);
                     await run(
                       async () => {
@@ -3574,6 +7711,8 @@ export default function FlowPool() {
                 style={promptEdit.isSplitNew ? { background: '#ea580c', borderColor: '#ea580c' } : undefined}
                 onClick={async () => {
                   const cur = promptEdit;
+                  const origRow = rows.find((r) => r.id === cur.rowId);
+                  updateRowSpokenScriptOnEdit(origRow, cur.prompt, cur.spokenScript, state?.activeTaskTabId);
                   setPromptEdit(null);
                   await run(
                     async () => {
@@ -3888,15 +8027,36 @@ export default function FlowPool() {
             <div>
               <Text type="secondary" style={{ display: 'block', marginBottom: 4, fontSize: 12 }}>
                 {promptEdit.isSplitNew
-                  ? `新拆分任务（${promptEdit.groupName}）的最终描述词 / 生成指令（第 4 列，可直接编辑）：`
-                  : '最终描述词 / 生成指令（第 4 列，可直接编辑）：'}
+                  ? `新拆分任务（${promptEdit.groupName}）的最终描述词 / 生成指令（第 4 列 · 视频生成实际使用）：`
+                  : '最终描述词 / 生成指令（第 4 列 · 视频生成实际使用，可直接编辑）：'}
               </Text>
               <Input.TextArea
-                rows={9}
+                rows={8}
                 autoFocus
                 value={promptEdit.prompt}
                 onChange={(e) => setPromptEdit({ ...promptEdit, prompt: e.target.value })}
                 style={{ fontSize: 13, lineHeight: 1.65 }}
+              />
+            </div>
+
+            <div>
+              <Text type="secondary" style={{ display: 'block', marginBottom: 4, fontSize: 12 }}>
+                📋 独立口播文案（第 5 列 · 可选，仅用于审核/核对/搜索/VK剪辑；留空则自动从上方描述词提取）：
+              </Text>
+              <Input.TextArea
+                rows={2}
+                placeholder={
+                  extractSpokenScriptFromPrompt(promptEdit.prompt || '')
+                    ? `当前留空自动提取：${extractSpokenScriptFromPrompt(promptEdit.prompt || '')}`
+                    : '可粘贴独立口播文案；留空则自动从上方描述词提取'
+                }
+                value={
+                  promptEdit.spokenScript !== undefined
+                    ? promptEdit.spokenScript
+                    : getExplicitSpokenScript(rows.find((r) => r.id === promptEdit.rowId), state?.activeTaskTabId)
+                }
+                onChange={(e) => setPromptEdit({ ...promptEdit, spokenScript: e.target.value })}
+                style={{ fontSize: 13, lineHeight: 1.55 }}
               />
             </div>
           </div>
@@ -3909,6 +8069,8 @@ export default function FlowPool() {
           refresh();
         }}
         outputDir={settings.outputDir || ''}
+        initialReviewDir={detectedReviewDir}
+        vkBatchGroups={vkBatchGroups}
         rows={rows}
         running={running}
         onSelectAndFocusRows={(ids) => {
@@ -3916,7 +8078,134 @@ export default function FlowPool() {
             ids.length === 1 ? Array.from(new Set([...prev, ...ids])) : ids,
           );
         }}
+        onPushToVk={pushToVk}
       />
+      <Modal
+        open={Boolean(vkTargetPickerModal)}
+        title="🎯 检测到多个 VideoKit 正在运行，请选择要推送到的目标窗口"
+        onCancel={() => setVkTargetPickerModal(null)}
+        footer={null}
+        width={620}
+        zIndex={2300}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8 }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            点击下方任意一个窗口即可将当前批次定向推送过去（其他未选中的 VideoKit 窗口不会受任何影响）：
+          </Text>
+          {(vkStatus.instances || []).map((inst) => (
+            <div
+              key={inst.instanceId}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                padding: '12px 14px',
+                borderRadius: 8,
+                border: '1px solid #cbd5e1',
+                background: '#f8fafc',
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Tag color={inst.mode === 'dev' ? 'blue' : 'purple'} style={{ margin: 0, fontWeight: 700 }}>
+                    {inst.mode === 'dev' ? '🛠️ 开发版' : '📦 打包版'}
+                  </Tag>
+                  {inst.port ? (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      端口 :{inst.port}
+                    </Text>
+                  ) : null}
+                </div>
+                <div style={{ marginTop: 5, fontSize: 13, fontWeight: 600, color: '#0f172a' }}>
+                  {typeof inst.taskCount === 'number'
+                    ? inst.taskCount === 0
+                      ? '✨ 当前空闲（未载入任何任务）'
+                      : `📂 已载入 ${inst.taskCount} 套任务${
+                          inst.taskNames?.length ? `：${inst.taskNames.join('、')}` : ''
+                        }`
+                    : '🟢 在线就绪'}
+                </div>
+              </div>
+              <Space size={6}>
+                <Button
+                  type="primary"
+                  style={{ background: '#4f46e5', borderColor: '#4f46e5', fontWeight: 600 }}
+                  onClick={() => {
+                    const pendingOpts = vkTargetPickerModal?.opts;
+                    setVkTargetPickerModal(null);
+                    executePushToVk(pendingOpts, `inst:${inst.instanceId}`, vkStatus);
+                  }}
+                >
+                  推送到此窗口
+                </Button>
+                <Tooltip title="推送到此窗口，并将工具栏下拉框锁定为该窗口（后续不再每次弹窗）">
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      const pendingOpts = vkTargetPickerModal?.opts;
+                      const val = `inst:${inst.instanceId}`;
+                      handleChangeVkTarget(val);
+                      setVkTargetPickerModal(null);
+                      executePushToVk(pendingOpts, val, vkStatus);
+                    }}
+                  >
+                    设为默认并推送
+                  </Button>
+                </Tooltip>
+              </Space>
+            </div>
+          ))}
+          <div
+            style={{
+              marginTop: 4,
+              paddingTop: 10,
+              borderTop: '1px dashed #e2e8f0',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <Space size={6}>
+              <Button
+                size="small"
+                onClick={() => {
+                  const pendingOpts = vkTargetPickerModal?.opts;
+                  setVkTargetPickerModal(null);
+                  executePushToVk(pendingOpts, 'mode:dev', vkStatus);
+                }}
+              >
+                🛠️ 仅推开发版
+              </Button>
+              <Button
+                size="small"
+                onClick={() => {
+                  const pendingOpts = vkTargetPickerModal?.opts;
+                  setVkTargetPickerModal(null);
+                  executePushToVk(pendingOpts, 'mode:packaged', vkStatus);
+                }}
+              >
+                📦 仅推打包版
+              </Button>
+              <Button
+                size="small"
+                onClick={() => {
+                  const pendingOpts = vkTargetPickerModal?.opts;
+                  setVkTargetPickerModal(null);
+                  executePushToVk(pendingOpts, 'all', vkStatus);
+                }}
+              >
+                📡 同时广播给全部已开 VK
+              </Button>
+            </Space>
+            <Button size="small" onClick={() => setVkTargetPickerModal(null)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
     </ConfigProvider>
   );

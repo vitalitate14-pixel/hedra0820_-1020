@@ -87,6 +87,17 @@ if args.count > 2 && args[1] == "activate-app" {
         emit(["error": "这个浏览器已关闭，请刷新列表。"]); exit(0)
     }
     app.unhide()
+    if AXIsProcessTrusted() {
+        let el = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(el, 0.4)
+        if let wins = attr(el, kAXWindowsAttribute) as? [AXUIElement] {
+            for w in wins {
+                if (attr(w, kAXMinimizedAttribute) as? Bool) == true {
+                    AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+            }
+        }
+    }
     let activated = app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
     RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
     emit(activated ? ["ok": true] : ["error": "浏览器未能激活，请稍后重试。"])
@@ -119,25 +130,67 @@ var target: (NSRunningApplication, AXUIElement)?
 var closing = [(String, AXUIElement)]()
 for app in NSWorkspace.shared.runningApplications.filter(browser) {
     let element = AXUIElementCreateApplication(app.processIdentifier)
-    AXUIElementSetMessagingTimeout(element, 0.3)
+    AXUIElementSetMessagingTimeout(element, 0.75)
     let windows = attr(element, kAXWindowsAttribute) as? [AXUIElement] ?? []
     let focused = attr(element, kAXFocusedWindowAttribute)
     var used = Set<Int>()
+    var addedForApp = 0
     let icon = appIcon(app)
     for window in windows {
-        guard (attr(window, kAXSubroleAttribute) as? String) == kAXStandardWindowSubrole, let bounds = rect(window) else { continue }
+        let subrole = attr(window, kAXSubroleAttribute) as? String
+        let isMinimized = (attr(window, kAXMinimizedAttribute) as? Bool) == true
+        guard subrole == kAXStandardWindowSubrole else { continue }
         let title = attr(window, kAXTitleAttribute) as? String ?? ""
-        let candidates = cgWindows.filter { info in
-            guard (info[kCGWindowOwnerPID as String] as? Int) == Int(app.processIdentifier), (info[kCGWindowLayer as String] as? Int) == 0, let id = info[kCGWindowNumber as String] as? Int, !used.contains(id), let dictionary = info[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: dictionary) else { return false }
-            return abs(r.minX - bounds.minX) < 3 && abs(r.minY - bounds.minY) < 3 && abs(r.width - bounds.width) < 3 && abs(r.height - bounds.height) < 3
+        if let bounds = rect(window) {
+            let candidates = cgWindows.filter { info in
+                guard (info[kCGWindowOwnerPID as String] as? Int) == Int(app.processIdentifier), (info[kCGWindowLayer as String] as? Int) == 0, let id = info[kCGWindowNumber as String] as? Int, !used.contains(id), let dictionary = info[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: dictionary) else { return false }
+                return abs(r.minX - bounds.minX) < 6 && abs(r.minY - bounds.minY) < 6 && abs(r.width - bounds.width) < 6 && abs(r.height - bounds.height) < 6
+            }
+            let match = candidates.first(where: { ($0[kCGWindowName as String] as? String) == title }) ?? candidates.first
+            if let info = match, let id = info[kCGWindowNumber as String] as? Int {
+                used.insert(id)
+                let key = "\(app.processIdentifier):\(id)"
+                rows.append(["id": key, "pid": Int(app.processIdentifier), "windowId": id, "name": app.localizedName ?? "浏览器", "title": title, "icon": icon, "active": front == app.processIdentifier && focused.map { CFEqual($0, window) } == true])
+                addedForApp += 1
+                if args.count > 2 && args[1] == "close" && args.dropFirst(2).contains(key) { closing.append((key, window)) }
+                if args.count > 2 && args[1] == "activate" && args[2] == key { target = (app, window) }
+                continue
+            }
         }
-        let match = candidates.first(where: { ($0[kCGWindowName as String] as? String) == title }) ?? candidates.first
-        guard let info = match, let id = info[kCGWindowNumber as String] as? Int else { continue }
-        used.insert(id)
-        let key = "\(app.processIdentifier):\(id)"
-        rows.append(["id": key, "pid": Int(app.processIdentifier), "windowId": id, "name": app.localizedName ?? "浏览器", "title": title, "icon": icon, "active": front == app.processIdentifier && focused.map { CFEqual($0, window) } == true])
-        if args.count > 2 && args[1] == "close" && args.dropFirst(2).contains(key) { closing.append((key, window)) }
-        if args.count > 2 && args[1] == "activate" && args[2] == key { target = (app, window) }
+        // 最小化到程序坞或跨桌面空间的浏览器窗口，保留在 Mini 悬浮窗列表中避免图标莫名消失
+        if isMinimized && (args.count < 2 || args[1] == "list") {
+            let key = "\(app.processIdentifier):0"
+            rows.append(["id": key, "pid": Int(app.processIdentifier), "windowId": 0, "name": app.localizedName ?? "浏览器", "title": title, "icon": icon, "active": false])
+            addedForApp += 1
+        }
+    }
+    // 兜底保护：若 Chrome 页面正卡在加载/弹窗导致 AX 主线程超时（0.75s 未响应），直接回退读取 WindowServer 的 CGWindow 列表，绝不让还开着的浏览器从 Mini 窗消失
+    if addedForApp == 0 && (args.count < 2 || args[1] == "list") {
+        let pidInt = Int(app.processIdentifier)
+        let appCgWindows = cgWindows.compactMap { info -> (Int, CGRect, String, Bool)? in
+            guard (info[kCGWindowOwnerPID as String] as? Int) == pidInt,
+                  (info[kCGWindowLayer as String] as? Int) == 0,
+                  let id = info[kCGWindowNumber as String] as? Int,
+                  !used.contains(id),
+                  let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary),
+                  bounds.width > 150, bounds.height > 120 else { return nil }
+            let cgTitle = info[kCGWindowName as String] as? String ?? ""
+            let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) == true
+            return (id, bounds, cgTitle, onScreen)
+        }
+        let hasMainBrowserWin = appCgWindows.contains { $0.1.width >= 520 && $0.1.height >= 360 }
+        var foundFrontForApp = false
+        for (id, bounds, cgTitle, onScreen) in appCgWindows {
+            // 若该进程已有正常尺寸的浏览器主窗口，跳过无标题的 448×392 同步子框或 320×154 权限气泡
+            if hasMainBrowserWin && (bounds.width < 520 || bounds.height < 360) && (cgTitle.isEmpty || cgTitle.contains("想要")) {
+                continue
+            }
+            used.insert(id)
+            let active = !foundFrontForApp && front == app.processIdentifier && onScreen
+            if active { foundFrontForApp = true }
+            rows.append(["id": "\(app.processIdentifier):\(id)", "pid": pidInt, "windowId": id, "name": app.localizedName ?? "浏览器", "title": cgTitle, "icon": icon, "active": active])
+        }
     }
 }
 if args.count > 1 && args[1] == "close" {

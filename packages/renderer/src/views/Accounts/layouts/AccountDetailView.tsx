@@ -31,7 +31,7 @@ interface AccountDetailViewProps {
     onCopy: (text: string, label: string) => void;
     onOpenBrowser: (ids: React.Key[]) => void;
     onCloseBrowser: (ids: React.Key[]) => void;
-    onRun: (type: string) => void;
+    onRun: (type: string, ids?: number[]) => void;
     onDelete: () => void;
     onBatchTag: () => void;
     onSaveNote: (id: React.Key, note: string) => void;
@@ -80,6 +80,8 @@ interface AccountDetailViewProps {
     historyLoading?: Record<string, boolean>;
     onShowHistory?: (email: string) => void;
     onVisibleAccountsChange?: (rows: any[]) => void;
+    onOpenMuseInvites?: () => void;
+    museAutoCloseControl?: React.ReactNode;
 }
 
 const ListRow = React.memo(({
@@ -173,6 +175,8 @@ export default function AccountDetailView({
     activePresetId, onActivePresetIdChange, presetLinks, setPresetModalOpen,
     extensionMap, extensionsCollapsed, extensionLoading, historyLoading, onShowHistory,
     onVisibleAccountsChange,
+    onOpenMuseInvites,
+    museAutoCloseControl,
 }: AccountDetailViewProps) {
     const [sidebarGroup, setSidebarGroup] = useState(() => {
         try { return localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部'; } catch { return '全部'; }
@@ -288,6 +292,18 @@ export default function AccountDetailView({
                                     value={searchText} onChange={e => onSearchTextChange(e.target.value)}
                                     onPressEnter={e => onSearch(e.currentTarget.value)} />
                             </Space.Compact>
+                            {onOpenMuseInvites && (
+                                <Tooltip title="随时查看、复制、导出已收集的 Muse 邀约码及管理待兑现邀请码池">
+                                    <Button
+                                        size="small"
+                                        icon={<Icon icon="mdi:ticket-percent-outline" width={14} />}
+                                        onClick={onOpenMuseInvites}
+                                    >
+                                        邀约码库
+                                    </Button>
+                                </Tooltip>
+                            )}
+                            {museAutoCloseControl}
                             <div className="nv-account-switch-wrap">
                                 <span className="nv-account-switch-label">账号源</span>
                                 <div className="nv-account-switch">
@@ -478,7 +494,7 @@ export default function AccountDetailView({
                         onCopy={onCopy} onSaveNote={onSaveNote}
                         onEditTags={onEditTags}
                         onOpenBrowser={id => onOpenBrowser([id])} onCloseBrowser={id => onCloseBrowser([id])}
-                        onRun={(id, type) => onRun(type)}
+                        onRun={(id, type) => onRun(type, [Number(id)])}
                         runConfig={runConfig} runOrder={runOrder} runFlag={runFlag}
                         onSaveBadges={onSaveBadges}
                         onSaveThumbnails={onSaveThumbnails}

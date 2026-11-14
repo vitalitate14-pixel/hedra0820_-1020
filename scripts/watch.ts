@@ -36,16 +36,30 @@ async function main() {
       plugins: [
         {
           name: 'reload-app-on-main-package-change',
-          writeBundle() {
-            /** Kill electron if process already exist */
+          async writeBundle() {
+            /** Kill electron if process already exist and wait for it to release locks/ports */
             if (electronApp !== null) {
-              electronApp.removeListener('exit', process.exit);
-              electronApp.kill('SIGINT');
+              const oldApp = electronApp;
               electronApp = null;
+              oldApp.removeListener('exit', process.exit);
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(() => {
+                  try { oldApp.kill('SIGKILL'); } catch {}
+                  resolve();
+                }, 800);
+                oldApp.once('exit', () => {
+                  clearTimeout(timer);
+                  resolve();
+                });
+                try { oldApp.kill('SIGTERM'); } catch {
+                  clearTimeout(timer);
+                  resolve();
+                }
+              });
             }
 
-            /** Spawn new electron process */
-            electronApp = spawn(String(electronPath), ['--inspect', '.'], {
+            /** Spawn new electron process (--inspect=0 avoids 9229 port collision) */
+            electronApp = spawn(String(electronPath), ['--inspect=0', '.'], {
               stdio: 'inherit',
             });
 

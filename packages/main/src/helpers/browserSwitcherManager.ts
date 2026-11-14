@@ -1,22 +1,23 @@
 import { app, BrowserWindow, ipcMain, screen, shell, Menu, clipboard } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
+import totp from 'totp-generator';
 import { lowDb } from '../lowdb';
 import { db } from '../db/DBServer';
 import { getAccountMeta, setAccountMeta } from './metaStore';
 import { sanitizeForFolder } from './bookmarksTemplate';
-import { emailToPidMap } from './chromeOperator';
+import { emailToPidMap, isPidAlive } from './chromeOperator';
 import { IPC } from '../IPC';
 import { scopedBrowserWindowList, closeDedicatedHedraBrowsers } from './browserWindowOwnership';
 import { runBrowserWindowNative } from './browserWindowNative';
-import { pullPreviews, sendPreviewInput, releasePreviewRequester, requestScreenCapturePermission, screenCaptureStatus, type PreviewInput, type PreviewRequest } from './screencastHub';
+import { pullPreviews, sendPreviewInput, releasePreviewRequester, requestScreenCapturePermission, screenCaptureStatus, currentBrowserUrl, type PreviewInput, type PreviewRequest } from './screencastHub';
 
 type Orientation = 'horizontal' | 'vertical';
 type Rect = { x: number; y: number; width: number; height: number };
 export type PreviewQuality = 'low' | 'std' | 'high';
 export type PreviewPrefs = { enabled: boolean; width: number; quality: PreviewQuality; hoverOnly: boolean };
 type DockPlacement = { x?: number; y?: number; orientation?: Orientation; preview?: Partial<PreviewPrefs> };
-type MiniSettings = { split: { enabled: boolean; groups: string[] }; systemCapture: boolean; docks: Record<string, DockPlacement> };
+type MiniSettings = { autoOpen: boolean; split: { enabled: boolean; groups: string[] }; systemCapture: boolean; addGroup: boolean; showCopyButtons: boolean; wrapColumns: boolean; docks: Record<string, DockPlacement> };
 
 /** 主 mini（原来的悬浮栏）。开启分组拆分后，它显示“未拆分出去”的窗口。 */
 const MAIN = 'main';
@@ -67,8 +68,12 @@ function realGroups(): string[] {
 function readSettings(): MiniSettings {
     const raw = (lowDb.get('miniDock').value() as any) || {};
     return {
+        autoOpen: typeof raw.autoOpen === 'boolean' ? raw.autoOpen : false,
         split: { enabled: Boolean(raw.split?.enabled), groups: Array.isArray(raw.split?.groups) ? raw.split.groups.filter(item => typeof item === 'string') : [] },
         systemCapture: Boolean(raw.systemCapture),
+        addGroup: Boolean(raw.addGroup),
+        showCopyButtons: typeof raw.showCopyButtons === 'boolean' ? raw.showCopyButtons : true,
+        wrapColumns: Boolean(raw.wrapColumns),
         docks: raw.docks && typeof raw.docks === 'object' ? raw.docks : {},
     };
 }
@@ -211,7 +216,7 @@ function createDock(key: string, fallback?: { x: number; y: number }) {
     const group = groupOfKey(key);
     const window = new BrowserWindow({
         width: orientation === 'vertical' ? 96 : 240, height: orientation === 'vertical' ? 320 : 146, x: position.x, y: position.y,
-        minWidth: 88, minHeight: 120, resizable: false, modal: false, focusable: false, skipTaskbar: true, acceptFirstMouse: true, type: process.platform === 'darwin' ? 'panel' : undefined, hasShadow: false, frame: false, transparent: true, alwaysOnTop: true, fullscreenable: false, maximizable: false,
+        minWidth: 88, minHeight: 120, resizable: false, modal: false, focusable: false, skipTaskbar: process.platform !== 'darwin', acceptFirstMouse: true, type: process.platform === 'darwin' ? 'panel' : undefined, hasShadow: false, frame: false, transparent: true, alwaysOnTop: true, fullscreenable: false, maximizable: false,
         title: group ? `浏览器悬浮工具 · ${group}` : '浏览器悬浮工具', show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(app.getAppPath(), 'packages/preload/dist/index.cjs'), sandbox: false }
     });
     const dock = new Dock(key, window);
@@ -220,25 +225,68 @@ function createDock(key: string, fallback?: { x: number; y: number }) {
     window.setAlwaysOnTop(true, 'floating');
     window.setIgnoreMouseEvents(true, { forward: true });
     dock.mouseTimer = setInterval(() => updateMousePassthrough(dock), 50);
-    window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
     loadRenderer(window, { browsers: '1', dock: key });
-    window.once('ready-to-show', () => { if (!window.isDestroyed()) window.showInactive(); });
+    window.once('ready-to-show', () => {
+        if (!window.isDestroyed()) {
+            window.showInactive();
+            if (key === MAIN) broadcastSwitcherState();
+        }
+    });
     window.on('closed', () => {
         clearInterval(dock.mouseTimer); clearTimeout(dock.saveTimer); dock.interactiveBounds = [];
         releasePreviewRequester(`${dock.contentsId}:dock`);
         if (docks.get(key) === dock) docks.delete(key);
         // 关闭主 mini 时，分组 mini 一起关闭
-        if (key === MAIN) for (const other of [...docks.values()]) if (other.alive()) other.window.close();
+        if (key === MAIN) {
+            for (const other of [...docks.values()]) if (other.alive()) other.window.close();
+            broadcastSwitcherState();
+        }
     });
     window.on('move', () => { clearTimeout(dock.saveTimer); dock.saveTimer = setTimeout(() => savePlacement(dock), 300); });
     return dock;
 }
+export function isBrowserSwitcherOpen(): boolean {
+    const main = docks.get(MAIN);
+    return Boolean(main && main.alive() && main.window.isVisible());
+}
+function broadcastSwitcherState() {
+    try {
+        IPC.send('miniSwitcherStateChange', { open: isBrowserSwitcherOpen(), autoOpen: readSettings().autoOpen });
+    } catch { }
+}
 export function openBrowserSwitcher() {
     dismissed.clear();
     const main = docks.get(MAIN);
-    if (main?.alive()) { main.window.showInactive(); void syncGroupDocks(true); return; }
+    if (main?.alive()) {
+        main.window.showInactive();
+        broadcastSwitcherState();
+        void syncGroupDocks(true);
+        return;
+    }
     createDock(MAIN);
+    broadcastSwitcherState();
     void syncGroupDocks(true);
+}
+/** 自动打开入口（仅当用户在设置中主动开启「自动弹出 Mini 窗」时才打开，默认不打开） */
+export function autoOpenBrowserSwitcher() {
+    if (!readSettings().autoOpen) return;
+    openBrowserSwitcher();
+}
+export function closeBrowserSwitcherAll() {
+    for (const dock of [...docks.values()]) {
+        if (dock.alive()) dock.window.close();
+    }
+    docks.clear();
+    broadcastSwitcherState();
+}
+export function toggleBrowserSwitcher() {
+    if (isBrowserSwitcherOpen()) {
+        closeBrowserSwitcherAll();
+        return { open: false, autoOpen: readSettings().autoOpen };
+    }
+    openBrowserSwitcher();
+    return { open: true, autoOpen: readSettings().autoOpen };
 }
 
 let syncing: Promise<void> | undefined;
@@ -305,7 +353,26 @@ async function activateRow(id: string) {
     return runBrowserWindowNative(['activate', id]);
 }
 
-ipcMain.handle('browsers:open', openBrowserSwitcher);
+ipcMain.handle('browsers:open', () => {
+    openBrowserSwitcher();
+    return { open: true, autoOpen: readSettings().autoOpen };
+});
+ipcMain.handle('browsers:close-all', () => {
+    closeBrowserSwitcherAll();
+    return { open: false, autoOpen: readSettings().autoOpen };
+});
+ipcMain.handle('browsers:toggle', () => toggleBrowserSwitcher());
+ipcMain.handle('browsers:status', () => ({
+    open: isBrowserSwitcherOpen(),
+    autoOpen: readSettings().autoOpen,
+}));
+ipcMain.handle('browsers:set-auto-open', (_event, enabled: boolean) => {
+    const settings = readSettings();
+    settings.autoOpen = Boolean(enabled);
+    writeSettings(settings);
+    broadcastSwitcherState();
+    return { open: isBrowserSwitcherOpen(), autoOpen: settings.autoOpen };
+});
 ipcMain.handle('browsers:list', async event => {
     const dock = dockOf(event);
     if (!dock) return { error: '请从浏览器悬浮工具读取窗口。' };
@@ -360,9 +427,41 @@ ipcMain.handle('browsers:get-layout', event => {
         preview: previewPrefs(dock.key),
         split: settings.split,
         systemCapture: settings.systemCapture,
+        showCopyButtons: settings.showCopyButtons,
+        wrapColumns: settings.wrapColumns,
         screenPermission: screenCaptureStatus(),
         groups: realGroups(),
     };
+});
+ipcMain.handle('browsers:set-copy-buttons', (event, enabled) => {
+    if (!owns(event) || typeof enabled !== 'boolean') return null;
+    const settings = readSettings();
+    settings.showCopyButtons = enabled;
+    writeSettings(settings);
+    return enabled;
+});
+ipcMain.handle('browsers:set-wrap-columns', (event, enabled) => {
+    if (!owns(event) || typeof enabled !== 'boolean') return null;
+    const settings = readSettings();
+    settings.wrapColumns = enabled;
+    writeSettings(settings);
+    return enabled;
+});
+ipcMain.handle('browsers:copy-account-field', async (event, id, field) => {
+    if (!owns(event) || typeof id !== 'string' || !/^\d+:\d+$/.test(id) || !['email', 'password', 'totp'].includes(field)) return { error: '复制参数无效。' };
+    const current = await refreshList();
+    if (current.error) return { error: current.error };
+    const row = (current.windows || []).find(item => item.id === id);
+    if (!row?.dedicatedProcess) return { error: '该窗口没有可复制的账号信息。' };
+    const found = accountForRow(await db.Account.getAllAccounts(), row);
+    if (!found.account) return { error: found.ambiguous ? '账号匹配不唯一，请先处理重复账号。' : '找不到此窗口对应的账号。' };
+    const account = found.account;
+    try {
+        const value = field === 'email' ? account.email : field === 'password' ? account.password : account.twoFactorCode ? totp(account.twoFactorCode.replaceAll(' ', '')) : '';
+        if (!value) return { error: field === 'password' ? '该账号未填写密码。' : field === 'totp' ? '该账号未填写二步验证密钥。' : '该账号未填写邮箱。' };
+        clipboard.writeText(value);
+        return { ok: true };
+    } catch { return { error: '二步验证密钥无效，无法生成验证码。' }; }
 });
 ipcMain.handle('browsers:set-preview', (event, patch) => {
     const dock = dockOf(event);
@@ -407,21 +506,26 @@ ipcMain.handle('browsers:resize', (event, layout) => {
     const ph = Math.round(pw * 0.625);
     let width: number, height: number;
     if (!vertical) {
-        const tile = mode === 'inline' ? pw + 10 : 62;
-        const maxWidth = mode === 'off' ? 520 : area.width - 24;
-        // 画面模式下拖动柄、控制按钮和内边距约占 110px
-        width = Math.min(area.width - 24, maxWidth, Math.max(layout.expanded ? 380 : 240, count * (tile + 6) + (mode === 'inline' ? 110 : 76)));
-        const extra = mode === 'inline' ? ph + 26 : mode === 'hover' ? ph + 44 : 0;
+        const tile = mode === 'inline' ? pw + 10 : layout.showCopyButtons ? 120 : 62;
+        const maxWidth = mode === 'off' ? 540 : area.width - 24;
+        // 画面模式下拖动柄、控制按钮和内边距约占 124px
+        width = Math.min(area.width - 24, maxWidth, Math.max(layout.expanded ? 380 : 256, count * (tile + 6) + (mode === 'inline' ? 124 : 92)));
+        const extra = (mode === 'inline' ? ph + 26 : mode === 'hover' ? ph + 44 : 0) + (layout.showCopyButtons ? 24 : 0);
         // 面板里新增了画面与分组设置，展开高度比原来（360）略高
         height = Math.min(area.height, (layout.expanded ? 440 : 146) + extra);
     } else {
-        const tileHeight = mode === 'inline' ? Math.max(66, ph + 12) : 66;
-        const extra = mode === 'inline' ? pw + 12 : mode === 'hover' ? pw + 24 : 0;
-        width = Math.min(area.width - 24, (layout.expanded ? 460 : 96) + extra);
+        const tileHeight = mode === 'inline' ? Math.max(66, ph + 12) : layout.showCopyButtons ? 90 : 66;
+        const extra = (mode === 'inline' ? pw + 12 : mode === 'hover' ? pw + 24 : 0) + (layout.showCopyButtons ? 58 : 0);
         height = Math.min(area.height - 24, Math.max(320, count * (tileHeight + 6) + 140, layout.expanded ? 420 : 0));
+        if (layout.wrapColumns) {
+            const rowsPerColumn = Math.max(1, Math.floor((height - 180) / (tileHeight + 6)));
+            const columns = Math.max(1, Math.ceil(count / rowsPerColumn));
+            const columnWidth = mode === 'inline' ? pw + (layout.showCopyButtons ? 115 : 60) : layout.showCopyButtons ? 126 : 68;
+            width = Math.min(area.width - 24, columns * columnWidth + 24 + (layout.expanded ? 380 : 0) + (mode === 'hover' ? pw + 24 : 0));
+        } else width = Math.min(area.width - 24, (layout.expanded ? 460 : 96) + extra);
     }
     // 竖向开启画面时保持右边缘不动（图标栏贴右侧），其余情况与原来一样居中伸缩
-    const anchorX = vertical && mode !== 'off' ? bounds.x + bounds.width - width : bounds.x + Math.round((bounds.width - width) / 2);
+    const anchorX = vertical && layout.wrapColumns ? bounds.x : vertical && mode !== 'off' ? bounds.x + bounds.width - width : bounds.x + Math.round((bounds.width - width) / 2);
     const x = Math.max(area.x + 12, Math.min(anchorX, area.x + area.width - width - 12));
     const y = Math.max(area.y, Math.min(bounds.y + bounds.height - height, area.y + area.height - height));
     if (bounds.width !== width || bounds.height !== height || bounds.x !== x || bounds.y !== y) window.setBounds({ width, height, x, y });
@@ -441,6 +545,37 @@ ipcMain.handle('browsers:close-windows', async (event, ids) => {
     if (!remaining.length) return { ok: true, requested, failed: [] };
     const result = await runBrowserWindowNative(['close', ...remaining]);
     return { ...result, requested: [...requested, ...(result.requested || [])] };
+});
+
+ipcMain.handle('browsers:restart-one', async (event, id) => {
+    if (!owns(event) || typeof id !== 'string' || !/^\d+:\d+$/.test(id)) return { error: '窗口参数无效。' };
+    const current = await refreshList();
+    if (current.error) return { error: current.error };
+    const row = (current.windows || []).find(item => item.id === id);
+    if (!row) return { error: '窗口已关闭，请重新选择。' };
+    const account = row.dedicatedProcess ? accountForRow(await db.Account.getAllAccounts(), row).account : undefined;
+    const systemDir = !row.dedicatedProcess ? /^系统 Chrome · (.+)$/.exec(row.name || '')?.[1] : undefined;
+    if (!account && !systemDir) return { error: '无法确认此窗口对应的账号，未执行重启。' };
+    // 系统 Chrome 的多个窗口可能共用进程，无法仅凭调试端口确定对应窗口的标签页。
+    if (!account) return { error: '系统 Chrome 暂时无法准确读取此窗口的网址，未执行重启。' };
+    const url = await currentBrowserUrl(row.pid);
+    if (!url) return { error: '无法读取当前网页地址，未执行重启。请确认浏览器调试连接可用后重试。' };
+    try {
+        const closedPids = await closeDedicatedHedraBrowsers([row.pid]);
+        if (!closedPids.includes(row.pid)) return { error: '浏览器关闭失败，未重新打开。' };
+        let closed = false;
+        for (let attempt = 0; attempt < 30; attempt++) {
+            if (!isPidAlive(row.pid)) { closed = true; break; }
+            await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        if (!closed) return { error: '浏览器尚未关闭，未重新打开，请稍后重试。' };
+        const { taskManager } = await import('../modules/taskManager');
+        const opened = await taskManager.openBrowsersByIds([account.id], { [account.id]: url });
+        if (!opened?.[account.id]) return { error: '浏览器已关闭，但重新打开失败，请从账号列表手动打开。' };
+        return { ok: true };
+    } catch (error: any) {
+        return { error: `重启浏览器失败：${error?.message || String(error)}` };
+    }
 });
 
 // ---------------- 浏览器画面 ----------------
@@ -627,7 +762,7 @@ ipcMain.handle('browsers:context-menu', async (event, state) => {
     const preview = previewPrefs(dock.key);
     const settings = readSettings();
     return new Promise(resolve => {
-        const action = (name: string, group?: string) => () => resolve({ action: name, group });
+        const action = (name: string, group?: string) => () => resolve({ action: name, group, addGroup: settings.addGroup });
         // 画面 / 拆分设置直接在主进程保存，再通知悬浮栏重新读取
         const applyPreview = (patch: Partial<PreviewPrefs>) => () => { setPreviewPrefs(dock.key, patch); resolve({ action: 'reload-layout' }); };
         const applySplit = (patch: Partial<MiniSettings['split']>) => () => {
@@ -648,12 +783,14 @@ ipcMain.handle('browsers:context-menu', async (event, state) => {
                 { type: 'separator' as const },
             ] : []),
             // 忙碌状态在点击时由悬浮栏判断，避免菜单按右键瞬间的旧状态整体变灰。
-            ...quickGroups.map(group => ({ label: `移到「${group}」`, enabled: rowId ? accountFound : state.selectedCount > 0, click: action(rowId ? 'group-one' : 'group', group) })),
+            { label: '添加分组（保留原分组）', type: 'checkbox', checked: settings.addGroup, click: () => { const next = readSettings(); next.addGroup = !next.addGroup; writeSettings(next); resolve(null); } },
+            ...quickGroups.map(group => ({ label: `${settings.addGroup ? '添加到' : '移到'}「${group}」`, enabled: rowId ? accountFound : state.selectedCount > 0, click: action(rowId ? 'group-one' : 'group', group) })),
             ...(quickGroups.length ? [{ type: 'separator' as const }] : []),
-            { label: '分组（当前账号，移动到新组）', enabled: Boolean(rowId) && accountFound, submenu: groupItems('group-one') },
+            { label: `分组（当前账号，${settings.addGroup ? '添加到新组' : '移动到新组'}）`, enabled: Boolean(rowId) && accountFound, submenu: groupItems('group-one') },
             { label: '在大预览中操作…', enabled: Boolean(rowId), click: () => { if (rowData) openPreviewViewer(rowData); resolve(null); } },
             { label: state.checked ? '取消选择当前窗口' : '选择当前窗口', enabled: Boolean(rowId), click: action('select-one') },
             { label: state.marked ? '取消完成标记' : '标记完成', enabled: Boolean(rowId), click: action('mark') },
+            { label: '重启当前账号（关闭后重新打开）', enabled: Boolean(rowId) && accountFound, click: action('restart-one') },
             { label: '关闭此窗口', enabled: Boolean(rowId), click: action('close-one') },
             { label: '关闭已完成', enabled: state.completedCount > 0, click: action('close-completed') },
             { label: '关闭所选', enabled: state.selectedCount > 0, click: action('close-selected') },
@@ -661,9 +798,11 @@ ipcMain.handle('browsers:context-menu', async (event, state) => {
             { label: '全选', click: action('select-all') },
             { label: '清空选择', click: action('clear-selection') },
             { label: '清空完成标记', click: action('clear-marks') },
-            { label: '分组（所选账号，移动到新组）', enabled: state.selectedCount > 0, submenu: groupItems('group') },
+            { label: `分组（所选账号，${settings.addGroup ? '添加到新组' : '移动到新组'}）`, enabled: state.selectedCount > 0, submenu: groupItems('group') },
             { type: 'separator' },
             { label: '显示浏览器画面', type: 'checkbox', checked: preview.enabled, click: applyPreview({ enabled: !preview.enabled }) },
+            { label: '显示账号信息快捷复制按钮', type: 'checkbox', checked: settings.showCopyButtons, click: () => { const next = readSettings(); next.showCopyButtons = !next.showCopyButtons; writeSettings(next); resolve({ action: 'reload-layout' }); } },
+            { label: '竖向放不下时自动向右换列', type: 'checkbox', checked: settings.wrapColumns, click: () => { const next = readSettings(); next.wrapColumns = !next.wrapColumns; writeSettings(next); resolve({ action: 'reload-layout' }); } },
             { label: '画面大小', submenu: sizes.map(([label, width]) => ({ label: `${label}（${width}px）`, type: 'radio' as const, checked: preview.width === width, click: applyPreview({ width, enabled: true }) })) },
             { label: '清晰度', submenu: qualities.map(([label, quality]) => ({ label, type: 'radio' as const, checked: preview.quality === quality, click: applyPreview({ quality, enabled: true }) })) },
             { label: '仅悬停时显示画面', type: 'checkbox', checked: preview.hoverOnly, click: applyPreview({ hoverOnly: !preview.hoverOnly }) },
@@ -679,12 +818,26 @@ ipcMain.handle('browsers:context-menu', async (event, state) => {
             { type: 'separator' },
             { label: '横向显示', type: 'radio', checked: dock.orientation === 'horizontal', click: action('horizontal') },
             { label: '竖向显示', type: 'radio', checked: dock.orientation === 'vertical', click: action('vertical') },
+            {
+                label: '打开浏览器时自动弹出 Mini 窗',
+                type: 'checkbox',
+                checked: settings.autoOpen,
+                click: () => {
+                    const next = readSettings();
+                    next.autoOpen = !next.autoOpen;
+                    writeSettings(next);
+                    broadcastSwitcherState();
+                    resolve({ action: 'reload-layout' });
+                },
+            },
+            { type: 'separator' },
+            { label: dock.group ? '✕ 隐藏此分组 Mini 窗' : '✕ 关闭 Mini 悬浮窗', click: action('close-dock') },
         ]);
         menu.popup({ window: dock.window, callback: () => resolve(null) });
     });
 });
 
-ipcMain.handle('browsers:add-group', async (event, ids, group) => {
+ipcMain.handle('browsers:add-group', async (event, ids, group, addGroup = false) => {
     if (!owns(event) || !Array.isArray(ids) || !ids.length || ids.length > 500 || typeof group !== 'string') return { error: '请选择窗口和分组。' };
     const groups = realGroups();
     if (!groups.includes(group)) return { error: '该分组已不存在，请重新选择。' };
@@ -711,14 +864,14 @@ ipcMain.handle('browsers:add-group', async (event, ids, group) => {
             if (keys.has(String(target.id))) continue;
             keys.add(String(target.id));
             const meta = getAccountMeta([target.id])[target.id];
-            setAccountMeta(target.id, { tags: [...new Set([...meta.tags.filter(tag => !groups.includes(tag)), group])] });
+            setAccountMeta(target.id, { tags: [...new Set([...(addGroup === true ? meta.tags : meta.tags.filter(tag => !groups.includes(tag))), group])] });
             IPC.send('accountMetaChange', target.id);
         } else {
             const key = `sys:${target.systemDir}`;
             if (keys.has(key)) continue;
             keys.add(key);
             const meta = lowDb.get(`accountMeta.${key}`).value() as any || { tags: [], note: '' };
-            lowDb.set(`accountMeta.${key}`, { ...meta, tags: [...new Set([...(meta.tags || []).filter(tag => !groups.includes(tag)), group])] }).write();
+            lowDb.set(`accountMeta.${key}`, { ...meta, tags: [...new Set([...(addGroup === true ? (meta.tags || []) : (meta.tags || []).filter(tag => !groups.includes(tag))), group])] }).write();
         }
     }
     const recent = lowDb.get('miniRecentGroups').value();

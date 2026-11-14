@@ -9,6 +9,14 @@ import { loginWithFlow } from './LoginWithFlow';
 import { loginWithHeygen } from './LoginWithHeygen';
 import { loginWithDreamina } from './LoginWithDreamina';
 import { loginWithHailuo } from './LoginWithHailuo';
+import {
+  loginWithMuse,
+  loginWithMuseCollect,
+  loginWithMuseConnect,
+  loginWithMuseInvite,
+  type MuseBrowserSession,
+  type MuseRunOptions,
+} from './LoginWithMuse';
 import { killChromeBrowserByWindowname } from '@main/helpers/browserKillHelper';
 import { bringToFront } from '@main/helpers/bringToFrontHelper';
 import { IPC } from '@main/IPC';
@@ -32,6 +40,29 @@ function markAccountDeletedInNote(accountId: number, message: string) {
   }
 }
 
+export type TaskRunType =
+  | 'google'
+  | 'email'
+  | 'gmail'
+  | 'flow'
+  | 'heygen'
+  | 'dreamina'
+  | 'dreamina_G'
+  | 'hailuo_G'
+  | 'muse'
+  | 'muse_invite'
+  | 'muse_connect'
+  | 'muse_collect';
+
+function isMuseTaskType(type?: TaskRunType): boolean {
+  return (
+    type === 'muse' ||
+    type === 'muse_invite' ||
+    type === 'muse_connect' ||
+    type === 'muse_collect'
+  );
+}
+
 export class TaskManager {
   private accountMap: Map<
     Account['id'],
@@ -41,8 +72,9 @@ export class TaskManager {
       browserSession?: BrowserSession;
       // 执行顺序
       order: number;
-      type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen' | 'dreamina' | 'dreamina_G' | 'hailuo_G';
+      type: TaskRunType;
       targetUrl?: string;
+      runOptions?: MuseRunOptions;
     }
   > = new Map();
 
@@ -68,8 +100,9 @@ export class TaskManager {
    */
   public async run(
     ids: number[],
-    type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen' | 'dreamina' | 'dreamina_G' | 'hailuo_G',
+    type: TaskRunType,
     targetUrl?: string,
+    runOptions?: MuseRunOptions,
   ) {
     try {
       const accounts = await db.Account.getAccountsByIds(ids);
@@ -88,11 +121,16 @@ export class TaskManager {
         this.lastSyncedStatuses.set(account.id, AccountStatusEnum.WAITING),
       );
 
-      // 如果 accounts 存在就关闭下
+      const isMuseTask = isMuseTaskType(type);
+
+      // 如果 accounts 存在就清理旧会话（Muse 任务仅断开自动化连接，不关闭已打开的浏览器窗口）
       for (const account of accounts) {
         const accountInfo = this.accountMap.get(account.id);
         if (accountInfo) {
-          await this.disposeAccount(account.id);
+          await this.disposeAccount(
+            account.id,
+            isMuseTask ? { killWindow: false, detachOnly: true } : undefined,
+          );
         }
 
         const getMaxOrder = Array.from(this.accountMap.values()).reduce((max, accountInfo) => {
@@ -105,6 +143,7 @@ export class TaskManager {
           order: getMaxOrder + 1,
           type,
           targetUrl,
+          runOptions,
         });
       }
 
@@ -125,7 +164,16 @@ export class TaskManager {
    * @param ids 账号ID数组
    */
   public async stopTaskByAccountIds(ids: number[]) {
-    await Promise.all(ids.map((id) => this.disposeAccount(id)));
+    await Promise.all(
+      ids.map((id) => {
+        const info = this.accountMap.get(id);
+        const isMuse = isMuseTaskType(info?.type);
+        return this.disposeAccount(
+          id,
+          isMuse ? { killWindow: false, detachOnly: true } : undefined,
+        );
+      }),
+    );
   }
 
   /**
@@ -295,7 +343,10 @@ export class TaskManager {
       return;
     }
 
-    if (!String(account.password || '').trim()) {
+    const type = accountInfo.type;
+    const isMuseTask = isMuseTaskType(type);
+
+    if (!isMuseTask && !String(account.password || '').trim()) {
       this.accountMap.set(account.id, {
         ...accountInfo,
         status: AccountStatusEnum.ERROR,
@@ -308,9 +359,9 @@ export class TaskManager {
       return;
     }
 
-    const type = accountInfo.type;
     const settings = await db.Settings.getSettings();
     const targetUrl = accountInfo.targetUrl;
+    const runOptions = accountInfo.runOptions;
 
     // 更新状态为运行中
     this.accountMap.set(account.id, {
@@ -345,13 +396,21 @@ export class TaskManager {
         loginExecutor = (acc, cb) => loginWithDreamina(acc, cb, 'google');
       } else if (type === 'hailuo_G') {
         loginExecutor = loginWithHailuo;
+      } else if (type === 'muse') {
+        loginExecutor = (acc, cb) => loginWithMuse(acc, cb, runOptions);
+      } else if (type === 'muse_invite') {
+        loginExecutor = (acc, cb) => loginWithMuseInvite(acc, cb, runOptions);
+      } else if (type === 'muse_connect') {
+        loginExecutor = (acc, cb) => loginWithMuseConnect(acc, cb, runOptions);
+      } else if (type === 'muse_collect') {
+        loginExecutor = (acc, cb) => loginWithMuseCollect(acc, cb, runOptions);
       } else {
         loginExecutor = loginWithEmail;
       }
 
       const browserSession = await loginExecutor(account, {
         targetUrl,
-        onWaitingForActions: async () => {
+        onWaitingForActions: async (reason?: string) => {
           const accountInfo = this.accountMap.get(account.id);
           if (!accountInfo) {
             return;
@@ -362,10 +421,26 @@ export class TaskManager {
           });
           await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.WAITING_FOR_ACTION,
+            ...(reason ? { logs: reason } : {}),
           });
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.WAITING_FOR_ACTION);
         },
-        onSuccess: async () => {
+        onResumed: async (logMessage?: string) => {
+          const accountInfo = this.accountMap.get(account.id);
+          if (!accountInfo) {
+            return;
+          }
+          this.accountMap.set(account.id, {
+            ...accountInfo,
+            status: AccountStatusEnum.RUNNING,
+          });
+          await db.Account.updateAccount(account.id, {
+            status: AccountStatusEnum.RUNNING,
+            ...(logMessage ? { logs: logMessage } : {}),
+          });
+          this.lastSyncedStatuses.set(account.id, AccountStatusEnum.RUNNING);
+        },
+        onSuccess: async (logMessage?: string) => {
           const accountInfo = this.accountMap.get(account.id);
           if (!accountInfo) {
             return;
@@ -377,21 +452,38 @@ export class TaskManager {
           await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.SUCCESS,
             lastVerifiedTimestamp: Date.now(),
-            ...(type === 'gmail' ? { logs: '' } : {}),
+            ...(logMessage !== undefined
+              ? { logs: logMessage }
+              : type === 'gmail'
+                ? { logs: '' }
+                : {}),
           });
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.SUCCESS);
 
-          if (settings.autoCloseBrowserOnSuccess) {
-            const delaySec = Number(settings.autoCloseBrowserOnSuccessDelaySec) === 10 ? 10 : 5;
+          // Muse 四步均可独立设置完成后是否自动关窗：注册（muse）、兑现邀请码（muse_invite）、关联连接器（muse_connect）默认保留窗口；领取邀请码（muse_collect）默认自动关窗
+          const shouldCloseAfterMuseStep =
+            (type === 'muse' && runOptions?.autoCloseAfterSignup === true) ||
+            (type === 'muse_invite' && runOptions?.autoCloseAfterRedeem === true) ||
+            (type === 'muse_connect' && runOptions?.autoCloseAfterConnect === true) ||
+            (type === 'muse_collect' && runOptions?.autoCloseAfterCollect !== false);
+
+          if ((settings.autoCloseBrowserOnSuccess && !isMuseTask) || shouldCloseAfterMuseStep) {
+            const delaySec = shouldCloseAfterMuseStep
+              ? 1.2
+              : Number(settings.autoCloseBrowserOnSuccessDelaySec) === 10
+                ? 10
+                : 5;
             await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
             const latest = this.accountMap.get(account.id);
-            if (latest?.browserSession) {
+            const museSess = latest?.browserSession as MuseBrowserSession | undefined;
+            if (latest?.browserSession && !museSess?.skippedWithoutLaunch) {
               await this.disposeAccount(account.id, {
                 keepInMap: true,
                 markStatus: {
                   status: AccountStatusEnum.SUCCESS,
                 },
               });
+              this.simpleAccountMap.delete(account.id);
             }
           }
         },
@@ -416,6 +508,11 @@ export class TaskManager {
         },
       });
 
+      // Muse 任务完成后浏览器需长期保留显示并支持手动关闭，登记到 simpleAccountMap
+      if (isMuseTask && browserSession?.process?.pid) {
+        this.registerExternalBrowser(account, browserSession.process.pid);
+      }
+
       // 更新下账号
       const accountInfo = this.accountMap.get(account.id);
       if (accountInfo) {
@@ -429,7 +526,10 @@ export class TaskManager {
     } catch (error) {
       renderLog(`账号 ${account.email} 执行失败: ${error}`, 'error');
 
-      await this.disposeAccount(account.id, { keepInMap: true });
+      await this.disposeAccount(account.id, {
+        keepInMap: true,
+        ...(isMuseTask ? { killWindow: false, detachOnly: true } : {}),
+      });
 
       const accountInfoAfterFail = this.accountMap.get(account.id);
       if (accountInfoAfterFail) {
@@ -533,6 +633,7 @@ export class TaskManager {
       keepInMap?: boolean;
       markStatus?: { status: AccountStatusEnum; logs?: string };
       killWindow?: boolean;
+      detachOnly?: boolean;
     },
   ) {
     const accountInfo = this.accountMap.get(id);
@@ -545,7 +646,11 @@ export class TaskManager {
 
     this.disposingIds.add(id);
     try {
-      await this.closeBrowserForAccount(accountInfo, options?.killWindow ?? true);
+      await this.closeBrowserForAccount(
+        accountInfo,
+        options?.killWindow ?? true,
+        options?.detachOnly ?? false,
+      );
 
       if (options?.keepInMap) {
         accountInfo.browserSession = undefined;
@@ -579,12 +684,17 @@ export class TaskManager {
       browserSession?: BrowserSession;
     },
     killWindow: boolean,
+    detachOnly = false,
   ) {
     const { browserSession, account } = accountInfo;
 
     if (browserSession) {
       try {
-        await browserSession.closeBrowser();
+        if (detachOnly && typeof (browserSession as MuseBrowserSession).detachSession === 'function') {
+          await (browserSession as MuseBrowserSession).detachSession();
+        } else {
+          await browserSession.closeBrowser();
+        }
       } catch (error) {
         renderLog(`关闭账号 ${account.email} 浏览器失败: ${error}`, 'warn');
       }
@@ -593,7 +703,7 @@ export class TaskManager {
       return;
     }
 
-    if (killWindow) {
+    if (killWindow && !detachOnly) {
       try {
         killChromeBrowserByWindowname(btoa(account.email).replace(/=/g, ''));
       } catch { }

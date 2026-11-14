@@ -239,7 +239,7 @@ interface AccountTableViewProps {
     onCopy: (text: string, label: string) => void;
     onOpenBrowser: (ids: React.Key[]) => void;
     onCloseBrowser: (ids: React.Key[]) => void;
-    onRun: (type: string) => void;
+    onRun: (type: string, ids?: number[]) => void;
     onDelete: () => void;
     onBatchTag: () => void;
     onSaveNote: (id: React.Key, note: string) => void;
@@ -303,6 +303,8 @@ interface AccountTableViewProps {
     onVisibleAccountsChange?: (rows: any[]) => void;
     /** 插件筛选需要全部账号的插件数据（默认只加载可见行） */
     onLoadExtensionsFor?: (rows: any[]) => void;
+    onOpenMuseInvites?: () => void;
+    museAutoCloseControl?: React.ReactNode;
 }
 
 /* 单独的 TOTP 小组件，5 秒刷新一次，避免全表重渲染 */
@@ -333,7 +335,7 @@ const TableRow = ({
     onCopy: (t: string, l: string) => void;
     onOpenBrowser: (ids: React.Key[]) => void;
     onCloseBrowser: (ids: React.Key[]) => void;
-    onRun: (type: string) => void;
+    onRun: (type: string, ids?: number[]) => void;
     runConfig: any; runOrder: string[]; runFlag: boolean;
     colVis: ColumnVisibility; tagColors: Record<string, string>;
     onSetColorTag?: (tagName: string) => void;
@@ -436,7 +438,7 @@ const TableRow = ({
                                     <Button type="text" size="small" danger className="nv-action-btn"
                                         icon={<Icon icon="mdi:close-circle-outline" width={16} />} onClick={() => onCloseBrowser([rec.id])} />
                                 </Tooltip>
-                                <Dropdown menu={{ items: runOrder.map(type => ({ key: type, label: runConfig[type]?.tooltip || type, onClick: () => onRun(type), disabled: !runFlag })) }} trigger={['click']}>
+                                <Dropdown menu={{ items: runOrder.map(type => ({ key: type, label: runConfig[type]?.tooltip || type, onClick: () => onRun(type, [Number(rec.id)]), disabled: !runFlag })) }} trigger={['click']}>
                                     <Tooltip title="运行任务">
                                         <Button type="text" size="small" className="nv-action-btn nv-action-btn--run"
                                             icon={<Icon icon="mdi:play-circle-outline" width={16} />} />
@@ -649,6 +651,8 @@ export default function AccountTableView({
     rowHeight, onRowHeightChange,
     onVisibleAccountsChange,
     onLoadExtensionsFor,
+    onOpenMuseInvites,
+    museAutoCloseControl,
 }: AccountTableViewProps) {
     const [columnOrder, setColumnOrder] = useState<string[]>(() => {
         try {
@@ -1067,6 +1071,18 @@ export default function AccountTableView({
                                     行高 ({rowHeight}px)
                                 </Button>
                             </Popover>
+                            {onOpenMuseInvites && (
+                                <Tooltip title="随时查看、复制、导出已收集的 Muse 邀约码及管理待兑现邀请码池">
+                                    <Button
+                                        size="small"
+                                        icon={<Icon icon="mdi:ticket-percent-outline" width={14} />}
+                                        onClick={onOpenMuseInvites}
+                                    >
+                                        邀约码库
+                                    </Button>
+                                </Tooltip>
+                            )}
+                            {museAutoCloseControl}
                             <div className="nv-account-switch-wrap">
                                 <span className="nv-account-switch-label">账号源</span>
                                 <div className="nv-account-switch">
@@ -1508,6 +1524,7 @@ export default function AccountTableView({
                                             </Tooltip>
                                         );
                                     })}
+                                    {museAutoCloseControl}
                                 </div>
                             </div>
                         )}

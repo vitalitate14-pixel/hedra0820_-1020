@@ -13,6 +13,7 @@ import { db } from '../db/DBServer';
 import { renderLog } from './LogsHelper';
 import { closeBrowserGracefully } from './gracefulBrowserClose';
 import { runBrowserWindowNative } from './browserWindowNative';
+import { protectBrowserPid } from './focusGuard';
 
 // 保持对子进程的引用，防止被 GC 回收
 const keepAliveProcesses: Map<number, ChildProcess> = new Map();
@@ -20,24 +21,46 @@ const keepAliveProcesses: Map<number, ChildProcess> = new Map();
 export const emailToPidMap = new Map<string, number>();
 export const sysDirToPidMap = new Map<string, number>();
 
-export async function spawnFallbackOpen(ids: number[], emailOf: Record<number, string>, urlMap: Record<number, string> = {}) {
+export async function spawnFallbackOpen(
+  ids: number[],
+  emailOf: Record<number, string>,
+  urlMap: Record<number, string> = {},
+  opts?: { background?: boolean; extraArgs?: string[] },
+) {
   const chrome = await guessChromeExecutablePath();
   if (!chrome) return;
   const settings = await db.Settings.getSettings().catch(() => null);
   const openMap: Record<number, number> = {};
   const beforeWindows = await captureBrowserWindowsBeforeLaunch();
+  const isBg = Boolean(opts?.background);
   await Promise.all(ids.map(async id => {
     const email = emailOf[id];
     if (!email) return;
     const userDataDir = getStableProfilePath(email);
     const url = urlMap[id] || 'https://www.hedra.com/';
+    const isMuseTarget = /^https?:\/\/([a-z0-9-]+\.)*muse\.ai(\/|$)/i.test(url);
+    const mergedExtraArgs = [
+      ...(isMuseTarget
+        ? [
+            '--disable-background-timer-throttling',
+            '--disable-renderer-backgrounding',
+            '--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights',
+          ]
+        : []),
+      ...(opts?.extraArgs || []),
+    ];
     // 分配本机调试端口，供 mini 悬浮栏显示浏览器画面
-    const pid = await launchChromeWithExtensions(chrome, userDataDir, url, 'Default', undefined, beforeWindows, { maximize: true, previewPort: true });
+    const pid = await launchChromeWithExtensions(chrome, userDataDir, url, 'Default', undefined, beforeWindows, {
+      maximize: !isBg,
+      previewPort: true,
+      background: isBg,
+      extraArgs: mergedExtraArgs.length > 0 ? mergedExtraArgs : undefined,
+    });
     if (pid) {
       openMap[id] = pid;
       emailToPidMap.set(email, pid);
       if (settings?.enableNoteWidget !== false) {
-        createNoteWidget(pid, { email });
+        createNoteWidget(pid, { email }, isBg ? { noFocus: true } : undefined);
       }
     }
   }));
@@ -92,6 +115,7 @@ export async function launchChromeWithExtensions(
       `--profile-directory=${profileDirectory}`,
       '--no-first-run',
       '--no-default-browser-check',
+      '--disable-sync',
       '--disable-blink-features=AutomationControlled',
       // 只对新启动的浏览器生效；已打开的配置会在原窗口里新开标签页。
       ...(options?.maximize ? maximizedWindowArgs() : []),
@@ -126,10 +150,18 @@ export async function launchChromeWithExtensions(
       // macOS open -g (--background)：不把新启动的 Chrome 激活到最前端，不抢当前窗口焦点
       const openChild = spawn('/usr/bin/open', ['-g', '-n', '-a', appBundle, '--args', ...args], { detached: true, stdio: 'ignore' });
       openChild.unref();
-      const deadline = Date.now() + 4500;
+      // 外接盘读写慢时 SingletonLock 可能较晚出现；后台模式绝不回退到前台 spawn（否则会再启动一次并抢焦点）
+      const deadline = Date.now() + 15000;
       while (Date.now() < deadline && !chromePid) {
         chromePid = readLockPid();
         if (!chromePid) await new Promise((r) => setTimeout(r, 80));
+      }
+      if (chromePid) {
+        // 交给焦点保安：open -g 启动后 Chrome 仍会自己露出窗口，保安会立即把它藏回去
+        protectBrowserPid(chromePid, 'soft');
+      } else {
+        console.warn('[ChromeOperator] 后台启动 15 秒内未拿到进程号，不再前台重试：', userDataDir);
+        return null;
       }
     }
 

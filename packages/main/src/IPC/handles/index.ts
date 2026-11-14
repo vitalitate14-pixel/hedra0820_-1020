@@ -20,4 +20,12 @@ export function InitIPCHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     .catch((error: any) => {
       console.error('[IPC] Failed to load FlowPoolHandler:', error?.message || error);
     });
+  // Muse 群控：独立模块，加载失败不影响其他功能
+  import('./MusePoolHandler')
+    .then((mod) => {
+      mod.MusePoolHandler?.(IPC);
+    })
+    .catch((error: any) => {
+      console.error('[IPC] Failed to load MusePoolHandler:', error?.message || error);
+    });
 }

@@ -1,6 +1,20 @@
 import { ChromeBookmarks } from '@main/helpers/bookmarksTemplate';
 import { AccountMeta } from '@main/helpers/metaStore';
 import type { FlowPoolAlert, FlowPoolSettings, FlowPoolState } from '@main/flowPool/types';
+import type {
+  MuseAutoAssignConfig,
+  MuseBatchSendConfig,
+  MuseImageAttachment,
+  MusePickedImageItem,
+  MusePoolSettings,
+  MusePoolState,
+  MuseScheduledTaskInput,
+  MuseSendResultItem,
+  MuseSheetSyncPreview,
+  MuseTaskRecord,
+} from '@main/musePool/types';
+import type { MuseInvitePoolState } from '@main/modules/MuseInviteStore';
+import type { FocusGuardStatus } from '@main/helpers/focusGuard';
 import { message } from 'antd';
 
 export type RenderMessage = {
@@ -15,7 +29,35 @@ export type RenderMessage = {
   //  检查浏览器路径是否存在且可执行
   browserPathExistAndExecutable(path: string): Promise<boolean>;
 
-  runAccountsByIDs(ids: number[], type: 'google' | 'email' | 'gmail' | 'flow' | 'heygen' | 'dreamina' | 'dreamina_G' | 'hailuo_G', targetUrl?: string): Promise<void>;
+  runAccountsByIDs(
+    ids: number[],
+    type:
+      | 'google'
+      | 'email'
+      | 'gmail'
+      | 'flow'
+      | 'heygen'
+      | 'dreamina'
+      | 'dreamina_G'
+      | 'hailuo_G'
+      | 'muse'
+      | 'muse_invite'
+      | 'muse_connect'
+      | 'muse_collect',
+    targetUrl?: string,
+    runOptions?: {
+      autoCloseAfterSignup?: boolean;
+      forceReRedeem?: boolean;
+      autoCloseAfterRedeem?: boolean;
+      allowedCodes?: string[];
+      perCodeRoundLimit?: number;
+      tempMaxUses?: number;
+      batchId?: string;
+      autoCloseAfterConnect?: boolean;
+      forceReCollect?: boolean;
+      autoCloseAfterCollect?: boolean;
+    },
+  ): Promise<void>;
 
   //  根据账号 ID 置顶浏览器（已移除）
 
@@ -45,6 +87,7 @@ export type RenderMessage = {
 
   // 标签/备注
   getAccountMeta(ids: number[]): Promise<Record<number, AccountMeta>>;
+  renameAccountGroup(oldName: string, newName: string): Promise<{ count: number }>;
   setAccountMeta({
     id,
     tags,
@@ -67,6 +110,10 @@ export type RenderMessage = {
   openBrowsersByIds(ids: number[], urlMap?: Record<number, string>): Promise<number[]>;
   closeBrowsersByIds(ids: number[]): Promise<void>;
   stopRunningTasks(ids: number[]): Promise<void>;
+
+  // 焦点保安（macOS）：防止后台账号浏览器抢占焦点
+  focusGuardStatus(): Promise<FocusGuardStatus>;
+  focusGuardPause(minutes: number): Promise<FocusGuardStatus>;
   resetAccountStatus(ids: number[]): Promise<void>;
   getBrowserOpenStates(ids: number[]): Promise<Record<number, boolean>>;
   getProfileReadyStates(ids: number[]): Promise<Record<number, boolean>>;
@@ -308,25 +355,37 @@ export type RenderMessage = {
   getGroups(): Promise<string[]>;
   syncGroupUrls(map: Record<string, string>): Promise<boolean>;
   getGroupUrls(): Promise<Record<string, string>>;
+  getPresetOpenLinks(): Promise<Array<{ id: string; name: string; url: string }>>;
   syncPresetOpenLinks(links: Array<{ id: string; name: string; url: string }>): Promise<boolean>;
 
   // Flow 批量（浏览器轮换池）
   flowPoolGetState(): Promise<FlowPoolState>;
+  flowPoolGetVkBatchGroups(): Promise<string[]>;
+  flowPoolGetVkBatches(): Promise<Array<{ path: string; name: string; groups: string[] }>>;
+  flowPoolBindTaskOutputFolder(): Promise<{ canceled: boolean; folder?: string }>;
+  flowPoolOrganizeTaskMedia(execute?: boolean, sourceRoot?: string): Promise<{ count: number; moved: number; root: string; total: number }>;
   flowPoolUpdateSettings(patch: Partial<FlowPoolSettings>): Promise<FlowPoolSettings>;
   flowPoolPickFolder(kind: 'material' | 'output'): Promise<string | null>;
   flowPoolOpenFolder(kind: 'material' | 'output' | 'output_batch'): Promise<string>;
   flowPoolNewBatchFolder(): Promise<{ batchSubdir: string; fullPath: string }>;
   flowPoolOrganizeOutputDir(): Promise<{ movedFolders: number; batchSubdir: string; fullPath: string }>;
   flowPoolSetReplaceOld(ids: string[], value: boolean): Promise<void>;
-  flowPoolSetRows(rows: Array<{ imageName: string; groupName: string; prompt: string }>, mode: 'replace' | 'append'): Promise<{ added: number; total: number }>;
+  flowPoolSetRows(rows: Array<{ imageName: string; groupName: string; prompt: string; spokenScript?: string }>, mode: 'replace' | 'append'): Promise<{ added: number; total: number }>;
   flowPoolDeleteRows(ids: string[]): Promise<void>;
   flowPoolFindAssets(pickFolder?: boolean): Promise<{ found: number; missing: number; indexed: number; canceled?: boolean; dir?: string }>;
   flowPoolRefreshImages(): Promise<{ updated: number }>;
-  flowPoolCheckGenerated(): Promise<{ generated: number }>;
+  flowPoolCheckGenerated(chooseFolder?: boolean): Promise<{ generated: number; canceled?: boolean; ambiguous?: number; folder?: string }>;
   flowPoolResetRows(ids: string[] | null, onlyFailed: boolean): Promise<{ reset: number }>;
   flowPoolCancelRegenerate(ids?: string[] | null): Promise<{ restored: number }>;
   flowPoolMarkProblemRows(
-    rows: Array<{ imageName?: string; groupName?: string; prompt?: string }>,
+    rows: Array<{
+      imageName?: string;
+      groupName?: string;
+      prompt?: string;
+      spokenScript?: string;
+      suiteName?: string;
+      keepExistingPrompt?: boolean;
+    }>,
     opts?: { appendUnmatched?: boolean; autoStart?: boolean; fromStart?: boolean },
   ): Promise<{
     matchedIds: string[];
@@ -337,7 +396,7 @@ export type RenderMessage = {
     updatedImageCount: number;
     unmatchedCount: number;
   }>;
-  flowPoolVisualReviewScan(customDir?: string, onlyCurrentTasks?: boolean): Promise<{
+  flowPoolVisualReviewScan(customDir?: string, onlyCurrentTasks?: boolean, includeOldVersions?: boolean): Promise<{
     rootDir: string;
     batchName: string;
     files: Array<{
@@ -350,6 +409,8 @@ export type RenderMessage = {
       size: number;
       inSelectedFolder?: boolean;
       matchesCurrentTask?: boolean;
+      regenCount?: number;
+      isRegenerated?: boolean;
     }>;
     statuses: Record<string, 'pass' | 'usable' | 'reject'>;
     filteredToCurrentTasks?: boolean;
@@ -368,6 +429,7 @@ export type RenderMessage = {
     statuses: Record<string, string>;
     mode: 'selected' | 'reject';
     preserveHierarchy?: boolean;
+    groupKey?: string;
   }): Promise<{ movedCount: number; statuses: Record<string, 'pass' | 'usable' | 'reject'>; batchName: string }>;
   flowPoolUpdateRowFromReview(payload: {
     rowId: string;
@@ -407,12 +469,58 @@ export type RenderMessage = {
     accountId?: number;
     email?: string;
   }): Promise<{ ok: boolean; email: string; alreadyOpen?: boolean; message: string }>;
+  flowPoolPushToVideoKit(payload?: {
+    vkBatchPath?: string;
+    scope?: 'all' | 'suite' | 'selected' | 'approved';
+    suiteName?: string;
+    rowIds?: string[];
+    folderMode?: 'suite' | 'selected_assets';
+    autoAnalyze?: boolean;
+    replace?: boolean;
+    fillMissingScripts?: boolean;
+    targetInstanceId?: string;
+    targetMode?: 'dev' | 'packaged' | 'all';
+    targetPort?: number;
+    scriptOverrides?: Record<string, string>;
+  }): Promise<{
+    ok: boolean;
+    received?: boolean;
+    receiptMessage?: string;
+    delivery: 'http' | 'file-bridge' | 'launched';
+    launched?: boolean;
+    launchedTarget?: string;
+    alreadyRunning?: boolean;
+    suiteCount: number;
+    clipCount: number;
+    rowCount: number;
+    outputDir: string;
+    folders: string[];
+  }>;
+  flowPoolGetVkBridgeStatus(): Promise<{
+    connected: boolean;
+    mode?: 'dev' | 'packaged';
+    port?: number;
+    taskCount?: number;
+    hedraPort: number;
+    instances?: Array<{
+      instanceId: string;
+      mode: 'dev' | 'packaged';
+      port?: number;
+      taskCount?: number;
+      taskNames?: string[];
+      label: string;
+    }>;
+  }>;
   flowPoolFlipRows(ids: string[], flip: boolean, rerun: boolean): Promise<{ count: number }>;
   flowPoolStart(fromStart?: boolean, targetRowIds?: string[] | null): Promise<{ ok: boolean }>;
   flowPoolStartSelected(ids: string[], mode: 'supplement' | 'regenerate', fromStart?: boolean): Promise<{ ok: boolean; count: number }>;
   flowPoolPause(): Promise<void>;
   flowPoolResume(): Promise<void>;
-  flowPoolStop(): Promise<void>;
+  flowPoolStop(stopAll?: boolean): Promise<void>;
+  flowPoolSwitchTaskTab(tabId: string): Promise<FlowPoolState>;
+  flowPoolAddTaskTab(name?: string): Promise<FlowPoolState>;
+  flowPoolRenameTaskTab(tabId: string, name: string): Promise<FlowPoolState>;
+  flowPoolDeleteTaskTab(tabId: string): Promise<FlowPoolState>;
   flowPoolSkipAccount(accountId: number): Promise<void>;
   flowPoolSkipAndMark(
     target: { accountId?: number; pid?: number; email?: string },
@@ -425,6 +533,112 @@ export type RenderMessage = {
   flowPoolOpenPath(path: string): Promise<void>;
   flowPoolReadClipboard(): Promise<{ html: string; text: string }>;
   flowPoolWriteClipboard(payload: { text: string; html?: string }): Promise<{ ok: boolean }>;
+  flowPoolCopyImageToClipboard(imagePath: string): Promise<{ ok: boolean; name: string; path: string }>;
+
+  // Muse 群控
+  musePoolGetState(): Promise<MusePoolState>;
+  musePoolRefresh(): Promise<MusePoolState>;
+  musePoolUpdateSettings(patch: Partial<MusePoolSettings>): Promise<MusePoolState>;
+  musePoolSetEmployeeName(payload: { key: string; employeeName: string }): Promise<MusePoolState>;
+  musePoolSaveQuickTemplates(templates: string[]): Promise<MusePoolState>;
+  musePoolSaveGroup(payload: {
+    id?: string;
+    name: string;
+    memberKeys?: string[];
+    switchToGroup?: boolean;
+  }): Promise<MusePoolState>;
+  musePoolDeleteGroup(groupId: string): Promise<MusePoolState>;
+  musePoolAssignWorkersGroup(payload: { keys: string[]; groupId: string }): Promise<MusePoolState>;
+  musePoolClearGroupSentLogs(groupId: string): Promise<MusePoolState>;
+  musePoolSendMessages(payload: {
+    items: Array<{ key: string; text: string; images?: MuseImageAttachment[] }>;
+    options?: {
+      staggerEnabled?: boolean;
+      staggerMs?: number;
+      groupId?: string;
+      logText?: string;
+      imageCount?: number;
+    };
+  }): Promise<MuseSendResultItem[]>;
+  musePoolPickImages(): Promise<MusePickedImageItem[]>;
+  musePoolRespondApproval(payload: {
+    keys: string[];
+    decision: 'allow' | 'reject';
+  }): Promise<{
+    okCount: number;
+    results: Array<{ key: string; employeeName: string; ok: boolean; buttonText?: string; error?: string }>;
+  }>;
+  musePoolStopTasks(keys: string[]): Promise<{ stopped: number }>;
+  musePoolFocusWindow(key: string): Promise<{ ok: boolean; error?: string }>;
+  musePoolOpenAccounts(accountIds: number[]): Promise<{ opened: number }>;
+  musePoolOpenWorkers(
+    payload: string[] | { keys: string[]; groupId?: string },
+  ): Promise<{ opened: number; stopped?: boolean }>;
+  musePoolReloadWorkers(
+    payload: string[] | { keys: string[]; groupId?: string },
+  ): Promise<{ reloaded: number; stopped?: boolean }>;
+  musePoolCloseWorkers(
+    payload: string[] | { keys: string[]; groupId?: string },
+  ): Promise<{ closed: number; stopped?: boolean }>;
+  musePoolCancelBatchJob(groupId?: string): Promise<{ cancelled: boolean }>;
+  musePoolForgetWorker(key: string): Promise<MusePoolState>;
+  musePoolOpenExternalUrl(url: string): Promise<void>;
+  musePoolSaveScheduledTask(input: MuseScheduledTaskInput): Promise<MusePoolState>;
+  musePoolToggleScheduledTask(payload: { id: string; enabled: boolean }): Promise<MusePoolState>;
+  musePoolDeleteScheduledTask(id: string): Promise<MusePoolState>;
+  musePoolRunScheduledTaskNow(id: string): Promise<{
+    state: MusePoolState;
+    okCount: number;
+    totalCount: number;
+  }>;
+  musePoolPreviewSheetSync(payload?: { sheetUrl?: string }): Promise<MuseSheetSyncPreview>;
+  musePoolUpdateAutoAssignConfig(patch: Partial<MuseAutoAssignConfig>): Promise<MusePoolState>;
+  musePoolStartAutoAssign(payload: {
+    targetKeys: string[];
+    config?: Partial<MuseAutoAssignConfig>;
+  }): Promise<{ started: boolean; message?: string; state: MusePoolState }>;
+  musePoolStopAutoAssign(payload?: { skipSlotKey?: string }): Promise<MusePoolState>;
+  musePoolUpdateBatchSendConfig(patch: Partial<MuseBatchSendConfig>): Promise<MusePoolState>;
+  musePoolStartBatchSend(payload: {
+    targetKeys: string[];
+    targetEmails?: string[];
+    targetEmployeeIds?: string[];
+    softwareCategory?: string;
+    softwareCategories?: string[];
+    text: string;
+    images?: MuseImageAttachment[];
+    groupId?: string;
+    config?: Partial<MuseBatchSendConfig>;
+  }): Promise<{ started: boolean; message?: string; state: MusePoolState }>;
+  musePoolStopBatchSend(payload?: { skipSlotKey?: string }): Promise<MusePoolState>;
+  musePoolRetryBatchSend(): Promise<{ started: boolean; message?: string; state: MusePoolState }>;
+  /** 员工卡片执行记录（展开时获取） */
+  musePoolGetTaskHistory(key: string): Promise<Array<MuseTaskRecord & { fullText?: string }>>;
+  /** 重发：已开窗的直接发，未开窗的走滑窗（发完就走） */
+  musePoolResendTasks(payload: { keys: string[]; runId?: string }): Promise<{ started: boolean; message: string }>;
+  musePoolResolvePendingVerify(payload: {
+    key: string;
+    action: 'confirm_lock' | 'release';
+  }): Promise<MusePoolState>;
+
+  // Muse 批量邀请码池与邀约码收集管理
+  museInviteGetState(): Promise<MuseInvitePoolState>;
+  museInviteAddCodes(payload: {
+    rawText: string;
+    maxUses?: number;
+  }): Promise<{ added: number; skipped: number; state: MuseInvitePoolState }>;
+  museInviteRemoveCode(code: string): Promise<MuseInvitePoolState>;
+  museInviteUpdateMaxUses(payload: {
+    code?: string;
+    maxUses: number;
+  }): Promise<MuseInvitePoolState>;
+  museInviteClearExhausted(): Promise<MuseInvitePoolState>;
+  museInviteResetAccounts(emails: string[]): Promise<MuseInvitePoolState>;
+  museInviteRemoveCollected(code: string): Promise<MuseInvitePoolState>;
+  museInviteClearCollected(): Promise<MuseInvitePoolState>;
+  museInviteTransferCollectedToPool(payload?: {
+    maxUses?: number;
+  }): Promise<{ added: number; skipped: number; updated: number; state: MuseInvitePoolState }>;
 };
 
 export type MainMessage = {
@@ -452,4 +666,13 @@ export type MainMessage = {
   flowPoolStateChange(state: FlowPoolState): void;
   /** Flow 批量：连续失败报警 */
   flowPoolAlert(alert: FlowPoolAlert): void;
+
+  /** Muse 群控：状态变化 */
+  musePoolStateChange(state: MusePoolState): void;
+
+  /** Muse 邀请码池状态变化 */
+  museInvitePoolChange(state: MuseInvitePoolState): void;
+
+  /** Mini 浏览器悬浮窗：打开/关闭或自动弹出开关变化 */
+  miniSwitcherStateChange(state: { open: boolean; autoOpen: boolean }): void;
 };

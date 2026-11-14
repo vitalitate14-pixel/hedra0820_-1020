@@ -16,6 +16,7 @@ import { autoInstallExtensions, getExtensionsToInstall } from './ExtensionInstal
 import { injectNoteHelperToContext } from '@main/helpers/noteInjector';
 import { closeBrowserGracefully } from '@main/helpers/gracefulBrowserClose';
 import { isBackgroundLoginEnabled } from '@main/helpers/bringToFrontHelper';
+import { protectBrowserPid } from '@main/helpers/focusGuard';
 import { BackgroundBrowserProcess, createBackgroundPage, launchMacBackgroundBrowser } from '@main/helpers/backgroundBrowser';
 
 // 浏览器断开连接错误类
@@ -256,6 +257,7 @@ export async function launchBrowserProcess(
     `--profile-directory=${path.basename(profilePath)}`,
     `--remote-debugging-port=${port}`,
     `--no-first-run`,
+    `--disable-sync`,
     `--width=1080`,
     `--height=720`,
     `--window-position=${windowPosition.x},${windowPosition.y}`,
@@ -297,6 +299,9 @@ export async function launchBrowserProcess(
     ? await launchMacBackgroundBrowser(executablePath, launchArgs)
     : spawn(executablePath, launchArgs, { detached: true, stdio: 'ignore' });
   if (browserProcess instanceof ChildProcess) browserProcess.unref();
+
+  // 后台启动的浏览器交给焦点保安：之后若自己跳到前台 / 露出窗口，会被立即藏回去
+  if (options?.background && browserProcess.pid) protectBrowserPid(browserProcess.pid);
 
   if (browserProcess.pid) {
     try {

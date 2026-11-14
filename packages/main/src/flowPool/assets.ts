@@ -241,10 +241,10 @@ export function findAssets(rows: FlowRow[], materialDir?: string) {
 }
 
 /** 输出目录里已存在同名视频（且不是空文件）就视为已生成 */
-/** 文件夹名：图片组名字里最后一个「-」之前的文字（如「xxx男-片段1」→「xxx男」），没有「-」就用整个名字 */
+/** 文件夹名使用生成名称中第一个「-」之前的文字。 */
 export function groupFolderName(groupName: string) {
   const g = String(groupName || '').replace(/\.mp4$/i, '').trim();
-  const i = g.lastIndexOf('-');
+  const i = g.indexOf('-');
   const prefix = (i > 0 ? g.slice(0, i) : g).trim();
   return sanitizeFileName(prefix) || 'video';
 }
@@ -260,6 +260,12 @@ export function isGenerated(outputDir: string, groupName: string) {
   const p = outputPathFor(outputDir, groupName);
   try {
     if (existsSync(p) && statSync(p).size > 10 * 1024) return p;
+    // 兼容此前按最后一个连字符生成的文件夹，不移动已有文件。
+    const stem = String(groupName).replace(/\.mp4$/i, '').trim();
+    const lastDash = stem.lastIndexOf('-');
+    const oldFolder = sanitizeFileName((lastDash > 0 ? stem.slice(0, lastDash) : stem).trim()) || 'video';
+    const oldPath = join(outputDir, oldFolder, outputFileName(groupName));
+    if (existsSync(oldPath) && statSync(oldPath).size > 10 * 1024) return oldPath;
     const legacy = join(outputDir, outputFileName(groupName));
     if (existsSync(legacy) && statSync(legacy).size > 10 * 1024) {
       try {
@@ -369,53 +375,84 @@ export function getProfileDownloadDir(profileRoot: string) {
   return getProfileDownloadDirs(profileRoot)[0];
 }
 
+const IGNORED_SCAN_DIRS = new Set(['不合格淘汰', '_旧视频回收站', '_auto_edit', '不合格', 'VK推送批次', '已选素材']);
+
 /** 在所有候选下载目录里找到插件下载完成的视频（兼容浏览器任意自定义下载目录、子目录降级及 (1) 重名） */
-export function locateDownloaded(downloadDirOrDirs: string | string[], downloadPath: string): string | null {
+export function locateDownloaded(
+  downloadDirOrDirs: string | string[],
+  downloadPath: string,
+  minMtimeMs = 0,
+  excludePaths?: ReadonlySet<string>,
+): string | null {
   const dirs = Array.isArray(downloadDirOrDirs) ? downloadDirOrDirs : [downloadDirOrDirs];
   const allDirs = [...new Set([...dirs, join(homedir(), 'Downloads')].filter(Boolean))];
   const rel = downloadPath.split('/').filter(Boolean);
   const flat = rel[rel.length - 1];
-  const tail = rel.slice(1); // 去掉第一级（插件会自己加 Flow/ 前缀）
+  const tail = rel.slice(1); // 去掉第一级（HedraFinal/ 或 HedraFlow/）
+  const subParts = tail.length >= 2 ? tail.slice(0, -1) : [];
 
   for (const downloadDir of allDirs) {
     const candidates = [
+      ...(tail.length ? [join(downloadDir, ...tail)] : []),
       join(downloadDir, ...rel),
       join(downloadDir, 'Flow', ...rel),
-      join(downloadDir, 'Flow', ...tail),
+      ...(tail.length ? [join(downloadDir, 'Flow', ...tail)] : []),
       join(downloadDir, flat),
     ];
     for (const c of candidates) {
+      if (excludePaths?.has(c)) continue;
       try {
-        if (existsSync(c) && statSync(c).size > 0 && !existsSync(`${c}.crdownload`)) return c;
+        if (existsSync(c) && !existsSync(`${c}.crdownload`)) {
+          const st = statSync(c);
+          if (st.size > 0 && (minMtimeMs <= 0 || st.mtimeMs >= minMtimeMs)) return c;
+        }
       } catch { }
     }
   }
-  // 兜底：在下载目录的 Flow/、HedraFlow/ 子目录里按文件名找（含「名字 (1).mp4」）
-  return findDownloadedByName(allDirs, flat);
+  // 兜底：在下载目录的对应剧集子目录、Flow/、HedraFlow/ 子目录里按文件名找（含「名字 (1).mp4」）
+  return findDownloadedByName(allDirs, flat, subParts, minMtimeMs, excludePaths);
 }
 
-/** 按文件名在下载目录（及 Flow/、HedraFlow/ 下两层子目录）中查找最新的视频 */
-export function findDownloadedByName(dirs: string[], fileName: string): string | null {
+/** 按文件名在下载目录（及对应子目录、Flow/、HedraFlow/ 下两层子目录）中查找最新的视频 */
+export function findDownloadedByName(
+  dirs: string[],
+  fileName: string,
+  subParts: string[] = [],
+  minMtimeMs = 0,
+  excludePaths?: ReadonlySet<string>,
+): string | null {
   const stem = fileName.replace(/\.mp4$/i, '');
+  const baseStem = stem.replace(/\s+\(\d+\)$/, '');
   const hits: string[] = [];
+  const defaultDl = join(homedir(), 'Downloads');
   const scan = (dir: string, depth: number) => {
     let ents: import('node:fs').Dirent[] = [];
     try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
+      if (e.name.startsWith('.')) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) {
-        if (depth > 0) scan(full, depth - 1);
-      } else if (e.name === fileName || (e.name.startsWith(`${stem} (`) && e.name.toLowerCase().endsWith('.mp4'))) {
+        if (depth > 0 && !IGNORED_SCAN_DIRS.has(e.name)) scan(full, depth - 1);
+      } else if (
+        e.name === fileName ||
+        e.name === `${baseStem}.mp4` ||
+        (e.name.startsWith(`${baseStem} (`) && e.name.toLowerCase().endsWith('.mp4'))
+      ) {
+        if (excludePaths?.has(full)) continue;
         try {
-          if (statSync(full).size > 0 && !existsSync(`${full}.crdownload`)) hits.push(full);
+          if (!existsSync(`${full}.crdownload`)) {
+            const st = statSync(full);
+            if (st.size > 0 && (minMtimeMs <= 0 || st.mtimeMs >= minMtimeMs)) hits.push(full);
+          }
         } catch { }
       }
     }
   };
   for (const d of [...new Set(dirs)]) {
+    if (subParts.length) scan(join(d, ...subParts), 1);
     scan(join(d, 'Flow'), 2);
     scan(join(d, 'HedraFlow'), 2);
-    scan(d, 0);
+    scan(d, d === defaultDl ? 1 : 2);
   }
   if (!hits.length) return null;
   hits.sort((a, b) => {
@@ -424,18 +461,20 @@ export function findDownloadedByName(dirs: string[], fileName: string): string |
   return hits[0];
 }
 
-/** 检查下载目录（及 Flow/、HedraFlow/ 下两层子目录）中是否有正在下载的临时文件 (.crdownload) */
+/** 检查下载目录（及子目录、Flow/、HedraFlow/ 下两层子目录）中是否有正在下载的临时文件 (.crdownload) */
 export function hasActiveCrdownload(downloadDirOrDirs: string | string[]): boolean {
   const dirs = Array.isArray(downloadDirOrDirs) ? downloadDirOrDirs : [downloadDirOrDirs];
   const allDirs = [...new Set([...dirs, join(homedir(), 'Downloads')].filter(Boolean))];
+  const defaultDl = join(homedir(), 'Downloads');
   const nowMs = Date.now();
   const checkDir = (dir: string, depth: number): boolean => {
     let ents: import('node:fs').Dirent[] = [];
     try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
     for (const e of ents) {
+      if (e.name.startsWith('.')) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) {
-        if (depth > 0 && checkDir(full, depth - 1)) return true;
+        if (depth > 0 && !IGNORED_SCAN_DIRS.has(e.name) && checkDir(full, depth - 1)) return true;
       } else if (e.name.toLowerCase().endsWith('.crdownload')) {
         try {
           const st = statSync(full);
@@ -446,13 +485,13 @@ export function hasActiveCrdownload(downloadDirOrDirs: string | string[]): boole
     return false;
   };
   for (const d of allDirs) {
-    if (checkDir(join(d, 'Flow'), 2) || checkDir(join(d, 'HedraFlow'), 2) || checkDir(d, 0)) return true;
+    if (checkDir(join(d, 'Flow'), 2) || checkDir(join(d, 'HedraFlow'), 2) || checkDir(d, d === defaultDl ? 1 : 2)) return true;
   }
   return false;
 }
 
 /** 把下载好的视频移动到输出目录，命名为「图片组名字.mp4」（已存在则覆盖旧的） */
-export const OLD_VIDEO_TRASH = '_旧视频回收站';
+export const OLD_VIDEO_TRASH = '不合格淘汰';
 
 function moveFile(src: string, dst: string) {
   try {
@@ -483,18 +522,29 @@ export function trashOldVideo(file: string, outputDir: string) {
  * mode=replace（默认）：已有同名旧视频 → 先挪进回收站，再放新的
  * mode=keep：保留旧视频，新视频依次命名为「名字 (1).mp4」「名字 (2).mp4」…
  */
-export function moveToOutput(src: string, outputDir: string, groupName: string, mode: 'replace' | 'keep' = 'replace') {
-  let dst = outputPathFor(outputDir, groupName);
+export function moveToOutput(src: string, outputDir: string, groupName: string, mode: 'replace' | 'keep' = 'replace', targetPath?: string) {
+  let dst = targetPath || outputPathFor(outputDir, groupName);
+  if (src === dst) return dst;
+  if (mode === 'keep' && dirname(src) === dirname(dst) && existsSync(src)) return src;
   mkdirSync(dirname(dst), { recursive: true });
-  if (existsSync(dst)) {
+  if (mode === 'replace') {
+    // 若此前在快速审核中已将旧视频归档到「已选素材」子目录，重跑覆盖时一并将旧的已选素材移入回收站，避免文件夹内残留新旧两份同名视频
+    const selectedCopy = join(dirname(dst), '已选素材', basename(dst));
+    if (existsSync(selectedCopy)) {
+      trashOldVideo(selectedCopy, outputDir);
+    }
+  }
+  const selectedBaseCopy = join(dirname(dst), '已选素材', basename(dst));
+  if (existsSync(dst) || (mode === 'keep' && existsSync(selectedBaseCopy))) {
     if (mode === 'keep') {
       const ext = extname(dst);
       const base = dst.slice(0, -ext.length);
+      const baseName = basename(dst, ext);
       let n = 1;
-      while (existsSync(`${base} (${n})${ext}`)) n++;
+      while (existsSync(`${base} (${n})${ext}`) || existsSync(join(dirname(dst), '已选素材', `${baseName} (${n})${ext}`))) n++;
       dst = `${base} (${n})${ext}`;
-    } else {
-      try { trashOldVideo(dst, outputDir); } catch { try { unlinkSync(dst); } catch { } }
+    } else if (existsSync(dst)) {
+      trashOldVideo(dst, outputDir);
     }
   }
   moveFile(src, dst);
@@ -504,6 +554,145 @@ export function moveToOutput(src: string, outputDir: string, groupName: string, 
     if (/\/(Hedra)?Flow\//.test(srcDir + '/') && !readdirSync(srcDir).filter((n) => !n.startsWith('.')).length) rmSync(srcDir, { recursive: true, force: true });
   } catch { }
   return dst;
+}
+
+function stripOuterPairQuotes(input: string): string {
+  const s = String(input || '').trim();
+  if (s.length < 2) return s;
+  const pairs: Array<[string, string]> = [
+    ['“', '”'],
+    ['「', '」'],
+    ['『', '』'],
+    ['"', '"'],
+  ];
+  for (const [open, close] of pairs) {
+    if (s.startsWith(open) && s.endsWith(close)) {
+      const inner = s.slice(open.length, s.length - close.length);
+      if (!inner.includes(close)) {
+        return inner.trim();
+      }
+    }
+    if (open !== close) {
+      if (s.endsWith(close) && !s.includes(open)) return s.slice(0, -close.length).trim();
+      if (s.startsWith(open) && !s.includes(close)) return s.slice(open.length).trim();
+    }
+  }
+  return s;
+}
+
+/**
+ * 从描述词（prompt）中智能提取人物口播/朗读台词（用于与 VideoKit 文案自动剪辑联动配对，与前端 toolkitParser 保持完全一致）：
+ * 1. 优先定位末尾真实的台词区块标题（如【唯一英文台词原文】、【口播文案】、【台词原文】），自动剥离内部附带的「英语文案：」等前缀；
+ * 2. 其次定位非引号包裹的真实字段标签（如 英语文案：/ 英文文案：/ 口播文案：/ 文案：/ 台词：），自动跳过前文规则说明里引用的“英语文案：”字样，并取最后一处真实台词位；
+ * 3. 再次匹配 says/speaks/说道 + 引号台词；
+ * 4. 最后对无规则模板的简短描述词做安全兜底。
+ */
+export function extractSpokenScriptFromPrompt(prompt: string): string {
+  const raw = String(prompt || '').trim();
+  if (!raw) return '';
+
+  const SUB_LABEL_PREFIX_RE =
+    /^\s*(?:(?:唯一)?(?:英文|英语|中文|口播|朗读|视频|本段|当前)?\s*(?:台词原文|文案原文|朗读原文|台词内容|文案内容|朗读内容|英文原文|英语原文|口播文案|口播台词|台词|文案|原文|对白|旁白|口播)|spoken\s*script|english\s*script|dialogue|script)\s*[:：]\s*/i;
+
+  const TRAILING_RULE_BOUNDARY_RE =
+    /(?=\r?\n\s*【|【[^】]*(?:镜头|画面|摄影|运镜|场景|动作|人物|面部|情绪|声音|语音|规则|要求|注意|限制|禁止|补充)[^】]*】|\r?\n\s*(?:镜头|画面|摄影|运镜|场景|动作|camera|scene|visuals?)\s*[:：]|$)/i;
+
+  // 1) 优先匹配显式【...台词/文案/原文...】区块标题（排除【台词与口型规则】等说明性标题），取最后一处
+  const sectionHeaderRe = /【([^】]{1,28})】/g;
+  const validSectionStarts: Array<{ bodyStart: number }> = [];
+  let secMatch: RegExpExecArray | null;
+  while ((secMatch = sectionHeaderRe.exec(raw)) !== null) {
+    const title = secMatch[1].trim();
+    const isRuleHeader =
+      /(?:规则|要求|规范|说明|注意|限制|控制|优先级|等级|情绪|镜头|画面|同步|发音|声量|语气|禁止|一致)/.test(
+        title,
+      );
+    const isScriptHeader =
+      /(?:台词原文|文案原文|朗读原文|英文原文|英语原文|口播文案|口播台词|朗读文案|台词内容|文案内容|唯一[^】]*(?:台词|文案|原文))/.test(
+        title,
+      ) || /^(?:英文|英语|中文|本段|当前)?(?:台词|文案|口播|旁白|对白|原文)$/.test(title);
+    if (isScriptHeader && !isRuleHeader) {
+      validSectionStarts.push({ bodyStart: secMatch.index + secMatch[0].length });
+    }
+  }
+  if (validSectionStarts.length > 0) {
+    const lastSec = validSectionStarts[validSectionStarts.length - 1];
+    const tail = raw.slice(lastSec.bodyStart);
+    const segMatch = tail.match(new RegExp(`^[\\s\\S]*?${TRAILING_RULE_BOUNDARY_RE.source}`, 'i'));
+    const body = (segMatch ? segMatch[0] : tail).replace(SUB_LABEL_PREFIX_RE, '').trim();
+    if (body) return stripOuterPairQuotes(body);
+  }
+
+  // 2) 扫描所有「英语文案：/ 英文文案：/ 口播文案：/ 台词：/ 文案：/ Script:」标签，跳过规则说明中加引号引用的“英语文案：”，取最后一处真实标签
+  const labelRe =
+    /(?:(?:唯一)?(?:英文|英语|中文|口播|朗读|视频|本段|当前)?(?:台词原文|文案原文|朗读原文|台词内容|文案内容|朗读内容|英文原文|英语原文|口播文案|口播台词|台词|文案|对白|旁白|口播)|spoken\s*script|english\s*script|dialogue|script)\s*[:：]/gi;
+  const validLabelEnds: number[] = [];
+  let lblMatch: RegExpExecArray | null;
+  while ((lblMatch = labelRe.exec(raw)) !== null) {
+    const idx = lblMatch.index;
+    const afterIdx = idx + lblMatch[0].length;
+    const beforeSlice = raw.slice(Math.max(0, idx - 6), idx);
+    const afterSlice = raw.slice(afterIdx, afterIdx + 24);
+    if (/["'“‘「『《（(]\s*$/.test(beforeSlice)) continue;
+    if (
+      /^\s*(?:[”’」』》）)]|["']\s*(?:后|中|内|里|之后|后面|位置|区域|部分|字段|是|为|即))/.test(
+        afterSlice,
+      )
+    ) {
+      continue;
+    }
+    validLabelEnds.push(afterIdx);
+  }
+  if (validLabelEnds.length > 0) {
+    const lastAfterIdx = validLabelEnds[validLabelEnds.length - 1];
+    const tail = raw.slice(lastAfterIdx);
+    const segMatch = tail.match(
+      /^\s*([^\r\n][\s\S]*?)(?=\r?\n\s*\r?\n|\r?\n\s*(?:镜头|画面|摄影|运镜|场景|动作|camera|scene|visuals?)\s*[:：]|\r?\n\s*【|【[^】]*(?:镜头|画面|摄影|运镜|场景|动作|人物|面部|情绪|声音|语音|规则|要求|注意|限制|禁止|补充)[^】]*】|$)/i,
+    );
+    const body = (segMatch?.[1] || tail).trim();
+    if (body) return stripOuterPairQuotes(body);
+  }
+
+  // 3) 英文/中文动词标记 says / speaks / reading / 说道: "..."（取最后一处）
+  const verbRe =
+    /(?:says?|speaks?|speaking|reads?|reading|utters?|说道|念道|讲道|喊道)\s*(?:aloud|the following|these words)?\s*[:：,]?\s*(?:"([^"\r\n]{3,})"|“([^”]{3,})”|「([^」]{3,})」)/gi;
+  let lastVerbQuote = '';
+  let vm: RegExpExecArray | null;
+  while ((vm = verbRe.exec(raw)) !== null) {
+    const q = (vm[1] || vm[2] || vm[3] || '').trim();
+    if (q) lastVerbQuote = q;
+  }
+  if (lastVerbQuote) return lastVerbQuote;
+
+  // 4) 无长篇规则框时的引号台词与纯短句兜底（避免在长篇中文规则提示词里误抓 “Bible Study” 等局部词组）
+  const hasLongRuleBlocks = /【[^】]{4,}】/.test(raw) && raw.length > 260;
+  if (!hasLongRuleBlocks) {
+    const quotes: string[] = [];
+    const re = /(?:"([^"\n]{6,}[\s\S]*?)"|“([^”]{6,})”|「([^」]{6,})」)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(raw)) !== null) {
+      const candidate = (m[1] || m[2] || m[3] || '').trim();
+      if (
+        candidate &&
+        !/^(?:true|false|16:9|9:16|1080p|720p)$/i.test(candidate) &&
+        !/[:：]$/.test(candidate)
+      ) {
+        quotes.push(candidate);
+      }
+    }
+    if (quotes.length === 1) return quotes[0];
+    if (quotes.length > 1) {
+      return quotes.sort((a, b) => b.length - a.length)[0];
+    }
+  }
+
+  if (
+    raw.length <= 260 &&
+    !/[【】]|(?:镜头|画面|摄影|运镜|机位|景别|参考图|camera|cinematic|4k)/i.test(raw)
+  ) {
+    return raw;
+  }
+  return '';
 }
 
 /** 用 macOS 自带的 sips 生成水平翻转副本（文件名保持不变，便于插件按图片名匹配） */

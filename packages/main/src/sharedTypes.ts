@@ -6,3 +6,11 @@ export * from './db/types';
 export * from './IPC/messageType';
 export * from './logsModule/type';
 export * from './flowPool/types';
+export * from './musePool/types';
+export type {
+  MuseCollectedInviteRecord,
+  MuseInviteCodeRecord,
+  MuseInviteCodeView,
+  MuseInvitePoolState,
+  MuseRedeemedAccountRecord,
+} from './modules/MuseInviteStore';

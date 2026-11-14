@@ -1,5 +1,4 @@
 import type { Page, Frame, BrowserContext } from 'playwright-core';
-import { execFile } from 'child_process';
 
 const OPTIONAL_HOSTS = ['accounts.google.com', 'myaccount.google.com', 'gds.google.com'];
 // 账号语言可能是任意语种，跳过按钮和补充资料提示都需要多语言匹配。
@@ -139,111 +138,9 @@ export function watchGoogleOptionalPrompts(context: BrowserContext): () => void 
   return stop;
 }
 
-// Chrome 的账号弹窗（“定制您的专属 Chrome / 以 XX 的身份继续”）属于原生 UI，网页 DOM 无法点击。
-// 只检查本次启动的进程，并跳过网页内容区域，否则遍历整页无障碍树会非常慢并超时。
-const CHROME_CONTINUE_LABELS = [
-  '的身份继续', '的身分繼續', '身份繼續', 'Continue as ', 'として続行', '(으)로 계속', '으로 계속', '로 계속',
-  'Continuar como', 'Continuer en tant que', 'Weiter als', 'Continua come', 'Doorgaan als',
-  'Продолжить как', 'Tiếp tục với tư cách', 'Lanjutkan sebagai', 'olarak devam',
-];
-
-export function watchChromeContinuePrompt(pid: number | undefined): () => void {
-  if (process.platform !== 'darwin' || !pid) return () => {};
-  let busy = false;
-  let stopped = false;
-  const labelCondition = CHROME_CONTINUE_LABELS
-    .map(label => `t contains "${label.replace(/"/g, '\\"')}"`)
-    .join(' or ');
-  const script = `
-on isContinueButton(el)
-  set t to ""
-  tell application "System Events"
-    try
-      set t to t & (name of el as text)
-    end try
-    try
-      set t to t & " " & (description of el as text)
-    end try
-    try
-      set t to t & " " & (title of el as text)
-    end try
-  end tell
-  if ${labelCondition} then return true
-  return false
-end isContinueButton
-
-on findButton(el, depth)
-  if depth > 12 then return false
-  tell application "System Events"
-    try
-      set r to role of el
-    on error
-      return false
-    end try
-    if r is "AXWebArea" then return false
-    if r is "AXButton" then
-      if my isContinueButton(el) then
-        click el
-        return true
-      end if
-      return false
-    end if
-    try
-      set kids to UI elements of el
-    on error
-      return false
-    end try
-  end tell
-  repeat with k in kids
-    if my findButton(k, depth + 1) then return true
-  end repeat
-  return false
-end findButton
-
-tell application "System Events"
-  set matches to every process whose unix id is ${pid}
-  if (count of matches) is 0 then return "noproc"
-  set targets to {}
-  repeat with w in (windows of item 1 of matches)
-    set sr to ""
-    set ww to 0
-    try
-      set sr to subrole of w
-    end try
-    try
-      set winSize to size of w
-      set ww to item 1 of winSize
-    end try
-    set wn to ""
-    try
-      set wn to name of w as text
-    end try
-    -- 弹窗是独立的小窗口；浏览器主窗口（标题含“ - Google Chrome”）内容很多，遍历会超时。
-    set isBrowserWindow to (wn contains " - Google Chrome" or wn contains " - Chromium")
-    if sr is not "AXStandardWindow" or (ww < 720 and not isBrowserWindow) then set end of targets to contents of w
-  end repeat
-end tell
-repeat with w in targets
-  if my findButton(w, 0) then return "clicked"
-end repeat
-return ""`;
-  const timer = setInterval(() => {
-    if (busy || stopped) return;
-    busy = true;
-    execFile('/usr/bin/osascript', ['-e', script], { timeout: 10_000 }, (error, stdout) => {
-      busy = false;
-      if (String(stdout).trim() === 'clicked') {
-        console.log('[Chrome账号弹窗] 已自动点击“以…身份继续”');
-      }
-      if (!error) return;
-      // 只有未授予辅助功能权限时才停止，避免持续触发系统权限提示；超时等临时错误继续重试。
-      if (/-1719|-25211|-1743|assistive|辅助|輔助|not allowed/i.test(error.message)) {
-        stopped = true;
-        clearInterval(timer);
-        console.warn('[Chrome账号弹窗] 自动点击不可用，请在 系统设置→隐私与安全性→辅助功能 中允许本应用:', error.message);
-      }
-    });
-  }, 2000);
-  timer.unref();
-  return () => { stopped = true; clearInterval(timer); };
+// 注意：绝不能自动点击 Chrome 右上角原生菜单/气泡中的「以 XX 的身份继续」！
+// 网页端 Google/Gmail/Muse/Flow/Hedra 登录依靠网页 Cookie 即可，而点击 Chrome 原生「以 XX 的身份继续」会拉起
+// Chrome 浏览器云同步模态子窗口（SigninViewController，448×392 圆角白框），在独立隔离配置目录中极易白屏卡死无法关闭。
+export function watchChromeContinuePrompt(_pid: number | undefined): () => void {
+  return () => {};
 }

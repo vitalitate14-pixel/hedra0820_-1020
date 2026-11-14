@@ -19,7 +19,7 @@ import UsageHistoryPanel from './UsageHistoryPanel';
 import { IPC } from '@renderer/IPC';
 import { invoke } from '#preload';
 import {
-  getSelectedGroup, getGroupUrlMap, getViewMode as storageGetViewMode,
+  getSelectedGroup, getGroupUrlMap, setGroupUrlMap, getViewMode as storageGetViewMode,
   setViewMode as storageSetViewMode, getGroupCollapse, setGroupCollapse,
   getPresetOpenLinks, setPresetOpenLinks, getActivePresetLinkId,
   setActivePresetLinkId, PresetOpenLink
@@ -40,11 +40,19 @@ import CombinedStatusTag from './components/CombinedStatusTag';
 import { getAccountStatusLabel } from './utils/statusDisplay';
 import { AccountExtensionIcons, AccountHistoryBadge } from './components/AccountExtensionIcons';
 import { BrowserHistoryModal } from './components/BrowserHistoryModal';
+import {
+  MuseInviteModal,
+  readMuseAutoCloseConfig,
+  writeMuseAutoCloseItem,
+  type MuseAutoCloseConfig,
+  type MuseInviteModalTab,
+} from './components/MuseInviteModal';
 import { ColorableTag } from './components/ColorableTag';
 import { TagColorModal } from './components/TagColorModal';
 import { useAccountExtensions } from './hooks/useAccountExtensions';
 import { GROUP_TAG_STORAGE_KEY, TAG_COLORS_STORAGE_KEY, PRESET_TAG_COLORS } from './constants';
 import { useGroupManager } from './hooks/useGroupManager';
+import { useMiniSwitcher } from '@renderer/hooks/useMiniSwitcher';
 import AccountTableView from './layouts/AccountTableView';
 import AccountDetailView from './layouts/AccountDetailView';
 import '@renderer/styles/new-views.less';
@@ -154,9 +162,62 @@ const RUN_CONFIG = {
     tooltip: '运行(HL-G) - Hailuo 谷歌登录',
     icon: { type: 'image', src: hailuoIconUrl, alt: 'Hailuo' } as RunIconSource,
   },
+  muse: {
+    label: 'Muse - 批量注册',
+    shortLabel: 'MU',
+    tooltip: '运行(MU) - Muse 批量邮箱注册（Gmail 收验证码 + 随机年龄，完成后保留窗口）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%236366F1"/><path d="M5.5 17V7h2.4l4.1 6.1L16.1 7h2.4v10h-2.2v-6.3L12.6 16h-1.2L7.7 10.7V17H5.5z" fill="white"/></svg>',
+      alt: 'Muse',
+    } as RunIconSource,
+  },
+  muse_invite: {
+    label: 'Muse - 兑现邀请码',
+    shortLabel: 'MU-码',
+    tooltip: '运行(MU-码) - Muse 批量兑现邀请码（单码30次 / 支持勾选与限次，完成后保留窗口）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%2310B981"/><path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4V8zm9 1v6h1.8V9H13zm-3.8 0v6H11V9H9.2z" fill="white"/></svg>',
+      alt: 'Muse Invite',
+    } as RunIconSource,
+  },
+  muse_connect: {
+    label: 'Muse - 关联云盘/表格/文档',
+    shortLabel: 'MU-连',
+    tooltip: '运行(MU-连) - Muse 批量关联 Google 云端硬盘/表格/文档并开启全部权限（完成后保留窗口）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%230EA5E9"/><path d="M10.6 13.4a1 1 0 0 1 0-1.4l2.4-2.4a1 1 0 1 1 1.4 1.4L12 13.4a1 1 0 0 1-1.4 0zm-2.1 2.1a3 3 0 0 1 0-4.2l1.8-1.8-1.4-1.4-1.8 1.8a5 5 0 0 0 7.1 7.1l1.8-1.8-1.4-1.4-1.8 1.8a3 3 0 0 1-4.3-.1zm7-7a3 3 0 0 1 0 4.2l-1.8 1.8 1.4 1.4 1.8-1.8a5 5 0 0 0-7.1-7.1L8 8.8l1.4 1.4 1.8-1.8a3 3 0 0 1 4.3.1z" fill="white"/></svg>',
+      alt: 'Muse Connect',
+    } as RunIconSource,
+  },
+  muse_collect: {
+    label: 'Muse - 刮刮乐收集邀约码',
+    shortLabel: 'MU-刮',
+    tooltip: '运行(MU-刮) - Muse 点开右上角邀请 → 自动刮开刮刮乐 → 批量收集汇总专属邀约码（完成后默认自动关窗）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%23A855F7"/><path d="M12 4.5l1.9 3.9 4.3.6-3.1 3 .7 4.3-3.8-2-3.8 2 .7-4.3-3.1-3 4.3-.6L12 4.5z" fill="white"/></svg>',
+      alt: 'Muse Collect',
+    } as RunIconSource,
+  },
 } as const;
 type RunType = keyof typeof RUN_CONFIG;
-const ROW_RUN_ORDER: RunType[] = ['heygen', 'flow', 'gmail', 'google', 'email', 'dreamina', 'dreamina_G', 'hailuo_G'];
+const ROW_RUN_ORDER: RunType[] = [
+  'muse',
+  'muse_invite',
+  'muse_connect',
+  'muse_collect',
+  'heygen',
+  'flow',
+  'gmail',
+  'google',
+  'email',
+  'dreamina',
+  'dreamina_G',
+  'hailuo_G',
+];
 const renderRunIcon = (icon: RunIconSource, size: number) => {
   if (icon.type === 'iconify') {
     return <Icon icon={icon.name} width={size} height={size} />;
@@ -531,6 +592,7 @@ export default function Accounts() {
   const { message: appMessage } = App.useApp();
   const [msg, msgHolder] = message.useMessage();
   const [modal, modalHolder] = Modal.useModal();
+  const miniSwitcher = useMiniSwitcher();
 
   const [searchText, setSearchText] = useState('');
   const handleSearch = useCallback((value: string) => setSearchText(value), []);
@@ -968,24 +1030,64 @@ export default function Accounts() {
     };
   }, []);
 
-  // 全局分组与主进程 IPC 双向同步
+  // 全局分组与主进程 IPC 双向同步（跨开发版 localhost 与打包版 file:// 自动共享 lowDb 中的分组、分组网址和预设链接）
   useEffect(() => {
-    try {
-      const groups = readGroups();
-      if (groups && groups.length) {
-        IPC.send('syncGroups', groups);
-      }
-      const groupUrls = getGroupUrlMap();
-      IPC.send('syncGroupUrls', groupUrls);
-      IPC.send('syncPresetOpenLinks', getPresetOpenLinks());
-    } catch {}
+    let cancelled = false;
+    (async () => {
+      try {
+        const localGroups = readGroups();
+        const remoteGroups: string[] = (await IPC.send('getGroups').catch(() => [])) || [];
+        if (!cancelled) {
+          if (!localGroups.length && remoteGroups.length) {
+            writeGroups(remoteGroups);
+          } else if (localGroups.length && remoteGroups.length) {
+            const merged = [...localGroups];
+            for (const g of remoteGroups) {
+              if (g && !merged.includes(g)) merged.push(g);
+            }
+            if (merged.length !== localGroups.length) {
+              writeGroups(merged);
+            } else {
+              IPC.send('syncGroups', localGroups);
+            }
+          } else if (localGroups.length) {
+            IPC.send('syncGroups', localGroups);
+          }
+        }
+
+        const localUrls = getGroupUrlMap();
+        const remoteUrls: Record<string, string> = (await IPC.send('getGroupUrls').catch(() => ({}))) || {};
+        if (!cancelled) {
+          const mergedUrls = { ...remoteUrls, ...localUrls };
+          if (Object.keys(mergedUrls).length > Object.keys(localUrls).length) {
+            setGroupUrlMap(mergedUrls);
+          } else if (Object.keys(localUrls).length > 0) {
+            IPC.send('syncGroupUrls', localUrls);
+          }
+        }
+
+        const localLinks = getPresetOpenLinks();
+        const remoteLinks: PresetOpenLink[] = (await IPC.send('getPresetOpenLinks').catch(() => [])) || [];
+        if (!cancelled) {
+          if (remoteLinks.length > localLinks.length) {
+            setPresetOpenLinks(remoteLinks);
+            setPresetLinks(remoteLinks);
+          } else if (localLinks.length > 0) {
+            IPC.send('syncPresetOpenLinks', localLinks);
+          }
+        }
+      } catch {}
+    })();
 
     const remover = IPC.on('groupsChange', (newGroups: any) => {
       if (Array.isArray(newGroups)) {
         writeGroups(newGroups);
       }
     });
-    return () => remover();
+    return () => {
+      cancelled = true;
+      remover();
+    };
   }, [readGroups, writeGroups]);
 
   // 分组索引与渲染数据在 filteredData 定义后再声明（见下）
@@ -2131,7 +2233,8 @@ export default function Accounts() {
               return;
             }
 
-            // 更新分组列表
+            if (newGroupName === oldGroupName) { setGroupModalVisible(false); return; }
+            const renameResult = await IPC.send('renameAccountGroup', oldGroupName, newGroupName);
             groups[index] = newGroupName;
             writeGroups(groups);
 
@@ -2170,45 +2273,9 @@ export default function Accounts() {
               }
             }
 
-            // 更新所有账号的标签，将旧分组名替换为新分组名
-            const updatePromises = Object.keys(metaMap).map(async (idStr) => {
-              const id = parseInt(idStr);
-              const meta = metaMap[id];
-              if (meta && meta.tags) {
-                const oldTags = meta.tags;
-                const newTags = oldTags.map(tag =>
-                  tag === oldGroupName ? newGroupName : tag
-                );
-
-                // 只有当标签发生变化时才更新
-                if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
-                  try {
-                    await IPC.send('setAccountMeta', { id, tags: newTags });
-                    return { id, newTags };
-                  } catch (error) {
-                    console.error(`更新账号 ${id} 标签失败: `, error);
-                    return null;
-                  }
-                }
-              }
-              return null;
-            });
-
-            // 等待所有更新完成
-            const results = await Promise.all(updatePromises);
-            const updatedIds = results.filter(r => r !== null).map(r => r.id);
-
-            // 更新本地状态
-            setMetaMap((prev) => {
-              const next = { ...prev };
-              updatedIds.forEach(id => {
-                const result = results.find(r => r && r.id === id);
-                if (result) {
-                  next[id] = { ...next[id], tags: result.newTags };
-                }
-              });
-              return next;
-            });
+            const replaceTags = (tags: string[] = []) => [...new Set(tags.map(tag => tag === oldGroupName ? newGroupName : tag))];
+            setMetaMap(prev => Object.fromEntries(Object.entries(prev as Record<string, AccountMeta>).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
+            setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
 
             // 更新选中的分组
             if (selectedGroup === currentGroupName) {
@@ -2220,7 +2287,7 @@ export default function Accounts() {
             // 优化：减少强制刷新，只在必要时刷新一次
             setForceRefresh(prev => prev + 1);
 
-            appMessage.success(`分组重命名成功，已更新 ${updatedIds.length} 个账号的标签`);
+            appMessage.success(`分组重命名成功，已更新 ${renameResult.count} 个账号的标签`);
           }
         } else if (groupModalType === 'defaultUrl') {
           // 使用与设置页面相同的存储格式
@@ -3769,14 +3836,203 @@ export default function Accounts() {
   }, [editingTags, delMode, isSystemTagMode, metaMap, editTagsForId, rmPick, sysDirectoryForTagEdit, IPC, msg, setMetaMap, closeEditTags]);
 
 
-  // 运行
-  async function runAccountsByIDs(
+  const [museAutoClose, setMuseAutoClose] = useState<MuseAutoCloseConfig>(() =>
+    readMuseAutoCloseConfig(),
+  );
+  const handleMuseAutoCloseChange = useCallback(
+    (key: keyof MuseAutoCloseConfig, value: boolean) => {
+      writeMuseAutoCloseItem(key, value);
+      setMuseAutoClose((prev) => ({ ...prev, [key]: value }));
+    },
+    [],
+  );
+  const handleMuseAutoClosePreset = useCallback((mode: 'all_close' | 'all_keep' | 'default') => {
+    const next: MuseAutoCloseConfig =
+      mode === 'all_close'
+        ? { signup: true, redeem: true, connect: true, collect: true }
+        : mode === 'all_keep'
+          ? { signup: false, redeem: false, connect: false, collect: false }
+          : { signup: false, redeem: false, connect: false, collect: true };
+    (Object.keys(next) as Array<keyof MuseAutoCloseConfig>).forEach((k) => {
+      writeMuseAutoCloseItem(k, next[k]);
+    });
+    setMuseAutoClose(next);
+  }, []);
+
+  const effectiveRunConfig = useMemo(
+    () => ({
+      ...RUN_CONFIG,
+      muse: {
+        ...RUN_CONFIG.muse,
+        tooltip: `运行(MU) - Muse 批量邮箱注册（Gmail 收验证码 + 随机年龄，当前：${museAutoClose.signup ? '运行完自动关窗' : '运行完不关闭'}）`,
+      },
+      muse_invite: {
+        ...RUN_CONFIG.muse_invite,
+        tooltip: `运行(MU-码) - Muse 批量兑现邀请码（支持筛选与限次，当前：${museAutoClose.redeem ? '运行完自动关窗' : '运行完不关闭'}）`,
+      },
+      muse_connect: {
+        ...RUN_CONFIG.muse_connect,
+        tooltip: `运行(MU-连) - Muse 批量关联 Google 云盘/表格/文档并开全权限（当前：${museAutoClose.connect ? '运行完自动关窗' : '运行完不关闭'}）`,
+      },
+      muse_collect: {
+        ...RUN_CONFIG.muse_collect,
+        tooltip: `运行(MU-刮) - Muse 自动刮开刮刮乐领取邀约码（当前：${museAutoClose.collect ? '运行完自动关窗' : '运行完不关闭'}）`,
+      },
+    }),
+    [museAutoClose],
+  );
+
+  const renderMuseAutoClosePopover = useCallback(
+    (size: 'small' | 'middle' = 'small', round = false) => {
+      const items: Array<{
+        key: keyof MuseAutoCloseConfig;
+        badge: string;
+        badgeColor: string;
+        title: string;
+      }> = [
+        { key: 'signup', badge: 'MU', badgeColor: '#6366F1', title: '注册 Muse' },
+        { key: 'redeem', badge: 'MU-码', badgeColor: '#10B981', title: '兑换邀请码' },
+        { key: 'connect', badge: 'MU-连', badgeColor: '#0EA5E9', title: '关联连接器' },
+        { key: 'collect', badge: 'MU-刮', badgeColor: '#A855F7', title: '领取邀请码' },
+      ];
+      const enabledCount = items.filter((it) => museAutoClose[it.key]).length;
+      return (
+        <Popover
+          trigger="click"
+          placement="bottom"
+          content={
+            <div style={{ width: 286 }} onClick={(e) => e.stopPropagation()}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  paddingBottom: 8,
+                  marginBottom: 8,
+                  borderBottom: '1px solid rgba(0,0,0,0.06)',
+                }}
+              >
+                <span style={{ fontWeight: 600, fontSize: 13 }}>Muse 运行完自动关闭设置</span>
+                <Space size={4}>
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                    onClick={() => handleMuseAutoClosePreset('all_close')}
+                  >
+                    全自动关
+                  </Button>
+                  <span style={{ color: '#cbd5e1' }}>|</span>
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                    onClick={() => handleMuseAutoClosePreset('all_keep')}
+                  >
+                    全不关闭
+                  </Button>
+                </Space>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {items.map((it) => {
+                  const checked = museAutoClose[it.key];
+                  return (
+                    <div
+                      key={it.key}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '5px 8px',
+                        borderRadius: 6,
+                        background: checked ? 'rgba(22, 119, 255, 0.05)' : 'rgba(0, 0, 0, 0.02)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '1px 6px',
+                            borderRadius: 4,
+                            fontSize: 11,
+                            fontWeight: 600,
+                            color: '#fff',
+                            background: it.badgeColor,
+                          }}
+                        >
+                          {it.badge}
+                        </span>
+                        <span style={{ fontSize: 13 }}>{it.title}</span>
+                      </div>
+                      <Switch
+                        size="small"
+                        checked={checked}
+                        checkedChildren="完后自动关"
+                        unCheckedChildren="完后不关闭"
+                        onChange={(val) => handleMuseAutoCloseChange(it.key, val)}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+              <div style={{ marginTop: 8, fontSize: 11, color: '#64748b', lineHeight: 1.45 }}>
+                注：仅在该步骤顺利成功完成时自动关窗；若遇到验证码或需人工处理，窗口始终保留不关闭。
+              </div>
+            </div>
+          }
+        >
+          <Tooltip title="分别设置「注册 Muse / 兑换邀请码 / 连接器 / 领取邀请码」运行完成后自动关闭还是保留浏览器窗口">
+            <Button
+              size={size}
+              shape={round ? 'round' : undefined}
+              icon={<Icon icon="mdi:window-close" width={size === 'middle' ? 16 : 14} />}
+            >
+              {`Muse关窗(${enabledCount}/4)`}
+            </Button>
+          </Tooltip>
+        </Popover>
+      );
+    },
+    [museAutoClose, handleMuseAutoCloseChange, handleMuseAutoClosePreset],
+  );
+
+  const [museInviteModalState, setMuseInviteModalState] = useState<{
+    open: boolean;
+    tab: MuseInviteModalTab;
+    targetIds: number[];
+  }>({
+    open: false,
+    tab: 'redeem',
+    targetIds: [],
+  });
+  const museInviteTargetAccounts = useMemo(() => {
+    if (!museInviteModalState.targetIds.length) return [];
+    const idSet = new Set(museInviteModalState.targetIds);
+    return ((data || []) as AccountData[])
+      .filter((a) => idSet.has(a.id))
+      .map((a) => ({ id: a.id, email: a.email, status: a.status }));
+  }, [museInviteModalState.targetIds, data]);
+
+  // 实际下发运行任务
+  async function dispatchRunAccounts(
     type: RunType,
-    ids?: number[],
+    accountIDs: number[],
+    runOptions?: {
+      autoCloseAfterSignup?: boolean;
+      forceReRedeem?: boolean;
+      autoCloseAfterRedeem?: boolean;
+      allowedCodes?: string[];
+      perCodeRoundLimit?: number;
+      tempMaxUses?: number;
+      batchId?: string;
+      autoCloseAfterConnect?: boolean;
+      forceReCollect?: boolean;
+      autoCloseAfterCollect?: boolean;
+    },
   ) {
-    const accountIDs = ids && ids.length ? ids : selectedRowKeys.map(Number);
     if (!accountIDs.length) return;
-    setIsWaitToRun(true); setTimeout(() => setIsWaitToRun(false), 3000);
+    setIsWaitToRun(true);
+    setTimeout(() => setIsWaitToRun(false), 3000);
 
     const selected = (data || []).filter((a: AccountData) => accountIDs.includes(a.id));
     const hasWaiting = selected.some((a) => a.status === AccountStatusEnum.WAITING_FOR_ACTION);
@@ -3785,23 +4041,81 @@ export default function Accounts() {
     const groupUrlMap = getGroupUrlMap();
     const rawTargetUrl = String(groupUrlMap[currentGroup] || '').trim() || undefined;
     const targetUrl = (() => {
-      // 此入口只验证 Google 账号，不打开分组里保存的 Gmail 或其他网址。
-      if (type === 'gmail') return undefined;
+      // Gmail 仅验证 Google 账号；Muse 注册/邀请码/关联连接器/收集邀约码固定操作 muse.ai，不跳转分组自定义网址
+      if (
+        type === 'gmail' ||
+        type === 'muse' ||
+        type === 'muse_invite' ||
+        type === 'muse_connect' ||
+        type === 'muse_collect'
+      ) {
+        return undefined;
+      }
       if (!rawTargetUrl) return undefined;
       return rawTargetUrl;
     })();
 
+    const finalRunOptions = (() => {
+      if (type === 'muse') {
+        return {
+          ...runOptions,
+          autoCloseAfterSignup: runOptions?.autoCloseAfterSignup ?? museAutoClose.signup,
+        };
+      }
+      if (type === 'muse_invite') {
+        return {
+          ...runOptions,
+          autoCloseAfterRedeem: runOptions?.autoCloseAfterRedeem ?? museAutoClose.redeem,
+        };
+      }
+      if (type === 'muse_connect') {
+        return {
+          ...runOptions,
+          autoCloseAfterConnect: runOptions?.autoCloseAfterConnect ?? museAutoClose.connect,
+        };
+      }
+      if (type === 'muse_collect') {
+        return {
+          ...runOptions,
+          autoCloseAfterCollect: runOptions?.autoCloseAfterCollect ?? museAutoClose.collect,
+        };
+      }
+      return runOptions;
+    })();
+
     if (hasWaiting) {
       modal.confirm({
-        title: '有账号正在等待操作，重新执行将会覆盖操作，是否继续？',
-        onOk: () => IPC.send('runAccountsByIDs', accountIDs, type, targetUrl),
+        title: '有账号正在等待操作，重新执行将会接管当前步骤，是否继续？',
+        onOk: () => IPC.send('runAccountsByIDs', accountIDs, type, targetUrl, finalRunOptions),
       });
     } else {
-      IPC.send('runAccountsByIDs', accountIDs, type, targetUrl);
+      await IPC.send('runAccountsByIDs', accountIDs, type, targetUrl, finalRunOptions);
     }
   }
-  const handleRunClick = useCallback(async (runType: RunType) => {
-    if (!hasSelection) {
+
+  // 运行
+  async function runAccountsByIDs(
+    type: RunType,
+    ids?: number[],
+  ) {
+    const accountIDs = ids && ids.length ? ids : selectedRowKeys.map(Number);
+    if (!accountIDs.length) return;
+
+    // Muse 批量兑现邀请码 / 刮刮乐收集邀约码：打开邀请码中心弹窗
+    if (type === 'muse_invite') {
+      setMuseInviteModalState({ open: true, tab: 'redeem', targetIds: accountIDs });
+      return;
+    }
+    if (type === 'muse_collect') {
+      setMuseInviteModalState({ open: true, tab: 'collect', targetIds: accountIDs });
+      return;
+    }
+
+    await dispatchRunAccounts(type, accountIDs);
+  }
+  const handleRunClick = useCallback(async (runType: RunType, idsOverride?: number[]) => {
+    const targetIds = idsOverride && idsOverride.length ? idsOverride : undefined;
+    if (!targetIds && !hasSelection) {
       msg.warning('请先勾选账号');
       return;
     }
@@ -3809,7 +4123,7 @@ export default function Accounts() {
       msg.warning('请先开启运行开关');
       return;
     }
-    await runAccountsByIDs(runType);
+    await runAccountsByIDs(runType, targetIds);
     await silentRefreshOpenStates();
     setTimeout(() => { silentRefreshOpenStates(); }, 1200);
   }, [hasSelection, settings?.runFlag, msg, runAccountsByIDs, silentRefreshOpenStates]);
@@ -4277,7 +4591,7 @@ export default function Accounts() {
     return (
       <Space size={2}>
         {ROW_RUN_ORDER.map((type) => {
-          const config = RUN_CONFIG[type];
+          const config = effectiveRunConfig[type];
           return (
             <Tooltip key={type} title={config.tooltip}>
               <Button
@@ -5105,12 +5419,12 @@ export default function Accounts() {
     handleDeleteSelected();
   };
 
-  const handleRunByUserType = (type: string) => {
+  const handleRunByUserType = (type: string, idsOverride?: number[]) => {
     if (isSystemView) {
       msg.info('系统账号不支持运行任务');
       return;
     }
-    handleRunClick(type as any);
+    void handleRunClick(type as any, idsOverride);
   };
 
   const handleCheckLoginStatusByUserType = async (idsOverride?: number[]) => {
@@ -5182,6 +5496,14 @@ export default function Accounts() {
     const replaceTags = (tags: string[] = []) => Array.from(new Set(
       tags.flatMap(tag => tag === oldName ? (newName ? [newName] : []) : [tag])
     ));
+    if (newName) {
+      await IPC.send('renameAccountGroup', oldName, newName);
+      setMetaMap(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
+      setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
+      writeGroups(groupList.map(group => group === oldName ? newName : group));
+      if (quickGroupTarget === oldName) handleQuickGroupTargetChange(newName);
+      return;
+    }
     const accountUpdates = Object.entries(metaMap).filter(([, meta]) => meta.tags?.includes(oldName));
     const systemUpdates = Object.entries(sysMetaView).filter(([, meta]) => meta.tags?.includes(oldName));
     for (const [id, meta] of accountUpdates) {
@@ -5288,6 +5610,27 @@ export default function Accounts() {
       <BrowserHistoryModal
         email={historyModalEmail}
         onClose={() => setHistoryModalEmail(null)}
+      />
+      {/* Muse 邀请码中心（批量兑现 & 刮刮乐收码） */}
+      <MuseInviteModal
+        open={museInviteModalState.open}
+        initialTab={museInviteModalState.tab}
+        targetAccounts={museInviteTargetAccounts}
+        runFlag={!!settings?.runFlag}
+        msg={msg}
+        autoCloseConfig={museAutoClose}
+        onAutoCloseChange={handleMuseAutoCloseChange}
+        onClose={() => setMuseInviteModalState((prev) => ({ ...prev, open: false }))}
+        onConfirmRun={async (finalIds, options) => {
+          await dispatchRunAccounts('muse_invite', finalIds, options);
+          await silentRefreshOpenStates();
+          setTimeout(() => { silentRefreshOpenStates(); }, 1200);
+        }}
+        onConfirmCollect={async (finalIds, options) => {
+          await dispatchRunAccounts('muse_collect', finalIds, options);
+          await silentRefreshOpenStates();
+          setTimeout(() => { silentRefreshOpenStates(); }, 1200);
+        }}
       />
       {/* 标签颜色设置弹窗 */}
       <TagColorModal
@@ -5513,7 +5856,7 @@ export default function Accounts() {
           onInvert={handleInvertByUserType}
           onClear={handleClearByUserType}
           handleNoteEditingChange={handleNoteEditingChange}
-          runConfig={RUN_CONFIG}
+          runConfig={effectiveRunConfig}
           runOrder={ROW_RUN_ORDER}
           runFlag={isSystemView ? false : !!settings?.runFlag}
           onRunFlagChange={(checked) => {
@@ -5627,6 +5970,14 @@ export default function Accounts() {
           onSortChange={handleSortChange}
           onVisibleAccountsChange={isSystemView ? loadVisibleSystemAccountData : loadVisibleAccountData}
           onLoadExtensionsFor={isSystemView ? loadExtensionsForSystem : loadExtensionsForAuto}
+          onOpenMuseInvites={() =>
+            setMuseInviteModalState({
+              open: true,
+              tab: 'collect',
+              targetIds: selectedRowKeys.map(Number),
+            })
+          }
+          museAutoCloseControl={renderMuseAutoClosePopover('small')}
         />
       )}
       {layoutMode === 'detail' && (
@@ -5652,7 +6003,7 @@ export default function Accounts() {
           onEditTags={handleEditTagsByUserType}
           onSaveBadges={handleSaveBadgesByUserType}
           onSaveThumbnails={handleSaveThumbnailsByUserType}
-          runConfig={RUN_CONFIG}
+          runConfig={effectiveRunConfig}
           runOrder={ROW_RUN_ORDER}
           runFlag={isSystemView ? false : !!settings?.runFlag}
           onRunFlagChange={(checked) => {
@@ -5733,6 +6084,14 @@ export default function Accounts() {
           }}
           presetLinks={presetLinks}
           setPresetModalOpen={setPresetModalOpen}
+          onOpenMuseInvites={() =>
+            setMuseInviteModalState({
+              open: true,
+              tab: 'collect',
+              targetIds: selectedRowKeys.map(Number),
+            })
+          }
+          museAutoCloseControl={renderMuseAutoClosePopover('small')}
         />
       )}
 
@@ -5998,8 +6357,12 @@ export default function Accounts() {
                           关闭选中
                         </Button>
                       )}
-                      <Button icon={<Icon icon="mdi:dock-window" />} onClick={() => invoke('browsers:open').catch(error => msg.error(String(error)))}>
-                        浏览器悬浮工具
+                      <Button
+                        danger={miniSwitcher.open}
+                        icon={<Icon icon={miniSwitcher.open ? 'mdi:close-circle-outline' : 'mdi:dock-window'} />}
+                        onClick={() => miniSwitcher.toggleMini().catch(error => msg.error(String(error)))}
+                      >
+                        {miniSwitcher.open ? '关闭 Mini 悬浮窗' : '打开 Mini 悬浮窗'}
                       </Button>
                       <Button danger type="text" icon={<Icon icon="mdi:delete" />} onClick={handleDeleteSelected}>删除所选</Button>
                       <Button
@@ -6116,7 +6479,7 @@ export default function Accounts() {
                       </Tooltip>
                       <Space size={8} wrap>
                         {ROW_RUN_ORDER.map((type) => {
-                          const config = RUN_CONFIG[type];
+                          const config = effectiveRunConfig[type];
                           return (
                             <Tooltip key={type} title={config.tooltip}>
                               <Button
@@ -6134,6 +6497,23 @@ export default function Accounts() {
                             </Tooltip>
                           );
                         })}
+                        <Tooltip title="随时查看、复制、导出已收集的 Muse 邀约码及管理待兑现邀请码池">
+                          <Button
+                            size="middle"
+                            shape="round"
+                            icon={<Icon icon="mdi:ticket-percent-outline" width={18} />}
+                            onClick={() =>
+                              setMuseInviteModalState({
+                                open: true,
+                                tab: 'collect',
+                                targetIds: selectedRowKeys.map(Number),
+                              })
+                            }
+                          >
+                            邀约码库
+                          </Button>
+                        </Tooltip>
+                        {renderMuseAutoClosePopover('middle', true)}
                       </Space>
                     </div>
                   </Space >

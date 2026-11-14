@@ -1,5 +1,5 @@
 {
-  "name": "electron-playwright-auto-login-to-hedrax111",
+  "name": "electron-playwright-auto-login-to-hedrax12",
   "description": "Electron + Playwright + Auto Login to Hedra",
   "version": "0.4.4",
   "private": true,
@@ -13,7 +13,7 @@
     "build:renderer": "cd ./packages/renderer && vite build",
     "compile:clear": "rimraf ./dist",
     "compile": "pnpm run build && run-s compile:*",
-    "compile:mac": "npm run ensure:sqlite && cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --mac",
+    "compile:mac": "npm run ensure:sqlite && cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --mac --dir",
     "compile:win": "cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --win",
     "compile:linux": "cross-env MODE=production CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder build --config .electron-builder.config.cjs --linux",
     "compile:current": "node ./scripts/compile-current.cjs",

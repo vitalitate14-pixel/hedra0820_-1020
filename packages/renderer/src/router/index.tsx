@@ -5,6 +5,7 @@ import Settings from '@renderer/views/Settings';
 import Accounts from '@renderer/views/Accounts';
 import BookmarkManager from '@renderer/views/BookmarkManager';
 import FlowPool from '@renderer/views/FlowPool';
+import MusePool from '@renderer/views/MusePool';
 
 const router = createMemoryRouter([
   {
@@ -27,6 +28,10 @@ const router = createMemoryRouter([
   {
     path: `/${RouterNameEnum.FLOW_POOL}`,
     element: <FlowPool />,
+  },
+  {
+    path: `/${RouterNameEnum.MUSE_POOL}`,
+    element: <MusePool />,
   },
 ] as any, {
   future: {

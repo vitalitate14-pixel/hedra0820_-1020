@@ -3,7 +3,16 @@ import { Button, Input, Modal, Space, Tag, Tooltip, message } from 'antd';
 import { IPC } from '@renderer/IPC';
 import type { FlowRow } from '../../../../main/src/flowPool/types';
 import { mediaUrl } from './VideoPreview';
-import { normalizeSegmentKey, normalizeSuiteSegmentKey } from './toolkitParser';
+import {
+  SPOKEN_SCRIPT_EVENT,
+  extractSpokenScriptFromPrompt,
+  getEffectiveSpokenScript,
+  getExplicitSpokenScript,
+  normalizeScriptForCompare,
+  normalizeSegmentKey,
+  normalizeSuiteSegmentKey,
+  updateRowSpokenScriptOnEdit,
+} from './toolkitParser';
 
 export type ReviewStatus = 'pass' | 'usable' | 'reject';
 
@@ -17,15 +26,27 @@ export interface ScannedVideoFile {
   size: number;
   inSelectedFolder?: boolean;
   matchesCurrentTask?: boolean;
+  regenCount?: number;
+  isRegenerated?: boolean;
+}
+
+interface PlaceholderSegmentItem {
+  key: string; // 如 "片段 16"
+  segNumber: number | null;
+  rowOrder: number | null;
+  matchedRow?: FlowRow;
 }
 
 interface SegmentCandidateGroup {
-  key: string; // 如 "片段 1", "片段 2"
+  key: string; // 如 "片段 1", "片段 2" 或 "文件夹：套根目录"
   rawKey: string;
   suiteName: string;
   segNumber: number | null;
+  rowOrder?: number | null;
   files: ScannedVideoFile[];
   matchedRow?: FlowRow;
+  /** 按文件夹分组时，归属到该文件夹内的「已移入不合格 / 尚未生成」片段占位项（按片段序号原位混排） */
+  placeholderItems?: PlaceholderSegmentItem[];
 }
 
 interface SuiteBucket {
@@ -34,6 +55,48 @@ interface SuiteBucket {
   groupingMode: 'name' | 'folder';
   groups: SegmentCandidateGroup[];
   missingRows: FlowRow[];
+  rejectedMovedRows: FlowRow[];
+}
+
+function isRowMovedToRejected(r?: FlowRow): boolean {
+  if (!r) return false;
+  return (
+    Boolean(r.rejectedOutputPath) ||
+    (r.reviewStatus === 'reject' && (r.status === 'done' || r.status === 'generated'))
+  );
+}
+
+/** 判断某行是否已被标记为「待生成 / 待重新生成」 */
+function isRowMarkedForRegen(r?: FlowRow): boolean {
+  if (!r) return false;
+  return (
+    r.status === 'pending' &&
+    Boolean(
+      r.forceRegenerate ||
+        r.vkReturnState === 'pending_regen' ||
+        /重新生成|待生成|待重跑/.test(r.message || ''),
+    )
+  );
+}
+
+/** 判断某行是否正在后台执行重新生成 */
+function isRowRegeneratingNow(r?: FlowRow): boolean {
+  if (!r) return false;
+  return r.status === 'running' || r.status === 'assigned';
+}
+
+/** 获取某个片段组累计重新生成的次数（融合任务行 regenCount、磁盘回收站/淘汰记录、副本文件名） */
+function getGroupRegenCount(group: { files: ScannedVideoFile[]; matchedRow?: FlowRow }, row?: FlowRow): number {
+  const r = row || group.matchedRow;
+  const rowRegen = r?.regenCount || 0;
+  const vkSynced = r?.vkReturnState === 'synced_back' ? 1 : 0;
+  let fileRegen = 0;
+  for (const f of group.files) {
+    if (f.regenCount && f.regenCount > fileRegen) fileRegen = f.regenCount;
+    else if (f.isRegenerated && fileRegen === 0) fileRegen = 1;
+    else if (/[\(_（](?:副本|\d+)[\)_）]/i.test(f.name) && fileRegen === 0) fileRegen = 1;
+  }
+  return Math.max(rowRegen, vkSynced, fileRegen);
 }
 
 /** 与 VideoKit 的 visualReviewGroupKey 100% 一致的片段组命名提取规则 */
@@ -97,35 +160,69 @@ function visualReviewFolderGroupKey(item: ScannedVideoFile, suiteKey: string): s
   return folders.length ? `文件夹：${folders.join('/')}` : '文件夹：套根目录';
 }
 
-/** 与 VideoKit 的 visualReviewNameSubgroups 100% 一致：按文件夹分组时内部保留同名子分组框 */
+function compareSegmentOrder(
+  a: { key: string; segNum?: number | null; segNumber?: number | null; rowOrder?: number | null },
+  b: { key: string; segNum?: number | null; segNumber?: number | null; rowOrder?: number | null },
+): number {
+  const aSeg = a.segNum !== undefined ? a.segNum : (a.segNumber ?? null);
+  const bSeg = b.segNum !== undefined ? b.segNum : (b.segNumber ?? null);
+  if (aSeg !== null && bSeg !== null && aSeg !== bSeg) {
+    return aSeg - bSeg;
+  }
+  if (a.rowOrder != null && b.rowOrder != null && a.rowOrder !== b.rowOrder) {
+    return a.rowOrder - b.rowOrder;
+  }
+  if (aSeg !== null && bSeg === null) return -1;
+  if (aSeg === null && bSeg !== null) return 1;
+  return a.key.localeCompare(b.key, 'zh-CN', { numeric: true });
+}
+
+/** 与 VideoKit 的 visualReviewNameSubgroups 一致：按文件夹分组时内部保留同名子分组框，并将缺失/不合格占位片段按原序号原位混排 */
 function visualReviewNameSubgroups(
   files: ScannedVideoFile[],
   numericSuffix = false,
-): Array<{ key: string; segNum: number | null; files: ScannedVideoFile[] }> {
-  const groups = new Map<string, { segNum: number | null; files: ScannedVideoFile[] }>();
+  placeholderItems?: PlaceholderSegmentItem[],
+): Array<{
+  key: string;
+  segNum: number | null;
+  rowOrder: number | null;
+  files: ScannedVideoFile[];
+  placeholderRow?: FlowRow;
+}> {
+  const groups = new Map<
+    string,
+    { segNum: number | null; rowOrder: number | null; files: ScannedVideoFile[]; placeholderRow?: FlowRow }
+  >();
   for (const file of files || []) {
     const { label, segNum } = visualReviewGroupKey(file.name, numericSuffix);
     let g = groups.get(label);
     if (!g) {
-      g = { segNum, files: [] };
+      g = { segNum, rowOrder: null, files: [] };
       groups.set(label, g);
     }
     g.files.push(file);
+  }
+  for (const ph of placeholderItems || []) {
+    if (!groups.has(ph.key)) {
+      groups.set(ph.key, {
+        segNum: ph.segNumber,
+        rowOrder: ph.rowOrder,
+        files: [],
+        placeholderRow: ph.matchedRow,
+      });
+    }
   }
   return [...groups.entries()]
     .map(([key, val]) => ({
       key,
       segNum: val.segNum,
+      rowOrder: val.rowOrder,
       files: val.files.sort((a, b) =>
         a.relativePath.localeCompare(b.relativePath, 'zh-CN', { numeric: true }),
       ),
+      placeholderRow: val.placeholderRow,
     }))
-    .sort((a, b) => {
-      if (a.segNum !== null && b.segNum !== null && a.segNum !== b.segNum) {
-        return a.segNum - b.segNum;
-      }
-      return a.key.localeCompare(b.key, 'zh-CN', { numeric: true });
-    });
+    .sort(compareSegmentOrder);
 }
 
 /** 与 VideoKit 的 visualReviewNameGroupColor 100% 一致的子分组配色板 */
@@ -206,6 +303,56 @@ function formatGroupBadge(passCount: number, usableCount: number, rejectCount: n
   };
 }
 
+function getRowCreatedAtMs(row?: FlowRow): number {
+  if (!row?.id) return 0;
+  const m = row.id.match(/^([0-9a-z]{7,10})_/);
+  if (!m) return 0;
+  const ts = parseInt(m[1], 36);
+  return Number.isFinite(ts) && ts > 1_700_000_000_000 ? ts : 0;
+}
+
+/**
+ * 判断磁盘上的 .mp4 是否早于当前表格行粘贴/覆盖时间（即「覆盖当前表格」后沿用的同名旧成片，尚未按本表新词真正重新生成）。
+ * 注：refreshGenerated 在覆盖表格后 1~3 秒内从 Downloads 找回旧片时 mtimeMs 约等于 createdMs+1s，而真实 AI 生成至少耗时 25s+ 且 status==='done'。
+ */
+function isFileOlderThanRowPaste(file: ScannedVideoFile, row?: FlowRow): boolean {
+  if (!row || row.status === 'done') return false;
+  const createdMs = getRowCreatedAtMs(row);
+  if (!createdMs) return false;
+  return file.mtimeMs < createdMs + 15_000;
+}
+
+function isCrossBatchVideoFile(file: ScannedVideoFile, rootDir?: string): boolean {
+  if (!rootDir) return false;
+  const cleanRoot = rootDir.normalize('NFC').replace(/[\\/]+$/, '');
+  const cleanPath = file.path.normalize('NFC').replace(/\\/g, '/');
+  const normRoot = cleanRoot.replace(/\\/g, '/');
+  return Boolean(normRoot && !cleanPath.startsWith(`${normRoot}/`));
+}
+
+/**
+ * 识别两类异常混入的旧视频（排除用户已明确审过标为「✓合格/△勉强」的正常本批成片）：
+ * 1. 跨批次目录串入（如从「第十批」串入「第12批」）；
+ * 2. 原片移入「不合格」后，覆盖表格时被自动从系统 ~/Downloads 下载目录误找回的旧废片（status !== 'done' 且未标合格）。
+ */
+function isSuspectOldOrCrossBatchFile(
+  file: ScannedVideoFile,
+  row: FlowRow | undefined,
+  status: ReviewStatus | undefined,
+  rootDir?: string,
+): boolean {
+  if (isCrossBatchVideoFile(file, rootDir)) return true;
+  if (status === 'pass' || status === 'usable') return false;
+  return isFileOlderThanRowPaste(file, row);
+}
+
+function formatShortDateTime(ms: number): string {
+  if (!ms || !Number.isFinite(ms)) return '-';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /**
  * 1:1 复刻 VideoKit 的 visualReviewCard 组件：
  * - IntersectionObserver 可视区懒加载（滑出可视区自动释放解码器，保证上百个视频秒出画面不黑屏）
@@ -220,6 +367,16 @@ const VKVideoCard = React.memo(function VKVideoCard({
   hoverRate,
   hoverAudio,
   groupPlaying,
+  showCardInfo,
+  showFileName,
+  showScriptText,
+  showFinalPrompt,
+  scriptText,
+  finalPrompt,
+  isPrePasteOldVideo,
+  prePasteBadgeText,
+  isTrulyDoneInCurrentRow,
+  prePasteTooltip,
   onActivate,
   onSetStatus,
   onOpenPreview,
@@ -232,6 +389,16 @@ const VKVideoCard = React.memo(function VKVideoCard({
   hoverRate: number;
   hoverAudio: boolean;
   groupPlaying: boolean;
+  showCardInfo: boolean;
+  showFileName: boolean;
+  showScriptText: boolean;
+  showFinalPrompt: boolean;
+  scriptText?: string;
+  finalPrompt?: string;
+  isPrePasteOldVideo?: boolean;
+  prePasteBadgeText?: string;
+  isTrulyDoneInCurrentRow?: boolean;
+  prePasteTooltip?: string;
   onActivate: (filePath: string) => void;
   onSetStatus: (filePath: string, next?: ReviewStatus) => void;
   onOpenPreview: (file: ScannedVideoFile) => void;
@@ -244,7 +411,10 @@ const VKVideoCard = React.memo(function VKVideoCard({
   const [resolution, setResolution] = useState('');
   const [progress, setProgress] = useState(0);
 
-  const src = useMemo(() => mediaUrl(file.path, file.mtimeMs), [file.path, file.mtimeMs]);
+  const src = useMemo(
+    () => mediaUrl(file.path, `${file.mtimeMs}_${file.size}`),
+    [file.path, file.mtimeMs, file.size],
+  );
   const isPass = status === 'pass';
   const isUsable = status === 'usable';
   const isReject = status === 'reject';
@@ -369,8 +539,75 @@ const VKVideoCard = React.memo(function VKVideoCard({
           flexDirection: 'column',
           gap: 3,
           pointerEvents: 'none',
+          maxWidth: 'calc(100% - 12px)',
         }}
       >
+        {isPrePasteOldVideo && (
+          <span
+            title={prePasteTooltip}
+            style={{
+              padding: '2px 6px',
+              borderRadius: 4,
+              background: 'linear-gradient(135deg, #d97706, #b45309)',
+              color: '#fffbeb',
+              fontSize: 10.5,
+              fontWeight: 800,
+              boxShadow: '0 2px 6px rgba(180, 83, 9, 0.65)',
+              border: '1px solid rgba(253, 230, 138, 0.75)',
+              pointerEvents: 'auto',
+              cursor: 'help',
+              lineHeight: 1.3,
+            }}
+          >
+            {prePasteBadgeText || '⚠️ 误找回旧片·未重跑'}
+          </span>
+        )}
+        {!isPrePasteOldVideo && isTrulyDoneInCurrentRow && (
+          <span
+            style={{
+              padding: '2px 6px',
+              borderRadius: 4,
+              background: 'linear-gradient(135deg, #0284c7, #0369a1)',
+              color: '#ffffff',
+              fontSize: 10.5,
+              fontWeight: 800,
+              boxShadow: '0 2px 6px rgba(2, 132, 199, 0.55)',
+              border: '1px solid rgba(125, 211, 252, 0.65)',
+            }}
+          >
+            ✨ 本表新生成
+          </span>
+        )}
+        {(file.isRegenerated || (file.regenCount && file.regenCount > 0)) && (
+          <span
+            style={
+              isPrePasteOldVideo
+                ? {
+                    padding: '2px 6px',
+                    borderRadius: 4,
+                    background: 'rgba(51, 65, 85, 0.88)',
+                    color: '#cbd5e1',
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    border: '1px solid rgba(148, 163, 184, 0.45)',
+                  }
+                : {
+                    padding: '2px 6px',
+                    borderRadius: 4,
+                    background: 'linear-gradient(135deg, #0d9488, #0f766e)',
+                    color: '#ffffff',
+                    fontSize: 11,
+                    fontWeight: 800,
+                    boxShadow: '0 2px 6px rgba(13, 148, 136, 0.55)',
+                    border: '1px solid rgba(94, 234, 212, 0.5)',
+                  }
+            }
+          >
+            {isPrePasteOldVideo
+              ? `🕒 历史曾重跑${(file.regenCount || 0) > 1 ? ` ×${file.regenCount}` : ''}`
+              : `🔁 重生成${(file.regenCount || 0) > 1 ? ` ×${file.regenCount}` : ''}`}
+          </span>
+        )}
         {isCopy && (
           <span
             style={{
@@ -405,6 +642,7 @@ const VKVideoCard = React.memo(function VKVideoCard({
       {/* 9:16 视频画面区域 */}
       {inView ? (
         <video
+          key={src}
           ref={videoRef}
           src={src}
           preload="metadata"
@@ -475,21 +713,113 @@ const VKVideoCard = React.memo(function VKVideoCard({
         }}
       />
 
-      {/* 文件名与分辨率行 */}
-      <div
-        title={`${file.name}\n右键可打开菜单（在访达中定位、复制文件名、标为淘汰等）`}
-        style={{
-          padding: '5px 6px',
-          fontSize: 10,
-          color: '#e2e8f0',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {file.name}{' '}
-        {resolution ? <span style={{ color: '#94a3b8' }}>{resolution}</span> : null}
-      </div>
+      {/* 画面下方信息区（受总开关及「文件名字 / 文案内容 / 最终描述词」独立开关控制） */}
+      {showCardInfo && (showFileName || showScriptText || showFinalPrompt) && (
+        <div
+          onDoubleClick={(e) => e.stopPropagation()}
+          style={{
+            padding: '5px 6px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            userSelect: 'text',
+          }}
+        >
+          {showFileName && (
+            <div
+              title={`${file.name}\n右键可打开菜单（在访达中定位、复制文件名、标为淘汰等）`}
+              style={{
+                fontSize: 10,
+                color: '#e2e8f0',
+                whiteSpace: 'normal',
+                wordBreak: 'break-all',
+                lineHeight: 1.35,
+              }}
+            >
+              {file.name}{' '}
+              {resolution ? <span style={{ color: '#94a3b8' }}>{resolution}</span> : null}
+            </div>
+          )}
+
+          {showScriptText && (
+            <div
+              title={
+                scriptText
+                  ? `文案内容：\n${scriptText}`
+                  : finalPrompt
+                    ? '当前描述词中未识别到独立台词引号/标记，可开启「最终描述词」查看完整内容'
+                    : '当前视频未匹配到对应的任务行文案'
+              }
+              style={{
+                padding: '4px 6px',
+                borderRadius: 4,
+                background: 'rgba(14, 116, 144, 0.16)',
+                borderLeft: '2.5px solid #38bdf8',
+                fontSize: 11.5,
+                color: scriptText ? '#f8fafc' : '#64748b',
+                lineHeight: 1.45,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              <span
+                style={{
+                  display: 'inline-block',
+                  marginRight: 5,
+                  padding: '0 4px',
+                  borderRadius: 3,
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  lineHeight: 1.4,
+                  background: 'rgba(56, 189, 248, 0.2)',
+                  color: '#7dd3fc',
+                  verticalAlign: 'baseline',
+                }}
+              >
+                文案
+              </span>
+              {scriptText || (finalPrompt ? '（未提取到独立文案，可点开最终描述词）' : '（无关联文案）')}
+            </div>
+          )}
+
+          {showFinalPrompt && (
+            <div
+              title={finalPrompt || '当前视频未匹配到对应的任务描述词'}
+              style={{
+                padding: '4px 6px',
+                borderRadius: 4,
+                background: 'rgba(30, 41, 59, 0.78)',
+                borderLeft: '2.5px solid #a78bfa',
+                fontSize: 10.5,
+                color: finalPrompt ? '#cbd5e1' : '#64748b',
+                lineHeight: 1.4,
+                maxHeight: 130,
+                overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              <span
+                style={{
+                  display: 'inline-block',
+                  marginRight: 5,
+                  padding: '0 4px',
+                  borderRadius: 3,
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  lineHeight: 1.4,
+                  background: 'rgba(167, 139, 250, 0.22)',
+                  color: '#ddd6fe',
+                  verticalAlign: 'baseline',
+                }}
+              >
+                最终描述词
+              </span>
+              {finalPrompt || '（无关联描述词）'}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* VideoKit 同款底部双大按钮：✓ 合格 | △ 勉强（40px 高，大字易点；未标记默认视为不合格） */}
       <div
@@ -563,6 +893,506 @@ const VKVideoCard = React.memo(function VKVideoCard({
           △ 勉强
         </button>
       </div>
+    </article>
+  );
+});
+
+/**
+ * 原位占位卡片（与 VKVideoCard 同宽、同 9:16 比例）：
+ * 无论「按文件夹分组」还是「按文件名分组」，当某个序号的片段已移入「不合格」目录或尚未生成视频时，
+ * 直接在该片段原本应该所处的位置（如 片段15 与 片段17 之间）原位展示，不再被拆到末尾独立区域。
+ */
+const InPlaceProblemCard = React.memo(function InPlaceProblemCard({
+  segmentLabel,
+  suiteName,
+  row,
+  cardWidth,
+  hoverRate,
+  hoverAudio,
+  showCardInfo,
+  showFileName,
+  showScriptText,
+  showFinalPrompt,
+  scriptText,
+  finalPrompt,
+  onToggleMarkRegen,
+  onDirectRegenerate,
+  onEditRow,
+  onRescueRejected,
+  onOpenPreview,
+  onLocateRejected,
+}: {
+  segmentLabel: string;
+  suiteName: string;
+  row?: FlowRow;
+  cardWidth: number;
+  hoverRate: number;
+  hoverAudio: boolean;
+  showCardInfo: boolean;
+  showFileName: boolean;
+  showScriptText: boolean;
+  showFinalPrompt: boolean;
+  scriptText?: string;
+  finalPrompt?: string;
+  onToggleMarkRegen: (row: FlowRow) => void;
+  onDirectRegenerate: (row: FlowRow) => void;
+  onEditRow: (row: FlowRow) => void;
+  onRescueRejected: (row: FlowRow) => void;
+  onOpenPreview: (file: ScannedVideoFile) => void;
+  onLocateRejected: (filePath: string) => void;
+}) {
+  const isMovedRejected = isRowMovedToRejected(row);
+  const rowMarked = isRowMarkedForRegen(row);
+  const rowRunning = isRowRegeneratingNow(row);
+  const rejectedPath = row?.rejectedOutputPath || '';
+  const rejectedFileName = rejectedPath ? rejectedPath.split(/[/\\]/).pop() || '' : '';
+  const displayName =
+    rejectedFileName || (row?.groupName ? `${row.groupName}.mp4` : `${suiteName} - ${segmentLabel}`);
+
+  const borderColor = rowRunning
+    ? '#3b82f6'
+    : rowMarked
+      ? '#a855f7'
+      : isMovedRejected
+        ? '#fb7185'
+        : '#f87171';
+
+  return (
+    <article
+      style={{
+        position: 'relative',
+        width: cardWidth,
+        flex: `0 0 ${cardWidth}px`,
+        border: `2px ${rowRunning ? 'solid' : 'dashed'} ${borderColor}`,
+        borderRadius: 7,
+        overflow: 'hidden',
+        background: '#10121b',
+        boxShadow: isMovedRejected
+          ? '0 0 10px rgba(251, 113, 133, 0.25)'
+          : '0 0 10px rgba(248, 113, 113, 0.22)',
+      }}
+    >
+      {/* 左上角状态角标 */}
+      <div
+        style={{
+          position: 'absolute',
+          zIndex: 3,
+          top: 6,
+          left: 6,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 3,
+          pointerEvents: 'none',
+        }}
+      >
+        <span
+          style={{
+            padding: '2px 6px',
+            borderRadius: 4,
+            background: isMovedRejected ? '#be123c' : '#b91c1c',
+            color: '#ffffff',
+            fontSize: 11,
+            fontWeight: 800,
+            boxShadow: '0 2px 6px rgba(0, 0, 0, 0.45)',
+          }}
+        >
+          {isMovedRejected ? '🗑️ 在「不合格」' : '⚠️ 缺失未生成'}
+        </span>
+        {rowRunning && (
+          <span
+            style={{
+              padding: '2px 6px',
+              borderRadius: 4,
+              background: '#2563eb',
+              color: '#ffffff',
+              fontSize: 10.5,
+              fontWeight: 800,
+            }}
+          >
+            🔄 重生成中…
+          </span>
+        )}
+        {!rowRunning && rowMarked && (
+          <span
+            style={{
+              padding: '2px 6px',
+              borderRadius: 4,
+              background: '#7c3aed',
+              color: '#ffffff',
+              fontSize: 10.5,
+              fontWeight: 800,
+            }}
+          >
+            ⏳ 已标待生成
+          </span>
+        )}
+      </div>
+
+      {/* 9:16 画面区：不合格目录已有成片时直接原位可悬停播放；未生成时显示同尺寸缺失占位 */}
+      {rejectedPath ? (
+        <div
+          style={{ position: 'relative', width: '100%', aspectRatio: '9 / 16', background: '#000' }}
+          title="悬停倍速预览已淘汰成片 · 双击打开大窗原声预览"
+          onDoubleClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenPreview({
+              path: rejectedPath,
+              name: rejectedFileName || row?.groupName || segmentLabel,
+              relativePath: rejectedPath,
+              suiteName,
+              segmentKey: normalizeSegmentKey(row?.groupName || segmentLabel),
+              mtimeMs: row?.updatedAt || Date.now(),
+              size: 0,
+            });
+          }}
+        >
+          <video
+            key={`${rejectedPath}_${row?.updatedAt || 0}`}
+            src={mediaUrl(rejectedPath, row?.updatedAt)}
+            preload="metadata"
+            loop
+            playsInline
+            muted={!hoverAudio}
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              if (v.paused && v.currentTime === 0) {
+                try {
+                  v.currentTime = 0.05;
+                } catch {}
+              }
+            }}
+            onMouseEnter={(e) => {
+              const v = e.currentTarget;
+              try {
+                v.currentTime = 0;
+              } catch {}
+              v.playbackRate = hoverRate || 2;
+              v.preservesPitch = true;
+              v.muted = !hoverAudio;
+              v.play().catch(() => {
+                v.muted = true;
+                v.play().catch(() => {});
+              });
+            }}
+            onMouseLeave={(e) => {
+              const v = e.currentTarget;
+              v.pause();
+              try {
+                v.currentTime = 0.05;
+              } catch {}
+            }}
+            style={{
+              display: 'block',
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+              cursor: 'pointer',
+              opacity: 0.85,
+            }}
+          />
+          <div
+            style={{
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              bottom: 0,
+              padding: '4px 6px',
+              background: 'linear-gradient(180deg, transparent, rgba(136, 19, 55, 0.9))',
+              color: '#ffe4e6',
+              fontSize: 10.5,
+              fontWeight: 700,
+              textAlign: 'center',
+              pointerEvents: 'none',
+            }}
+          >
+            🗑️ 已移入「不合格」目录
+          </div>
+        </div>
+      ) : (
+        <div
+          style={{
+            width: '100%',
+            aspectRatio: '9 / 16',
+            background: isMovedRejected
+              ? 'linear-gradient(180deg, rgba(136, 19, 55, 0.35), rgba(15, 23, 42, 0.96))'
+              : 'linear-gradient(180deg, rgba(127, 29, 29, 0.35), rgba(15, 23, 42, 0.96))',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '12px 10px',
+            textAlign: 'center',
+            gap: 8,
+          }}
+        >
+          <span style={{ fontSize: 28 }}>{isMovedRejected ? '🗑️' : '🚨'}</span>
+          <strong style={{ fontSize: 13, color: isMovedRejected ? '#fda4af' : '#fca5a5' }}>
+            {segmentLabel}
+          </strong>
+          <span
+            style={{
+              padding: '2px 8px',
+              borderRadius: 4,
+              fontSize: 11,
+              fontWeight: 700,
+              background: rowRunning
+                ? 'rgba(37, 99, 235, 0.25)'
+                : row?.status === 'failed'
+                  ? 'rgba(239, 68, 68, 0.25)'
+                  : 'rgba(245, 158, 11, 0.18)',
+              color: rowRunning ? '#93c5fd' : row?.status === 'failed' ? '#fca5a5' : '#fde68a',
+              border: '1px solid rgba(255, 255, 255, 0.12)',
+              wordBreak: 'break-word',
+            }}
+          >
+            {rowRunning
+              ? '🔄 正在后台生成中…'
+              : isMovedRejected
+                ? '成片已移入「不合格」'
+                : row?.status === 'failed'
+                  ? `❌ 生成失败${row.message ? `：${row.message}` : ''}`
+                  : row
+                    ? '⏳ 尚未生成视频'
+                    : '📂 文件夹缺少此序号成片'}
+          </span>
+          {row?.imageName && (
+            <div
+              style={{
+                fontSize: 10.5,
+                color: '#94a3b8',
+                wordBreak: 'break-all',
+                lineHeight: 1.35,
+              }}
+            >
+              🖼️ {row.imageName}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 画面下方信息区（与正常视频卡完全一致，受顶部总开关与 3 个子开关控制） */}
+      {showCardInfo && (showFileName || showScriptText || showFinalPrompt) && (
+        <div
+          onDoubleClick={(e) => e.stopPropagation()}
+          style={{
+            padding: '5px 6px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            userSelect: 'text',
+            borderTop: '1px solid #1e293b',
+          }}
+        >
+          {showFileName && (
+            <div
+              title={displayName}
+              style={{
+                fontSize: 10,
+                color: isMovedRejected ? '#fda4af' : '#fca5a5',
+                whiteSpace: 'normal',
+                wordBreak: 'break-all',
+                lineHeight: 1.35,
+              }}
+            >
+              {displayName}
+            </div>
+          )}
+
+          {showScriptText && (
+            <div
+              title={scriptText ? `文案内容：\n${scriptText}` : undefined}
+              style={{
+                padding: '4px 6px',
+                borderRadius: 4,
+                background: 'rgba(14, 116, 144, 0.16)',
+                borderLeft: '2.5px solid #38bdf8',
+                fontSize: 11.5,
+                color: scriptText ? '#f8fafc' : '#64748b',
+                lineHeight: 1.45,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              <span
+                style={{
+                  display: 'inline-block',
+                  marginRight: 5,
+                  padding: '0 4px',
+                  borderRadius: 3,
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  lineHeight: 1.4,
+                  background: 'rgba(56, 189, 248, 0.2)',
+                  color: '#7dd3fc',
+                }}
+              >
+                文案
+              </span>
+              {scriptText || (finalPrompt ? '（未提取到独立文案，可点开最终描述词）' : '（无关联文案）')}
+            </div>
+          )}
+
+          {showFinalPrompt && (
+            <div
+              title={finalPrompt || undefined}
+              style={{
+                padding: '4px 6px',
+                borderRadius: 4,
+                background: 'rgba(30, 41, 59, 0.78)',
+                borderLeft: '2.5px solid #a78bfa',
+                fontSize: 10.5,
+                color: finalPrompt ? '#cbd5e1' : '#64748b',
+                lineHeight: 1.4,
+                maxHeight: 130,
+                overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              <span
+                style={{
+                  display: 'inline-block',
+                  marginRight: 5,
+                  padding: '0 4px',
+                  borderRadius: 3,
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  lineHeight: 1.4,
+                  background: 'rgba(167, 139, 250, 0.22)',
+                  color: '#ddd6fe',
+                }}
+              >
+                最终描述词
+              </span>
+              {finalPrompt || '（无关联描述词）'}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 底部快捷操作区 */}
+      {row && (
+        <div style={{ borderTop: '1px solid #1e293b', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
+            <button
+              type="button"
+              disabled={rowRunning}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDirectRegenerate(row);
+              }}
+              style={{
+                minHeight: 34,
+                border: 0,
+                borderRight: '1px solid #1e293b',
+                cursor: rowRunning ? 'default' : 'pointer',
+                fontSize: 11.5,
+                fontWeight: 800,
+                background: rowRunning
+                  ? '#1d4ed8'
+                  : 'linear-gradient(180deg, #f97316 0%, #ea580c 100%)',
+                color: '#ffffff',
+              }}
+            >
+              {rowRunning ? '🔄 生成中…' : isMovedRejected ? '🚀 立即重跑' : '🚀 立即生成'}
+            </button>
+            <button
+              type="button"
+              disabled={rowRunning}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleMarkRegen(row);
+              }}
+              style={{
+                minHeight: 34,
+                border: 0,
+                cursor: rowRunning ? 'default' : 'pointer',
+                fontSize: 11.5,
+                fontWeight: 700,
+                background: rowMarked ? '#6d28d9' : 'rgba(245, 158, 11, 0.18)',
+                color: rowMarked ? '#ffffff' : '#fde68a',
+              }}
+            >
+              {rowMarked ? '⏳ 取消待生' : '⏳ 标待生成'}
+            </button>
+          </div>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isMovedRejected
+                ? rejectedPath
+                  ? '1fr 1fr auto'
+                  : '1fr 1fr'
+                : '1fr',
+              borderTop: '1px solid #1e293b',
+            }}
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEditRow(row);
+              }}
+              style={{
+                minHeight: 28,
+                border: 0,
+                borderRight: isMovedRejected ? '1px solid #1e293b' : 0,
+                cursor: 'pointer',
+                fontSize: 11,
+                background: 'rgba(59, 130, 246, 0.14)',
+                color: '#93c5fd',
+                fontWeight: 600,
+              }}
+            >
+              ✏️ 改词重跑
+            </button>
+            {isMovedRejected && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRescueRejected(row);
+                }}
+                title="将视频从「不合格」文件夹移回原套文件夹，并标为「✓ 合格」"
+                style={{
+                  minHeight: 28,
+                  border: 0,
+                  borderRight: rejectedPath ? '1px solid #1e293b' : 0,
+                  cursor: 'pointer',
+                  fontSize: 11,
+                  background: 'rgba(22, 163, 74, 0.22)',
+                  color: '#86efac',
+                  fontWeight: 700,
+                }}
+              >
+                ✓ 救回合格
+              </button>
+            )}
+            {isMovedRejected && rejectedPath && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onLocateRejected(rejectedPath);
+                }}
+                title="在访达中定位不合格文件"
+                style={{
+                  minHeight: 28,
+                  padding: '0 7px',
+                  border: 0,
+                  cursor: 'pointer',
+                  fontSize: 11,
+                  background: 'rgba(255, 255, 255, 0.06)',
+                  color: '#cbd5e1',
+                }}
+              >
+                📂
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </article>
   );
 });
@@ -771,22 +1601,39 @@ export interface VisualReviewModalProps {
   open: boolean;
   onClose: () => void;
   outputDir: string;
+  initialReviewDir?: string;
+  vkBatchGroups?: string[];
   rows: FlowRow[];
   running: boolean;
   onSelectAndFocusRows: (rowIds: string[]) => void;
+  onPushToVk?: (opts?: {
+    scope?: 'all' | 'suite' | 'selected' | 'approved';
+    suiteName?: string;
+    rowIds?: string[];
+    folderMode?: 'suite' | 'selected_assets';
+    autoAnalyze?: boolean;
+  }) => void;
 }
 
 export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
   open,
   onClose,
   outputDir,
+  initialReviewDir,
+  vkBatchGroups = [],
   rows,
   running,
   onSelectAndFocusRows,
+  onPushToVk,
 }) => {
   const [loading, setLoading] = useState(false);
+  const [excludeVkGroups, setExcludeVkGroups] = useState(false);
   const [customDir, setCustomDir] = useState<string>('');
+  useEffect(() => {
+    if (initialReviewDir) setCustomDir(initialReviewDir);
+  }, [initialReviewDir]);
   const [onlyCurrentTasks, setOnlyCurrentTasks] = useState<boolean>(true);
+  const [includeOldVersions] = useState(false);
   const [rootDir, setRootDir] = useState('');
   const [batchName, setBatchName] = useState('');
   const [files, setFiles] = useState<ScannedVideoFile[]>([]);
@@ -806,11 +1653,85 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
   const [numericSuffix, setNumericSuffix] = useState<boolean>(false);
   const [suiteQuery, setSuiteQuery] = useState('');
   const [suiteNeedsReviewOnly, setSuiteNeedsReviewOnly] = useState(false);
+  const [suiteApprovedOnly, setSuiteApprovedOnly] = useState(false);
+  const [suiteHasVideoOnly, setSuiteHasVideoOnly] = useState(false);
   const [groupNeedsReviewOnly, setGroupNeedsReviewOnly] = useState(false);
+  const [vkReturnedOnly, setVkReturnedOnly] = useState(false);
+  const [rejectedMovedOnly, setRejectedMovedOnly] = useState(false);
+  const [markedRegenOnly, setMarkedRegenOnly] = useState(false);
+  const [regeneratedOnly, setRegeneratedOnly] = useState(false);
+  const [prePasteOldOnly, setPrePasteOldOnly] = useState(false);
   const [hoverRate, setHoverRate] = useState<number>(2);
   const [hoverAudio, setHoverAudio] = useState<boolean>(true);
   const [groupHoverPreview, setGroupHoverPreview] = useState<boolean>(true); // VideoKit 默认开启同组 4× 静音联播
   const [cardWidth, setCardWidth] = useState<number>(210);
+  // 画面下方文字信息显示开关：总开关（默认开） + 三个独立子项（默认开启「文件名字」与「文案内容」，关闭「最终描述词」）
+  const [cardInfoMaster, setCardInfoMaster] = useState<boolean>(
+    () => localStorage.getItem('flowPool_vr_cardInfoMaster') !== '0',
+  );
+  const [showCardFileName, setShowCardFileName] = useState<boolean>(
+    () => localStorage.getItem('flowPool_vr_showCardFileName') !== '0',
+  );
+  const [showCardScript, setShowCardScript] = useState<boolean>(
+    () => localStorage.getItem('flowPool_vr_showCardScript') !== '0',
+  );
+  const [showCardPrompt, setShowCardPrompt] = useState<boolean>(
+    () => localStorage.getItem('flowPool_vr_showCardPrompt') === '1',
+  );
+
+  const handleToggleCardInfoMaster = useCallback(
+    (next: boolean) => {
+      setCardInfoMaster(next);
+      localStorage.setItem('flowPool_vr_cardInfoMaster', next ? '1' : '0');
+      if (next && !showCardFileName && !showCardScript && !showCardPrompt) {
+        setShowCardFileName(true);
+        setShowCardScript(true);
+        localStorage.setItem('flowPool_vr_showCardFileName', '1');
+        localStorage.setItem('flowPool_vr_showCardScript', '1');
+      }
+    },
+    [showCardFileName, showCardScript, showCardPrompt],
+  );
+
+  const handleToggleCardInfoItem = useCallback(
+    (item: 'fileName' | 'script' | 'prompt') => {
+      if (!cardInfoMaster) {
+        setCardInfoMaster(true);
+        localStorage.setItem('flowPool_vr_cardInfoMaster', '1');
+        if (item === 'fileName') {
+          setShowCardFileName(true);
+          localStorage.setItem('flowPool_vr_showCardFileName', '1');
+        } else if (item === 'script') {
+          setShowCardScript(true);
+          localStorage.setItem('flowPool_vr_showCardScript', '1');
+        } else {
+          setShowCardPrompt(true);
+          localStorage.setItem('flowPool_vr_showCardPrompt', '1');
+        }
+        return;
+      }
+      if (item === 'fileName') {
+        setShowCardFileName((prev) => {
+          const next = !prev;
+          localStorage.setItem('flowPool_vr_showCardFileName', next ? '1' : '0');
+          return next;
+        });
+      } else if (item === 'script') {
+        setShowCardScript((prev) => {
+          const next = !prev;
+          localStorage.setItem('flowPool_vr_showCardScript', next ? '1' : '0');
+          return next;
+        });
+      } else {
+        setShowCardPrompt((prev) => {
+          const next = !prev;
+          localStorage.setItem('flowPool_vr_showCardPrompt', next ? '1' : '0');
+          return next;
+        });
+      }
+    },
+    [cardInfoMaster],
+  );
   const [preserveSelectedHierarchy, setPreserveSelectedHierarchy] = useState<boolean>(true);
   const [preserveRejectHierarchy, setPreserveRejectHierarchy] = useState<boolean>(true);
   const [collapsedSuites, setCollapsedSuites] = useState<Record<string, boolean>>({});
@@ -841,6 +1762,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
   const [editingRow, setEditingRow] = useState<{
     row: FlowRow;
     prompt: string;
+    spokenScript?: string;
     imageName: string;
     imagePath?: string;
     groupName: string;
@@ -854,7 +1776,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
       if (!targetDir) return;
       setLoading(true);
       try {
-        const res = await IPC.send('flowPoolVisualReviewScan', targetDir, filterCurrent);
+        const res = await IPC.send('flowPoolVisualReviewScan', targetDir, filterCurrent, includeOldVersions);
         setRootDir(res.rootDir);
         setBatchName(res.batchName);
         setFiles(res.files || []);
@@ -870,7 +1792,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         setLoading(false);
       }
     },
-    [customDir, outputDir, onlyCurrentTasks],
+    [customDir, outputDir, onlyCurrentTasks, includeOldVersions],
   );
 
   useEffect(() => {
@@ -878,6 +1800,34 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
       loadReviewData(customDir || outputDir, onlyCurrentTasks);
     }
   }, [open, customDir, outputDir, onlyCurrentTasks, loadReviewData]);
+
+  // 当后台有片段重新生成完成时，自动刷新审核目录文件列表，实时显示新视频与「🔁 已重新生成」标记
+  const rowsDoneSignature = useMemo(
+    () =>
+      rows
+        .filter((r) => r.status === 'done' || r.status === 'generated')
+        .map((r) => `${r.id}:${r.outputPath || ''}:${r.regenCount || 0}:${r.updatedAt || 0}`)
+        .join('|'),
+    [rows],
+  );
+  const prevDoneSigRef = useRef<string>('');
+  useEffect(() => {
+    if (!open) {
+      prevDoneSigRef.current = rowsDoneSignature;
+      return;
+    }
+    if (prevDoneSigRef.current && prevDoneSigRef.current !== rowsDoneSignature) {
+      loadReviewData(customDir || outputDir, onlyCurrentTasks);
+    }
+    prevDoneSigRef.current = rowsDoneSignature;
+  }, [open, rowsDoneSignature, customDir, outputDir, onlyCurrentTasks, loadReviewData]);
+
+  const [scriptStoreVer, setScriptStoreVer] = useState(0);
+  useEffect(() => {
+    const onScriptStoreChange = () => setScriptStoreVer((v) => v + 1);
+    window.addEventListener(SPOKEN_SCRIPT_EVENT, onScriptStoreChange);
+    return () => window.removeEventListener(SPOKEN_SCRIPT_EVENT, onScriptStoreChange);
+  }, []);
 
   // 点击空白处关闭右键菜单
   useEffect(() => {
@@ -901,6 +1851,10 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     },
     [rootDir, batchName],
   );
+
+  const handleCardContextMenu = useCallback((e: React.MouseEvent, file: ScannedVideoFile) => {
+    setContextMenu({ x: e.clientX, y: e.clientY, file });
+  }, []);
 
   const handleSetFileStatus = useCallback(
     (filePath: string, next?: ReviewStatus) => {
@@ -934,17 +1888,72 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
   const rowIndex = useMemo(() => {
     const bySuiteSeg = new Map<string, FlowRow>();
     const bySeg = new Map<string, FlowRow>();
-    for (const r of rows) {
+    const byPath = new Map<string, FlowRow>();
+    const scriptByRowId = new Map<string, string>();
+    const rowOrderById = new Map<string, number>();
+    rows.forEach((r, idx) => {
+      rowOrderById.set(r.id, idx);
+      if (r.outputPath) byPath.set(r.outputPath.normalize('NFC'), r);
+      if (Array.isArray(r.outputPaths)) {
+        for (const p of r.outputPaths) {
+          if (p) byPath.set(p.normalize('NFC'), r);
+        }
+      }
       const ssk = normalizeSuiteSegmentKey(r.groupName);
       if (ssk && !bySuiteSeg.has(ssk)) bySuiteSeg.set(ssk, r);
       const sk = normalizeSegmentKey(r.groupName);
       if (sk && !bySeg.has(sk)) bySeg.set(sk, r);
-    }
-    return { bySuiteSeg, bySeg };
-  }, [rows]);
+      scriptByRowId.set(r.id, getEffectiveSpokenScript(r));
+    });
+    return { bySuiteSeg, bySeg, byPath, scriptByRowId, rowOrderById };
+  }, [rows, scriptStoreVer]);
 
-  // 组装与 VideoKit visualReviewBuildSuites 一致的「套 -> 片段组」结构
-  const suites = useMemo<SuiteBucket[]>(() => {
+  const resolveRowInfoFromRow = useCallback(
+    (matched?: FlowRow) => {
+      if (!matched) return { scriptText: '', finalPrompt: '' };
+      return {
+        scriptText: rowIndex.scriptByRowId.get(matched.id) ?? '',
+        finalPrompt: String(matched.prompt || '').trim(),
+      };
+    },
+    [rowIndex],
+  );
+
+  const resolveCardRowInfo = useCallback(
+    (file: ScannedVideoFile, fallbackRow?: FlowRow) => {
+      const ssk = normalizeSuiteSegmentKey(file.relativePath || file.name);
+      const matched =
+        rowIndex.byPath.get(file.path.normalize('NFC')) ||
+        (ssk ? rowIndex.bySuiteSeg.get(ssk) : undefined) ||
+        (file.segmentKey ? rowIndex.bySeg.get(file.segmentKey) : undefined) ||
+        fallbackRow;
+      const info = resolveRowInfoFromRow(matched);
+      const st = statuses[file.path];
+      const crossBatch = isCrossBatchVideoFile(file, rootDir);
+      const isPrePasteOldVideo = isSuspectOldOrCrossBatchFile(file, matched, st, rootDir);
+      const createdMs = getRowCreatedAtMs(matched);
+      const prePasteBadgeText = crossBatch
+        ? '⚠️ 跨批串入旧片'
+        : '⚠️ 下载夹误找回旧片';
+      const prePasteTooltip = isPrePasteOldVideo
+        ? crossBatch
+          ? `视频真实路径：${file.path}\n当前审核目录：${rootDir}\n说明：此视频来自其他批次文件夹（非当前批次目录），因此口播与当前批次文案不一致！`
+          : `视频文件时间：${formatShortDateTime(file.mtimeMs)}\n当前表格时间：${formatShortDateTime(createdMs)}\n说明：原片移入「不合格」后，覆盖表格时程序从系统「~/Downloads 下载文件夹」误找回了之前残留的同名旧废片（并未真正按新词重新生成）！\n请点右上角「重新生成」或顶部一键重跑这批误找回旧片。`
+        : undefined;
+      return {
+        ...info,
+        matchedRow: matched,
+        isPrePasteOldVideo,
+        prePasteBadgeText,
+        isTrulyDoneInCurrentRow: matched?.status === 'done',
+        prePasteTooltip,
+      };
+    },
+    [rowIndex, resolveRowInfoFromRow, statuses, rootDir],
+  );
+
+  // 组装与 VideoKit visualReviewBuildSuites 一致的「套 -> 片段组」结构（缺失与已移入不合格的片段均在原序号位置原位混排）
+  const allSuites = useMemo<SuiteBucket[]>(() => {
     const suiteMap = new Map<
       string,
       {
@@ -964,75 +1973,205 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
       return s;
     };
 
+    const getOrCreateTargetFolderGroup = (suite: {
+      suiteName: string;
+      groupMap: Map<string, SegmentCandidateGroup>;
+    }): SegmentCandidateGroup => {
+      const rootFolder = suite.groupMap.get('文件夹：套根目录');
+      if (rootFolder) return rootFolder;
+      let best: SegmentCandidateGroup | undefined;
+      for (const candidate of suite.groupMap.values()) {
+        if (!best || candidate.files.length > best.files.length) {
+          best = candidate;
+        }
+      }
+      if (best) return best;
+      const fallbackKey = '文件夹：套根目录';
+      const created: SegmentCandidateGroup = {
+        key: fallbackKey,
+        rawKey: `${suite.suiteName}::${fallbackKey}`,
+        suiteName: suite.suiteName,
+        segNumber: null,
+        rowOrder: null,
+        files: [],
+        placeholderItems: [],
+      };
+      suite.groupMap.set(fallbackKey, created);
+      return created;
+    };
+
     for (const f of files) {
-      const suite = ensureSuite(f.suiteName);
+      const ssk = normalizeSuiteSegmentKey(f.relativePath || f.name);
+      const matchedRow =
+        rowIndex.byPath.get(f.path.normalize('NFC')) ||
+        (ssk ? rowIndex.bySuiteSeg.get(ssk) : undefined) ||
+        (f.segmentKey ? rowIndex.bySeg.get(f.segmentKey) : undefined);
+      const taskName = String(matchedRow?.groupName || '')
+        .replace(/\.mp4$/i, '')
+        .trim();
+      const firstDash = taskName.indexOf('-');
+      const taskSuite = taskName
+        ? firstDash > 0
+          ? taskName.slice(0, firstDash).trim()
+          : taskName
+        : '';
+      const suite = ensureSuite(taskSuite || f.suiteName);
       const suiteMode = suiteGroupingModes[suite.suiteName] || groupingMode;
-      const { label: groupLabel, segNum } =
+      const primaryFile = f.path.split(/[/\\]/).includes('_旧视频回收站')
+        ? files.find(
+            (candidate) =>
+              !candidate.path.split(/[/\\]/).includes('_旧视频回收站') &&
+              candidate.segmentKey === f.segmentKey,
+          )
+        : undefined;
+      const { label: rawGroupLabel, segNum } =
         suiteMode === 'folder'
-          ? { label: visualReviewFolderGroupKey(f, suite.suiteName), segNum: null }
+          ? { label: visualReviewFolderGroupKey(primaryFile || f, suite.suiteName), segNum: null }
           : visualReviewGroupKey(f.name, numericSuffix);
+      const groupLabel = rawGroupLabel;
+      const rOrder = matchedRow ? (rowIndex.rowOrderById.get(matchedRow.id) ?? null) : null;
       let grp = suite.groupMap.get(groupLabel);
       if (!grp) {
-        const ssk = normalizeSuiteSegmentKey(f.relativePath || f.name);
-        const matchedRow =
-          (ssk ? rowIndex.bySuiteSeg.get(ssk) : undefined) ||
-          (f.segmentKey ? rowIndex.bySeg.get(f.segmentKey) : undefined);
         if (matchedRow) suite.matchedRowIds.add(matchedRow.id);
         grp = {
           key: groupLabel,
           rawKey: `${suite.suiteName}::${groupLabel}`,
           suiteName: suite.suiteName,
           segNumber: segNum,
+          rowOrder: rOrder,
           files: [],
           matchedRow,
         };
         suite.groupMap.set(groupLabel, grp);
       } else {
-        const ssk = normalizeSuiteSegmentKey(f.relativePath || f.name);
-        const matchedRow =
-          (ssk ? rowIndex.bySuiteSeg.get(ssk) : undefined) ||
-          (f.segmentKey ? rowIndex.bySeg.get(f.segmentKey) : undefined);
-        if (matchedRow) suite.matchedRowIds.add(matchedRow.id);
+        if (matchedRow) {
+          suite.matchedRowIds.add(matchedRow.id);
+          if (grp.rowOrder == null && rOrder != null) grp.rowOrder = rOrder;
+        }
       }
       grp.files.push(f);
     }
 
-    // 找出当前任务表格中尚未生成任何视频文件的「缺失片段」
+    // 找出任务表格中「已移入不合格目录」或「尚未生成任何视频文件」的片段，按其原始片段序号原位并入对应套（按文件夹分组时直接进入该文件夹子组，按文件名分组时直接排在相邻片段之间）
     const allMatchedRowIds = new Set<string>();
     for (const s of suiteMap.values()) {
       for (const id of s.matchedRowIds) allMatchedRowIds.add(id);
     }
 
     const missingBySuite = new Map<string, FlowRow[]>();
-    if (scanMeta.filteredToCurrentTasks || suiteMap.size === 0) {
-      for (const r of rows) {
-        if (allMatchedRowIds.has(r.id)) continue;
-        const sk = normalizeSegmentKey(r.groupName);
-        const ssk = normalizeSuiteSegmentKey(r.groupName);
-        const hasFile = files.some(
-          (f) => (sk && f.segmentKey === sk) || (ssk && normalizeSuiteSegmentKey(f.relativePath) === ssk),
-        );
-        if (hasFile) continue;
-        const g = String(r.groupName || '').replace(/\.mp4$/i, '').trim();
-        const dashIdx = g.lastIndexOf('-');
-        const suiteName = (dashIdx > 0 ? g.slice(0, dashIdx) : g).trim() || '未分套';
+    const rejectedMovedBySuite = new Map<string, FlowRow[]>();
+    const includeAllTaskSuites = scanMeta.filteredToCurrentTasks || suiteMap.size === 0;
+    for (const r of rows) {
+      if (allMatchedRowIds.has(r.id)) continue;
+      const sk = normalizeSegmentKey(r.groupName);
+      const ssk = normalizeSuiteSegmentKey(r.groupName);
+      const hasFile = files.some(
+        (f) =>
+          (sk && f.segmentKey === sk) ||
+          (ssk && normalizeSuiteSegmentKey(f.relativePath) === ssk),
+      );
+      if (hasFile) continue;
+      const g = String(r.groupName || '')
+        .replace(/\.mp4$/i, '')
+        .trim();
+      const dashIdx = g.indexOf('-');
+      const suiteName = (dashIdx > 0 ? g.slice(0, dashIdx) : g).trim() || '未分套';
+      if (!includeAllTaskSuites && !suiteMap.has(suiteName)) continue;
+
+      if (isRowMovedToRejected(r)) {
+        const rejArr = rejectedMovedBySuite.get(suiteName) || [];
+        rejArr.push(r);
+        rejectedMovedBySuite.set(suiteName, rejArr);
+      } else {
         const arr = missingBySuite.get(suiteName) || [];
         arr.push(r);
         missingBySuite.set(suiteName, arr);
+      }
+
+      const suite = ensureSuite(suiteName);
+      const suiteMode = suiteGroupingModes[suite.suiteName] || groupingMode;
+      const { label: rawLabel, segNum } = visualReviewGroupKey(g || r.groupName, numericSuffix);
+      const rOrder = rowIndex.rowOrderById.get(r.id) ?? null;
+      suite.matchedRowIds.add(r.id);
+
+      if (suiteMode === 'folder') {
+        const targetFolderGrp = getOrCreateTargetFolderGroup(suite);
+        if (!targetFolderGrp.placeholderItems) targetFolderGrp.placeholderItems = [];
+        const existingPh = new Set(targetFolderGrp.placeholderItems.map((p) => p.key));
+        const phKey = existingPh.has(rawLabel) ? `${rawLabel} (${r.groupName || r.id})` : rawLabel;
+        targetFolderGrp.placeholderItems.push({
+          key: phKey,
+          segNumber: segNum,
+          rowOrder: rOrder,
+          matchedRow: r,
+        });
+      } else {
+        const groupLabel = suite.groupMap.has(rawLabel)
+          ? `${rawLabel} (${r.groupName || r.id})`
+          : rawLabel;
+        suite.groupMap.set(groupLabel, {
+          key: groupLabel,
+          rawKey: `${suite.suiteName}::${groupLabel}`,
+          suiteName: suite.suiteName,
+          segNumber: segNum,
+          rowOrder: rOrder,
+          files: [],
+          matchedRow: r,
+        });
+      }
+    }
+
+    // 纯外部磁盘文件夹（未匹配任何任务行）的序号断号检测：例如文件夹内有 片段1..15、17..22，自动在 16 号位置原位提示缺失
+    for (const s of suiteMap.values()) {
+      if (s.matchedRowIds.size > 0) continue;
+      const presentInts = new Set<number>();
+      for (const grp of s.groupMap.values()) {
+        for (const f of grp.files) {
+          const { segNum } = visualReviewGroupKey(f.name, numericSuffix);
+          if (segNum !== null && Number.isInteger(segNum) && segNum > 0) {
+            presentInts.add(segNum);
+          }
+        }
+      }
+      if (presentInts.size < 2) continue;
+      const maxSeg = Math.max(...presentInts);
+      const gapCount = maxSeg - presentInts.size;
+      if (maxSeg > 300 || gapCount <= 0 || gapCount > 40) continue;
+      const suiteMode = suiteGroupingModes[s.suiteName] || groupingMode;
+      for (let k = 1; k <= maxSeg; k++) {
+        if (presentInts.has(k)) continue;
+        const rawLabel = `片段 ${k}`;
+        if (suiteMode === 'folder') {
+          const targetFolderGrp = getOrCreateTargetFolderGroup(s);
+          if (!targetFolderGrp.placeholderItems) targetFolderGrp.placeholderItems = [];
+          if (!targetFolderGrp.placeholderItems.some((p) => p.key === rawLabel)) {
+            targetFolderGrp.placeholderItems.push({
+              key: rawLabel,
+              segNumber: k,
+              rowOrder: null,
+            });
+          }
+        } else if (!s.groupMap.has(rawLabel)) {
+          s.groupMap.set(rawLabel, {
+            key: rawLabel,
+            rawKey: `${s.suiteName}::${rawLabel}`,
+            suiteName: s.suiteName,
+            segNumber: k,
+            rowOrder: null,
+            files: [],
+          });
+        }
       }
     }
 
     const result: SuiteBucket[] = [];
     for (const s of suiteMap.values()) {
       const suiteMode = suiteGroupingModes[s.suiteName] || groupingMode;
-      const groups = [...s.groupMap.values()].sort((a, b) => {
-        if (a.segNumber !== null && b.segNumber !== null && a.segNumber !== b.segNumber) {
-          return a.segNumber - b.segNumber;
-        }
-        return a.key.localeCompare(b.key, 'zh-CN', { numeric: true });
-      });
+      const groups = [...s.groupMap.values()].sort((a, b) => compareSegmentOrder(a, b));
       for (const g of groups) {
-        g.files.sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'zh-CN', { numeric: true }));
+        g.files.sort((a, b) =>
+          a.relativePath.localeCompare(b.relativePath, 'zh-CN', { numeric: true }),
+        );
       }
       result.push({
         suiteName: s.suiteName,
@@ -1040,6 +2179,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         groupingMode: suiteMode,
         groups,
         missingRows: missingBySuite.get(s.suiteName) || [],
+        rejectedMovedRows: rejectedMovedBySuite.get(s.suiteName) || [],
       });
     }
 
@@ -1055,13 +2195,169 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     scanMeta.filteredToCurrentTasks,
   ]);
 
-  const isGroupChosen = useCallback(
-    (g: SegmentCandidateGroup) =>
-      g.files.some((f) => statuses[f.path] === 'pass' || statuses[f.path] === 'usable'),
-    [statuses],
+  const isVkRow = useCallback((row: FlowRow) => {
+    const name = String(row.groupName || row.imageName || '').replace(/\.mp4$/i, '').trim();
+    const index = name.indexOf('-');
+    const group = index > 0 ? name.slice(0, index).trim() : name;
+    return vkBatchGroups.includes(group) || Boolean(row.vkDeliveredAt);
+  }, [vkBatchGroups]);
+
+  const suites = useMemo(() => {
+    if (!excludeVkGroups) return allSuites;
+    return allSuites
+      .map((suite) => ({
+        ...suite,
+        groups: suite.groups
+          .map((group) =>
+            group.placeholderItems?.length
+              ? {
+                  ...group,
+                  placeholderItems: group.placeholderItems.filter(
+                    (ph) => !ph.matchedRow || !isVkRow(ph.matchedRow),
+                  ),
+                }
+              : group,
+          )
+          .filter((group) => {
+            const keepByVk = group.matchedRow
+              ? !isVkRow(group.matchedRow)
+              : !vkBatchGroups.includes(suite.suiteName);
+            if (!keepByVk) return false;
+            return (
+              group.files.length > 0 ||
+              Boolean(group.placeholderItems?.length) ||
+              Boolean(group.matchedRow)
+            );
+          }),
+        missingRows: suite.missingRows.filter((row) => !isVkRow(row)),
+        rejectedMovedRows: suite.rejectedMovedRows.filter((row) => !isVkRow(row)),
+      }))
+      .filter(
+        (suite) =>
+          suite.groups.length || suite.missingRows.length || suite.rejectedMovedRows.length,
+      );
+  }, [allSuites, excludeVkGroups, isVkRow, vkBatchGroups]);
+
+  /** 统一提取某个 Group 下的「单片段原子单元」（按文件夹分组时展开为排好序的子片段数组，含缺失/不合格原位占位；按文件名分组时即为自身） */
+  const getGroupUnits = useCallback(
+    (
+      group: SegmentCandidateGroup,
+      mode: 'name' | 'folder',
+    ): Array<{
+      key: string;
+      segNum: number | null;
+      rowOrder: number | null;
+      files: ScannedVideoFile[];
+      row?: FlowRow;
+    }> => {
+      if (mode === 'folder') {
+        const subs = visualReviewNameSubgroups(group.files, numericSuffix, group.placeholderItems);
+        const mapped = subs.map((sub) => {
+          if (sub.files.length > 0) {
+            const first = sub.files[0];
+            const ssk = normalizeSuiteSegmentKey(first.relativePath || first.name);
+            const r =
+              rowIndex.byPath.get(first.path.normalize('NFC')) ||
+              (ssk ? rowIndex.bySuiteSeg.get(ssk) : undefined) ||
+              (first.segmentKey ? rowIndex.bySeg.get(first.segmentKey) : undefined);
+            const rOrder = r ? (rowIndex.rowOrderById.get(r.id) ?? sub.rowOrder) : sub.rowOrder;
+            return { key: sub.key, segNum: sub.segNum, rowOrder: rOrder, files: sub.files, row: r };
+          }
+          const r = sub.placeholderRow;
+          const rOrder = r ? (rowIndex.rowOrderById.get(r.id) ?? sub.rowOrder) : sub.rowOrder;
+          return { key: sub.key, segNum: sub.segNum, rowOrder: rOrder, files: [], row: r };
+        });
+        return mapped.sort((a, b) => compareSegmentOrder(a, b));
+      }
+      const rOrder =
+        group.rowOrder ??
+        (group.matchedRow ? (rowIndex.rowOrderById.get(group.matchedRow.id) ?? null) : null);
+      return [
+        {
+          key: group.key,
+          segNum: group.segNumber,
+          rowOrder: rOrder,
+          files: group.files,
+          row: group.matchedRow,
+        },
+      ];
+    },
+    [numericSuffix, rowIndex],
   );
 
-  // 统计汇总（与 VideoKit 审核报告逻辑一致：未选出 pass/usable 的片段组均视为未合格）
+  const groupNeedsAttention = useCallback(
+    (group: SegmentCandidateGroup, mode: 'name' | 'folder') => {
+      const parts = getGroupUnits(group, mode);
+      return (
+        !parts.length ||
+        parts.some(
+          (part) =>
+            !part.files.some(
+              (file) => statuses[file.path] === 'pass' || statuses[file.path] === 'usable',
+            ),
+        )
+      );
+    },
+    [statuses, getGroupUnits],
+  );
+
+  const isSuiteFullyApproved = useCallback(
+    (suite: SuiteBucket) =>
+      !vkBatchGroups.includes(suite.suiteName) &&
+      !suite.groups.some((group) =>
+        getGroupUnits(group, suite.groupingMode).some((u) => u.row && isVkRow(u.row)),
+      ) &&
+      suite.missingRows.length === 0 &&
+      suite.rejectedMovedRows.length === 0 &&
+      suite.groups.length > 0 &&
+      suite.groups.every((group) => {
+        const parts = getGroupUnits(group, suite.groupingMode);
+        return (
+          parts.length > 0 &&
+          parts.every((part) =>
+            part.files.some(
+              (file) => statuses[file.path] === 'pass' || statuses[file.path] === 'usable',
+            ),
+          )
+        );
+      }),
+    [statuses, getGroupUnits, vkBatchGroups, isVkRow],
+  );
+
+  const groupMatchesQuery = useCallback(
+    (group: SuiteBucket['groups'][number], mode: 'name' | 'folder', rawQuery: string): boolean => {
+      const kw = rawQuery.trim().toLowerCase();
+      if (!kw) return true;
+      if (group.key.toLowerCase().includes(kw) || group.rawKey.toLowerCase().includes(kw)) return true;
+      if (group.files.some((f) => f.name.toLowerCase().includes(kw))) return true;
+      const normKw = normalizeScriptForCompare(rawQuery);
+      const units = getGroupUnits(group, mode);
+      for (const u of units) {
+        const r = u.row;
+        if (!r) continue;
+        if (String(r.groupName || '').toLowerCase().includes(kw)) return true;
+        if (String(r.imageName || '').toLowerCase().includes(kw)) return true;
+        const script = getEffectiveSpokenScript(r);
+        if (script && script.toLowerCase().includes(kw)) return true;
+        if (normKw.length >= 2 && script && normalizeScriptForCompare(script).includes(normKw)) return true;
+        if (String(r.prompt || '').toLowerCase().includes(kw)) return true;
+      }
+      return false;
+    },
+    [getGroupUnits, scriptStoreVer],
+  );
+
+  const suiteMatchesQuery = useCallback(
+    (suite: SuiteBucket, rawQuery: string): boolean => {
+      const kw = rawQuery.trim().toLowerCase();
+      if (!kw) return true;
+      if (suite.suiteName.toLowerCase().includes(kw)) return true;
+      return suite.groups.some((g) => groupMatchesQuery(g, suite.groupingMode, rawQuery));
+    },
+    [groupMatchesQuery],
+  );
+
+  // 统计汇总（与 VideoKit 审核报告逻辑一致：未选出 pass/usable 的片段组均视为未合格；同时清晰区分「已移入不合格目录」与「真正缺失未生成」）
   const reportData = useMemo(() => {
     type ReportRowItem = {
       suite: string;
@@ -1081,33 +2377,44 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
 
     const unqualifiedRowIds = new Set<string>();
     const missingRowsList: FlowRow[] = [];
+    const rejectedMovedRowsList: FlowRow[] = [];
 
-    // 核对所有缺失片段
+    // 核对所有缺失片段与已移入不合格片段
     const coveredRowIds = new Set<string>();
     for (const s of suites) {
       const suiteRows: ReportRowItem[] = [];
       for (const g of s.groups) {
-        const selectedFiles = g.files.filter(
-          (f) => statuses[f.path] === 'pass' || statuses[f.path] === 'usable',
-        );
-        const selected = selectedFiles.length > 0;
-        if (g.matchedRow) {
-          coveredRowIds.add(g.matchedRow.id);
-          if (!selected) {
-            unqualifiedRowIds.add(g.matchedRow.id);
+        const parts = getGroupUnits(g, s.groupingMode);
+        for (const part of parts) {
+          const selectedFiles = part.files.filter(
+            (f) => statuses[f.path] === 'pass' || statuses[f.path] === 'usable',
+          );
+          const selected = selectedFiles.length > 0;
+          if (part.row) {
+            coveredRowIds.add(part.row.id);
+            if (!selected) {
+              unqualifiedRowIds.add(part.row.id);
+            }
+            if (part.files.length === 0) {
+              if (isRowMovedToRejected(part.row)) {
+                rejectedMovedRowsList.push(part.row);
+              } else {
+                missingRowsList.push(part.row);
+              }
+            }
           }
+          const rowItem: ReportRowItem = {
+            suite: s.suiteName,
+            groupKey: part.key,
+            groupRawKey: s.groupingMode === 'folder' ? `${g.rawKey}::${part.key}` : g.rawKey,
+            files: part.files,
+            selectedFiles,
+            selected,
+            matchedRow: part.row,
+          };
+          allReportRows.push(rowItem);
+          suiteRows.push(rowItem);
         }
-        const rowItem: ReportRowItem = {
-          suite: s.suiteName,
-          groupKey: g.key,
-          groupRawKey: g.rawKey,
-          files: g.files,
-          selectedFiles,
-          selected,
-          matchedRow: g.matchedRow,
-        };
-        allReportRows.push(rowItem);
-        suiteRows.push(rowItem);
       }
       if (suiteRows.length > 0) {
         reportSuites.push({
@@ -1120,6 +2427,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
 
     if (scanMeta.filteredToCurrentTasks) {
       for (const r of rows) {
+        if (excludeVkGroups && isVkRow(r)) continue;
         if (coveredRowIds.has(r.id)) continue;
         const sk = normalizeSegmentKey(r.groupName);
         const ssk = normalizeSuiteSegmentKey(r.groupName);
@@ -1127,7 +2435,11 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
           (f) => (sk && f.segmentKey === sk) || (ssk && normalizeSuiteSegmentKey(f.relativePath) === ssk),
         );
         if (!matchedFile) {
-          missingRowsList.push(r);
+          if (isRowMovedToRejected(r)) {
+            rejectedMovedRowsList.push(r);
+          } else {
+            missingRowsList.push(r);
+          }
           unqualifiedRowIds.add(r.id);
         }
       }
@@ -1136,7 +2448,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     let passCount = 0;
     let usableCount = 0;
     let rejectCount = 0;
-    for (const f of files) {
+    const reportFiles = excludeVkGroups ? allReportRows.flatMap((row) => row.files) : files;
+    for (const f of reportFiles) {
       const st = statuses[f.path];
       if (st === 'pass') passCount++;
       else if (st === 'usable') usableCount++;
@@ -1153,14 +2466,99 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
       chosenGroupCount,
       unselectedGroupCount,
       missingRowsList,
+      rejectedMovedRowsList,
       unqualifiedAndMissingRowIds: [...unqualifiedRowIds],
       passCount,
       usableCount,
       rejectCount,
     };
-  }, [suites, files, statuses, rows, scanMeta.filteredToCurrentTasks]);
+  }, [suites, files, statuses, rows, scanMeta.filteredToCurrentTasks, excludeVkGroups, isVkRow, getGroupUnits]);
 
-  // 1:1 复刻 VideoKit visualReviewLocateReportTarget：从审核报告点击缩略图或文字直接定位到主审核卡片并闪烁高亮
+  // 识别「已移入不合格却从系统 ~/Downloads 下载夹误找回的旧废片」及「跨批次目录串入的同名旧片」（排除已标 ✓合格 的正常成片）
+  const prePasteOldSummary = useMemo(() => {
+    const rowMap = new Map<string, FlowRow>();
+    const filePaths = new Set<string>();
+    let trulyDoneCount = 0;
+    for (const r of rows) {
+      if (r.status === 'done') trulyDoneCount++;
+    }
+    for (const suite of suites) {
+      for (const g of suite.groups) {
+        for (const u of getGroupUnits(g, suite.groupingMode)) {
+          if (!u.row || u.files.length === 0) continue;
+          const oldFiles = u.files.filter((f) =>
+            isSuspectOldOrCrossBatchFile(f, u.row, statuses[f.path], rootDir),
+          );
+          if (oldFiles.length > 0 && oldFiles.length === u.files.length) {
+            rowMap.set(u.row.id, u.row);
+            for (const f of oldFiles) filePaths.add(f.path);
+          }
+        }
+      }
+    }
+    const allOldRows = [...rowMap.values()];
+    const unmarkedRows = allOldRows.filter(
+      (r) => !isRowMarkedForRegen(r) && !isRowRegeneratingNow(r),
+    );
+    return {
+      rows: allOldRows,
+      rowIds: allOldRows.map((r) => r.id),
+      unmarkedRowIds: unmarkedRows.map((r) => r.id),
+      filePaths: [...filePaths],
+      trulyDoneCount,
+    };
+  }, [suites, rows, getGroupUnits, statuses, rootDir]);
+
+  const handleBatchPrePasteOldRows = useCallback(
+    async (autoStart: boolean) => {
+      const targetIds = prePasteOldSummary.unmarkedRowIds.length
+        ? prePasteOldSummary.unmarkedRowIds
+        : prePasteOldSummary.rowIds;
+      if (!targetIds.length) {
+        message.info('当前没有需要处理的旧成片');
+        return;
+      }
+      try {
+        // 同时清除这些旧成片上残留的「合格/勉强」标记，避免新视频覆盖同名文件后误显示已合格
+        const nextStatuses = { ...statuses };
+        let statusCleared = 0;
+        for (const fp of prePasteOldSummary.filePaths) {
+          if (nextStatuses[fp] === 'pass' || nextStatuses[fp] === 'usable') {
+            delete nextStatuses[fp];
+            statusCleared++;
+          }
+        }
+        if (statusCleared > 0) {
+          setStatuses(nextStatuses);
+        }
+        if (rootDir) {
+          await IPC.send('flowPoolVisualReviewSave', {
+            rootDir,
+            batchName,
+            statuses: statusCleared > 0 ? nextStatuses : statuses,
+          }).catch(() => {});
+        }
+        if (autoStart) {
+          await IPC.send('flowPoolStartSelected', targetIds, 'regenerate');
+          onSelectAndFocusRows(targetIds);
+          message.success(
+            `🚀 已开始按当前新表格重新生成 ${targetIds.length} 个旧成片${statusCleared > 0 ? `（并已清除 ${statusCleared} 个旧合格标记）` : ''}！`,
+          );
+        } else {
+          await IPC.send('flowPoolResetRows', targetIds, false);
+          onSelectAndFocusRows(targetIds);
+          message.success(
+            `⏳ 已将 ${targetIds.length} 个旧成片标为「待重新生成」并在任务表勾选${statusCleared > 0 ? `（已同步清除 ${statusCleared} 个旧合格标记）` : ''}`,
+          );
+        }
+      } catch (e: any) {
+        message.error(e?.message || String(e));
+      }
+    },
+    [prePasteOldSummary, statuses, rootDir, batchName, onSelectAndFocusRows],
+  );
+
+  // 1:1 复刻 VideoKit visualReviewLocateReportTarget：从审核报告点击缩略图或文字直接定位到主审核卡片并闪烁高亮（支持定位按文件夹分组内的原位子片段）
   const handleLocateReportTarget = useCallback(
     (suiteName: string, groupRawKey: string, filePath?: string) => {
       setReportHoverPreview(null);
@@ -1172,13 +2570,22 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
       setCollapsedSuites((prev) => ({ ...prev, [suiteName]: false }));
       if (filePath) setActivePath(filePath);
       setTimeout(() => {
+        const parentGroupKey = groupRawKey.includes('::文件夹：')
+          ? groupRawKey.split('::').slice(0, 2).join('::')
+          : groupRawKey;
         const target = filePath
           ? (document.querySelector(
               `[data-review-card="${CSS.escape(encodeURIComponent(filePath))}"]`,
             ) as HTMLElement | null)
-          : (document.querySelector(
-              `[data-review-group="${CSS.escape(encodeURIComponent(groupRawKey))}"]`,
-            ) as HTMLElement | null);
+          : ((document.querySelector(
+              `[data-review-subgroup="${CSS.escape(encodeURIComponent(groupRawKey))}"]`,
+            ) ||
+              document.querySelector(
+                `[data-review-group="${CSS.escape(encodeURIComponent(groupRawKey))}"]`,
+              ) ||
+              document.querySelector(
+                `[data-review-group="${CSS.escape(encodeURIComponent(parentGroupKey))}"]`,
+              )) as HTMLElement | null);
         if (!target) {
           message.info('未找到对应卡片，请刷新后重试');
           return;
@@ -1285,6 +2692,60 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     [rootDir, batchName, statuses, onSelectAndFocusRows],
   );
 
+  // 单段一键切换「标记为待生成 / 取消待生成」（只标记不立即启动浏览器，方便先把所有要重跑的片段标出来）
+  const handleToggleMarkRegenRow = useCallback(
+    async (targetRow: FlowRow) => {
+      try {
+        if (isRowMarkedForRegen(targetRow)) {
+          await IPC.send('flowPoolCancelRegenerate', [targetRow.id]);
+          message.info(`↺ 已取消「${targetRow.groupName}」的待生成标记`);
+        } else {
+          if (rootDir) {
+            await IPC.send('flowPoolVisualReviewSave', {
+              rootDir,
+              batchName,
+              statuses,
+            }).catch(() => {});
+          }
+          await IPC.send('flowPoolResetRows', [targetRow.id], false);
+          onSelectAndFocusRows([targetRow.id]);
+          message.success(`⏳ 已将「${targetRow.groupName}」标记为「待生成 / 待重新生成」`);
+        }
+      } catch (e: any) {
+        message.error(e?.message || String(e));
+      }
+    },
+    [rootDir, batchName, statuses, onSelectAndFocusRows],
+  );
+
+  const handleEditRowFromCard = useCallback((r: FlowRow) => {
+    setEditingRow({
+      row: r,
+      prompt: r.prompt || '',
+      imageName: r.imageName || '',
+      imagePath: r.imagePath,
+      groupName: r.groupName || '',
+      isSplitNew: false,
+    });
+  }, []);
+
+  const handleRescueRejectedFromCard = useCallback(
+    async (r: FlowRow) => {
+      try {
+        await IPC.send('flowPoolSetRowReviewStatus', [r.id], 'pass');
+        message.success(`✅ 已将「${r.groupName}」从不合格目录移回本套并标为「✓ 合格」`);
+        await loadReviewData(rootDir || customDir || outputDir, onlyCurrentTasks);
+      } catch (e: any) {
+        message.error(e?.message || String(e));
+      }
+    },
+    [rootDir, customDir, outputDir, onlyCurrentTasks, loadReviewData],
+  );
+
+  const handleLocateRejectedFromCard = useCallback((filePath: string) => {
+    IPC.send('flowPoolOpenPath', filePath);
+  }, []);
+
   // 一键将未合格＋缺失片段标记为「待重新生成」（并可选立即开始重跑，保持审核界面开启不关闭）
   const handleApplyToFlowPool = async (autoStart: boolean) => {
     const targetIds = reportData.unqualifiedAndMissingRowIds;
@@ -1299,6 +2760,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         imageName: r.imageName,
         groupName: r.groupName,
         prompt: r.prompt,
+        keepExistingPrompt: true,
       }));
 
     try {
@@ -1599,7 +3061,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
               fontSize: 12,
             }}
           >
-            💡 当前任务表格中的任务尚未在「{rootDir}」下生成对应的视频文件，已为您自动加载该目录下的现有视频（共 {scanMeta.totalInDirCount} 个）供预览审核。
+            当前文件夹中没有匹配任务表的视频（目录内有 {scanMeta.totalInDirCount} 个其他视频）。请检查路径，或切换到“保存目录全部套”查看。
           </div>
         )}
 
@@ -1617,9 +3079,9 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
           <input
             value={suiteQuery}
             onChange={(e) => setSuiteQuery(e.target.value)}
-            placeholder="搜索套名或编号"
+            placeholder="搜索套名、片段名或口播文案..."
             style={{
-              width: 220,
+              width: 245,
               padding: '5px 10px',
               borderRadius: 6,
               border: '1px solid #334155',
@@ -1629,10 +3091,16 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             }}
           />
           <span style={{ fontSize: 12, color: '#94a3b8' }}>
-            {suites.length} 套会全部连续显示，无需切换。
+            当前显示 {suites.filter((suite) => (!suiteHasVideoOnly || suite.groups.some((g) => g.files.length > 0)) && suiteMatchesQuery(suite, suiteQuery) && (!suiteNeedsReviewOnly || suite.groups.some((g) => groupNeedsAttention(g, suite.groupingMode))) && (!suiteApprovedOnly || isSuiteFullyApproved(suite)) && (!vkReturnedOnly || suite.groups.some((g) => getGroupUnits(g, suite.groupingMode).some((u) => Boolean(u.row?.vkReturnState)))) && (!rejectedMovedOnly || suite.rejectedMovedRows.length > 0 || suite.groups.some((g) => getGroupUnits(g, suite.groupingMode).some((u) => u.files.length === 0 && isRowMovedToRejected(u.row)))) && (!markedRegenOnly || suite.groups.some((g) => getGroupUnits(g, suite.groupingMode).some((u) => isRowMarkedForRegen(u.row) || isRowRegeneratingNow(u.row)))) && (!regeneratedOnly || suite.groups.some((g) => getGroupUnits(g, suite.groupingMode).some((u) => getGroupRegenCount({ files: u.files, matchedRow: u.row }, u.row) > 0)))).length} / {suites.length} 组。
           </span>
+          <label title="排除 VK 批次目录中的组，以及已确认送达 VK 的任务；文件夹存在不代表 VK 已确认接收" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#94a3b8', cursor: 'pointer' }}>
+            <input type="checkbox" checked={excludeVkGroups} onChange={(e) => setExcludeVkGroups(e.target.checked)} /> 排除 VK 批次 / 已送入组
+          </label>
+          <label title="只显示当前审核文件夹里至少有一个成片的任务组；仅影响显示，不改变批量操作范围" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#94a3b8', cursor: 'pointer' }}>
+            <input type="checkbox" checked={suiteHasVideoOnly} onChange={(e) => setSuiteHasVideoOnly(e.target.checked)} /> 仅显示有成片的任务组
+          </label>
           <label
-            title="只显示至少有一个片段组尚未选中合格或勉强素材的套"
+            title="只显示缺失成片或仍有片段尚无合格/勉强版本的任务组；同一片段有一个可用版本即通过"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
@@ -1645,12 +3113,18 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             <input
               type="checkbox"
               checked={suiteNeedsReviewOnly}
-              onChange={(e) => setSuiteNeedsReviewOnly(e.target.checked)}
+              onChange={(e) => { setSuiteNeedsReviewOnly(e.target.checked); if (e.target.checked) setSuiteApprovedOnly(false); }}
             />{' '}
             仅显示分段未合格的套
           </label>
+          <label title="组内所有片段均已有合格或勉强可用的成片；已进入 VK 批次、已送入 VK、缺少成片或仍有未通过片段的组不显示" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#94a3b8', cursor: 'pointer' }}>
+            <input type="checkbox" checked={suiteApprovedOnly} onChange={(e) => {
+              setSuiteApprovedOnly(e.target.checked);
+              if (e.target.checked) { setSuiteNeedsReviewOnly(false); setGroupNeedsReviewOnly(false); setVkReturnedOnly(false); setRejectedMovedOnly(false); setMarkedRegenOnly(false); setRegeneratedOnly(false); }
+            }} /> 仅显示完全通过的组
+          </label>
           <label
-            title="只显示尚未选中合格或勉强素材的片段组（隐藏各套中已完成的片段组）"
+            title="仅显示缺失成片或没有任何合格/勉强版本的片段；同一片段有一个可用版本即通过"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
@@ -1670,11 +3144,223 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             <input
               type="checkbox"
               checked={groupNeedsReviewOnly}
-              onChange={(e) => setGroupNeedsReviewOnly(e.target.checked)}
+              onChange={(e) => { setGroupNeedsReviewOnly(e.target.checked); if (e.target.checked) setSuiteApprovedOnly(false); }}
             />{' '}
             仅显示未合格片段组
           </label>
+          <label
+            title="仅显示已标记为「待生成/待重新生成」或正在后台重新生成中的片段组"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              fontSize: 12,
+              color: markedRegenOnly ? '#d8b4fe' : '#94a3b8',
+              fontWeight: markedRegenOnly ? 700 : 500,
+              cursor: 'pointer',
+              padding: '2px 8px',
+              borderRadius: 6,
+              background: markedRegenOnly ? 'rgba(139, 92, 246, 0.22)' : 'transparent',
+              border: markedRegenOnly
+                ? '1px solid rgba(192, 132, 252, 0.55)'
+                : '1px solid transparent',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={markedRegenOnly}
+              onChange={(e) => {
+                setMarkedRegenOnly(e.target.checked);
+                if (e.target.checked) setSuiteApprovedOnly(false);
+              }}
+            />{' '}
+            ⏳ 仅看「待生成/重跑中」({suites.reduce((acc, s) => acc + s.groups.reduce((gAcc, g) => gAcc + getGroupUnits(g, s.groupingMode).filter((u) => isRowMarkedForRegen(u.row) || isRowRegeneratingNow(u.row)).length, 0), 0)})
+          </label>
+          <label
+            title="仅显示已经重新生成过的片段组（含点击重新生成过的片段、_旧视频回收站或不合格目录有旧版的片段）"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              fontSize: 12,
+              color: regeneratedOnly ? '#fde68a' : '#94a3b8',
+              fontWeight: regeneratedOnly ? 700 : 500,
+              cursor: 'pointer',
+              padding: '2px 8px',
+              borderRadius: 6,
+              background: regeneratedOnly ? 'rgba(217, 119, 6, 0.22)' : 'transparent',
+              border: regeneratedOnly
+                ? '1px solid rgba(251, 191, 36, 0.55)'
+                : '1px solid transparent',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={regeneratedOnly}
+              onChange={(e) => {
+                setRegeneratedOnly(e.target.checked);
+                if (e.target.checked) setSuiteApprovedOnly(false);
+              }}
+            />{' '}
+            🔁 仅看「已重新生成」({suites.reduce((acc, s) => acc + s.groups.reduce((gAcc, g) => gAcc + getGroupUnits(g, s.groupingMode).filter((u) => getGroupRegenCount({ files: u.files, matchedRow: u.row }, u.row) > 0).length, 0), 0)})
+          </label>
+          {reportData.rejectedMovedRowsList.length > 0 && (
+            <label
+              title="仅显示已有视频但被移入「不合格」目录的片段组（可预览、一键重跑或救回本套）"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 12,
+                color: rejectedMovedOnly ? '#fda4af' : '#94a3b8',
+                fontWeight: rejectedMovedOnly ? 700 : 500,
+                cursor: 'pointer',
+                padding: '2px 8px',
+                borderRadius: 6,
+                background: rejectedMovedOnly ? 'rgba(244, 63, 94, 0.18)' : 'transparent',
+                border: rejectedMovedOnly
+                  ? '1px solid rgba(251, 113, 133, 0.5)'
+                  : '1px solid transparent',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={rejectedMovedOnly}
+                onChange={(e) => {
+                  setRejectedMovedOnly(e.target.checked);
+                  if (e.target.checked) setSuiteApprovedOnly(false);
+                }}
+              />{' '}
+              🗑️ 仅看已移入「不合格」({reportData.rejectedMovedRowsList.length})
+            </label>
+          )}
+          {prePasteOldSummary.rows.length > 0 && (
+            <label
+              title="仅显示粘贴/覆盖当前表格之前就已经在文件夹里的同名旧视频（尚未按当前新表格文案重新生成，口播声音还是旧文案）"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 12,
+                color: prePasteOldOnly ? '#fef08a' : '#fbbf24',
+                fontWeight: 700,
+                cursor: 'pointer',
+                padding: '2px 8px',
+                borderRadius: 6,
+                background: prePasteOldOnly
+                  ? 'rgba(217, 119, 6, 0.35)'
+                  : 'rgba(217, 119, 6, 0.14)',
+                border: prePasteOldOnly
+                  ? '1px solid rgba(253, 224, 71, 0.8)'
+                  : '1px solid rgba(245, 158, 11, 0.45)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={prePasteOldOnly}
+                onChange={(e) => {
+                  setPrePasteOldOnly(e.target.checked);
+                  if (e.target.checked) setSuiteApprovedOnly(false);
+                }}
+              />{' '}
+              ⚠️ 仅看「误找回/跨批旧片」({prePasteOldSummary.rows.length})
+            </label>
+          )}
+          {rows.some((r) => Boolean(r.vkReturnState)) && (
+            <label
+              title="仅显示从 VideoKit 打回要求重新生成的片段组"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 12,
+                color: vkReturnedOnly ? '#fdba74' : '#94a3b8',
+                fontWeight: vkReturnedOnly ? 700 : 500,
+                cursor: 'pointer',
+                padding: '2px 8px',
+                borderRadius: 6,
+                background: vkReturnedOnly ? 'rgba(234, 88, 12, 0.2)' : 'transparent',
+                border: vkReturnedOnly
+                  ? '1px solid rgba(251, 146, 60, 0.55)'
+                  : '1px solid transparent',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={vkReturnedOnly}
+                onChange={(e) => {
+                  setVkReturnedOnly(e.target.checked);
+                  if (e.target.checked) setSuiteApprovedOnly(false);
+                }}
+              />{' '}
+              🔗 仅看 VK 打回片段 ({rows.filter((r) => Boolean(r.vkReturnState)).length})
+            </label>
+          )}
         </div>
+
+        {/* 当检测到从 ~/Downloads 误找回的旧废片或跨批次串入旧片时，给出直观醒目说明与一键重跑按钮（不碰已标 ✓合格 的正常视频） */}
+        {prePasteOldSummary.rows.length > 0 && (
+          <div
+            style={{
+              marginTop: 8,
+              padding: '7px 12px',
+              borderRadius: 7,
+              background: 'linear-gradient(90deg, rgba(120, 53, 15, 0.42), rgba(30, 41, 59, 0.92))',
+              border: '1px solid rgba(245, 158, 11, 0.6)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              fontSize: 12,
+              color: '#fef3c7',
+            }}
+          >
+            <span>
+              ⚠️ 精准定位到 <b style={{ color: '#fbbf24' }}>{prePasteOldSummary.rows.length}</b> 个异常旧视频（移入「不合格」后被系统从 <code>~/Downloads</code> 下载夹误找回，或跨批次串入；已排除您标了「✓合格」的成片），它们播的还是旧台词：
+            </span>
+            <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => handleBatchPrePasteOldRows(false)}
+                disabled={prePasteOldSummary.unmarkedRowIds.length === 0}
+                style={{
+                  padding: '3px 10px',
+                  borderRadius: 5,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  cursor: prePasteOldSummary.unmarkedRowIds.length === 0 ? 'default' : 'pointer',
+                  background:
+                    prePasteOldSummary.unmarkedRowIds.length === 0
+                      ? '#334155'
+                      : 'rgba(245, 158, 11, 0.25)',
+                  border: '1px solid rgba(251, 191, 36, 0.7)',
+                  color: '#fef3c7',
+                }}
+              >
+                {prePasteOldSummary.unmarkedRowIds.length === 0
+                  ? '✓ 已全部标为待重跑'
+                  : `⏳ 将这 ${prePasteOldSummary.unmarkedRowIds.length} 个误找回旧片标为待重跑`}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBatchPrePasteOldRows(true)}
+                style={{
+                  padding: '3px 10px',
+                  borderRadius: 5,
+                  fontSize: 11.5,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  background: 'linear-gradient(135deg, #ea580c, #c2410c)',
+                  border: '1px solid #fb923c',
+                  color: '#ffffff',
+                }}
+              >
+                🚀 立即重跑这{' '}
+                {prePasteOldSummary.unmarkedRowIds.length || prePasteOldSummary.rows.length} 个误找回旧片
+              </button>
+            </span>
+          </div>
+        )}
 
         {/* 快速定位套按钮栏 */}
         {suites.length > 0 && (
@@ -1690,19 +3376,24 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             }}
           >
             {suites.map((suite, idx) => {
-              if (
-                suiteQuery &&
-                !suite.suiteName.toLowerCase().includes(suiteQuery.toLowerCase())
-              ) {
+              if (suiteApprovedOnly && !isSuiteFullyApproved(suite)) return null;
+              if (suiteHasVideoOnly && !suite.groups.some((group) => group.files.length > 0)) return null;
+              const suiteUnits = suite.groups.flatMap((g) => getGroupUnits(g, suite.groupingMode));
+              if (vkReturnedOnly && !suiteUnits.some((u) => Boolean(u.row?.vkReturnState))) return null;
+              if (rejectedMovedOnly && suite.rejectedMovedRows.length === 0 && !suiteUnits.some((u) => u.files.length === 0 && isRowMovedToRejected(u.row))) return null;
+              if (markedRegenOnly && !suiteUnits.some((u) => isRowMarkedForRegen(u.row) || isRowRegeneratingNow(u.row))) return null;
+              if (regeneratedOnly && !suiteUnits.some((u) => getGroupRegenCount({ files: u.files, matchedRow: u.row }, u.row) > 0)) return null;
+              if (prePasteOldOnly && !suiteUnits.some((u) => u.files.length > 0 && u.files.every((f) => isSuspectOldOrCrossBatchFile(f, u.row, statuses[f.path], rootDir)))) return null;
+              if (suiteQuery && !suiteMatchesQuery(suite, suiteQuery)) {
                 return null;
               }
-              const unselected = suite.groups.filter((g) => !isGroupChosen(g)).length;
+              const unselected = suiteUnits.filter((u) => !u.files.some((f) => statuses[f.path] === 'pass' || statuses[f.path] === 'usable')).length;
               if (suiteNeedsReviewOnly && unselected === 0) return null;
               const countInfo = groupNeedsReviewOnly
                 ? unselected === 0
-                  ? '✅ 全合格'
-                  : `${unselected} 待选 / ${suite.groups.length} 组`
-                : `${suite.groups.length} 组`;
+                  ? '所有片段均有可用版本'
+                  : `${unselected} 待选 / ${suiteUnits.length} 片段`
+                : `${suiteUnits.length} 片段`;
               return (
                 <button
                   key={suite.suiteName}
@@ -1901,6 +3592,107 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             {cardWidth}px
           </label>
 
+          {/* 画面下方显示信息：总开关 + 三个独立子项开关（文件名字 / 文案内容 / 最终描述词） */}
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '3px 8px',
+              borderRadius: 7,
+              background: 'rgba(15, 23, 42, 0.92)',
+              border: cardInfoMaster ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid #334155',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ fontSize: 12, color: '#cbd5e1', fontWeight: 600 }}>画面下方显示：</span>
+            <button
+              type="button"
+              onClick={() => handleToggleCardInfoMaster(!cardInfoMaster)}
+              title="画面下方文字总开关：关闭后隐藏画面下方所有文字，开启后按右侧单选项显示"
+              style={{
+                padding: '2px 8px',
+                borderRadius: 5,
+                fontSize: 11.5,
+                fontWeight: 800,
+                cursor: 'pointer',
+                border: cardInfoMaster ? '1px solid #0284c7' : '1px solid #475569',
+                background: cardInfoMaster
+                  ? 'linear-gradient(135deg, #0284c7, #0369a1)'
+                  : '#1e293b',
+                color: cardInfoMaster ? '#ffffff' : '#94a3b8',
+              }}
+            >
+              {cardInfoMaster ? '🟢 总开关：开' : '⚪ 总开关：关'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleCardInfoItem('fileName')}
+              title="单独控制是否在画面下方显示「文件名字＋分辨率」"
+              style={{
+                padding: '2px 7px',
+                borderRadius: 5,
+                fontSize: 11.5,
+                fontWeight: showCardFileName && cardInfoMaster ? 700 : 500,
+                cursor: 'pointer',
+                opacity: cardInfoMaster ? 1 : 0.55,
+                border:
+                  showCardFileName && cardInfoMaster
+                    ? '1px solid rgba(148, 163, 184, 0.7)'
+                    : '1px solid #334155',
+                background:
+                  showCardFileName && cardInfoMaster ? 'rgba(51, 65, 85, 0.85)' : 'transparent',
+                color: showCardFileName && cardInfoMaster ? '#f8fafc' : '#94a3b8',
+              }}
+            >
+              {showCardFileName ? '✓ ' : ''}文件名字
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleCardInfoItem('script')}
+              title="单独控制是否在画面下方显示提取出的口播「文案内容」"
+              style={{
+                padding: '2px 7px',
+                borderRadius: 5,
+                fontSize: 11.5,
+                fontWeight: showCardScript && cardInfoMaster ? 700 : 500,
+                cursor: 'pointer',
+                opacity: cardInfoMaster ? 1 : 0.55,
+                border:
+                  showCardScript && cardInfoMaster
+                    ? '1px solid rgba(56, 189, 248, 0.75)'
+                    : '1px solid #334155',
+                background:
+                  showCardScript && cardInfoMaster ? 'rgba(14, 116, 144, 0.35)' : 'transparent',
+                color: showCardScript && cardInfoMaster ? '#7dd3fc' : '#94a3b8',
+              }}
+            >
+              {showCardScript ? '✓ ' : ''}文案内容
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleCardInfoItem('prompt')}
+              title="单独控制是否在画面下方显示完整「最终描述词」（超长自动可滚动）"
+              style={{
+                padding: '2px 7px',
+                borderRadius: 5,
+                fontSize: 11.5,
+                fontWeight: showCardPrompt && cardInfoMaster ? 700 : 500,
+                cursor: 'pointer',
+                opacity: cardInfoMaster ? 1 : 0.55,
+                border:
+                  showCardPrompt && cardInfoMaster
+                    ? '1px solid rgba(167, 139, 250, 0.75)'
+                    : '1px solid #334155',
+                background:
+                  showCardPrompt && cardInfoMaster ? 'rgba(109, 40, 217, 0.28)' : 'transparent',
+                color: showCardPrompt && cardInfoMaster ? '#ddd6fe' : '#94a3b8',
+              }}
+            >
+              {showCardPrompt ? '✓ ' : ''}最终描述词
+            </button>
+          </span>
+
           <span style={{ fontSize: 12, color: '#64748b' }}>
             每套标题旁可单独切换分组方式；统一设置会应用到所有套。操作：悬停预览视频 · 双击查看大图/原声 · 右键功能菜单 · 底部标记
           </span>
@@ -1928,18 +3720,51 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             </div>
           ) : (
             suites.map((suite, suiteIndex) => {
+              if (suiteApprovedOnly && !isSuiteFullyApproved(suite)) return null;
+              if (suiteHasVideoOnly && !suite.groups.some((group) => group.files.length > 0)) return null;
+              const suiteUnits = suite.groups.flatMap((g) => getGroupUnits(g, suite.groupingMode));
+              if (vkReturnedOnly && !suiteUnits.some((u) => Boolean(u.row?.vkReturnState))) return null;
+              if (
+                rejectedMovedOnly &&
+                suite.rejectedMovedRows.length === 0 &&
+                !suiteUnits.some((u) => u.files.length === 0 && isRowMovedToRejected(u.row))
+              )
+                return null;
+              if (
+                markedRegenOnly &&
+                !suiteUnits.some((u) => isRowMarkedForRegen(u.row) || isRowRegeneratingNow(u.row))
+              )
+                return null;
+              if (
+                regeneratedOnly &&
+                !suiteUnits.some(
+                  (u) => getGroupRegenCount({ files: u.files, matchedRow: u.row }, u.row) > 0,
+                )
+              )
+                return null;
+              if (
+                prePasteOldOnly &&
+                !suiteUnits.some(
+                  (u) =>
+                    u.files.length > 0 &&
+                    u.files.every((f) =>
+                      isSuspectOldOrCrossBatchFile(f, u.row, statuses[f.path], rootDir),
+                    ),
+                )
+              )
+                return null;
               const currentSuiteOffset = runningGlobalGroupOffset;
               runningGlobalGroupOffset += suite.groups.length;
 
-              if (
-                suiteQuery &&
-                !suite.suiteName.toLowerCase().includes(suiteQuery.toLowerCase())
-              ) {
+              if (suiteQuery && !suiteMatchesQuery(suite, suiteQuery)) {
                 return null;
               }
-              const chosenGroups = suite.groups.filter(isGroupChosen).length;
-              const unselectedGroups = suite.groups.length - chosenGroups;
-              if (suiteNeedsReviewOnly && unselectedGroups === 0) return null;
+              const totalUnits = suiteUnits.length;
+              const chosenUnits = suiteUnits.filter((u) =>
+                u.files.some((file) => statuses[file.path] === 'pass' || statuses[file.path] === 'usable'),
+              ).length;
+              const unselectedUnits = totalUnits - chosenUnits;
+              if (suiteNeedsReviewOnly && unselectedUnits === 0) return null;
 
               const isNeedsReview = groupNeedsReviewOnly && view !== 'pass';
               const groupsWithIndex = suite.groups.map((group, originalGroupIndex) => ({
@@ -1956,15 +3781,68 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                       files: group.files.filter(
                         (f) => statuses[f.path] === 'pass' || statuses[f.path] === 'usable',
                       ),
+                      placeholderItems: [],
                     },
                     originalGroupIndex,
                   }))
                   .filter(({ group }) => group.files.length > 0);
-              } else if (isNeedsReview) {
-                filteredGroups = groupsWithIndex.filter(
-                  ({ group }) => !isGroupChosen(group),
+              } else {
+                if (isNeedsReview) {
+                  filteredGroups = filteredGroups.filter(
+                    ({ group }) => groupNeedsAttention(group, suite.groupingMode),
+                  );
+                }
+                if (vkReturnedOnly) {
+                  filteredGroups = filteredGroups.filter(({ group }) =>
+                    getGroupUnits(group, suite.groupingMode).some((u) => Boolean(u.row?.vkReturnState)),
+                  );
+                }
+                if (rejectedMovedOnly) {
+                  filteredGroups = filteredGroups.filter(({ group }) =>
+                    getGroupUnits(group, suite.groupingMode).some(
+                      (u) => u.files.length === 0 && isRowMovedToRejected(u.row),
+                    ),
+                  );
+                }
+                if (markedRegenOnly) {
+                  filteredGroups = filteredGroups.filter(({ group }) =>
+                    getGroupUnits(group, suite.groupingMode).some(
+                      (u) => isRowMarkedForRegen(u.row) || isRowRegeneratingNow(u.row),
+                    ),
+                  );
+                }
+                if (regeneratedOnly) {
+                  filteredGroups = filteredGroups.filter(({ group }) =>
+                    getGroupUnits(group, suite.groupingMode).some(
+                      (u) => getGroupRegenCount({ files: u.files, matchedRow: u.row }, u.row) > 0,
+                    ),
+                  );
+                }
+                if (prePasteOldOnly) {
+                  filteredGroups = filteredGroups.filter(({ group }) =>
+                    getGroupUnits(group, suite.groupingMode).some(
+                      (u) =>
+                        u.files.length > 0 &&
+                        u.files.every((f) =>
+                          isSuspectOldOrCrossBatchFile(f, u.row, statuses[f.path], rootDir),
+                        ),
+                    ),
+                  );
+                }
+              }
+
+              if (
+                suiteQuery.trim() &&
+                !suite.suiteName.toLowerCase().includes(suiteQuery.trim().toLowerCase())
+              ) {
+                filteredGroups = filteredGroups.filter(({ group }) =>
+                  groupMatchesQuery(group, suite.groupingMode, suiteQuery),
                 );
               }
+
+              const suiteInVk =
+                vkBatchGroups.includes(suite.suiteName) ||
+                suiteUnits.some((u) => Boolean(u.row?.vkDeliveredAt));
 
               return (
                 <section
@@ -2000,22 +3878,137 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                     >
                       {suite.collapsed ? '▶ 展开本套' : '▼ 折叠本套'}
                     </button>
-                    <strong style={{ fontSize: 16, color: '#f8fafc' }}>{suite.suiteName}</strong>
+                    <strong style={{ fontSize: 16, color: '#f8fafc', wordBreak: 'break-all' }}>{suite.suiteName}</strong>
+                    {suiteInVk && (
+                      <span
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: 'rgba(59, 130, 246, 0.2)',
+                          color: '#93c5fd',
+                          border: '1px solid rgba(96, 165, 250, 0.45)',
+                        }}
+                      >
+                        📦 已推送 VK
+                      </span>
+                    )}
                     <span style={{ fontSize: 12, color: '#94a3b8' }}>
-                      {suite.groups.length} 个片段组 ·{' '}
-                      <span>{chosenGroups} 组已有合格/勉强</span>
+                      {totalUnits} 个片段 ·{' '}
+                      <span>{chosenUnits} 个已有合格/勉强</span>
+                      {suite.rejectedMovedRows.length > 0 ? (
+                        <span style={{ color: '#fda4af', fontWeight: 800 }}>
+                          {' '}
+                          · 🗑️ {suite.rejectedMovedRows.length} 个已移入「不合格」目录（已在原序号位置显示）
+                        </span>
+                      ) : null}
+                      {suite.missingRows.length > 0 ? (
+                        <span style={{ color: '#f87171', fontWeight: 800 }}>
+                          {' '}
+                          · ⚠️ {suite.missingRows.length} 个片段尚未生成视频（已在原序号位置显示）
+                        </span>
+                      ) : null}
                       {isNeedsReview ? (
                         <span style={{ color: '#f59e0b', fontWeight: 700 }}>
                           {' '}
-                          · 筛选未合格：{unselectedGroups} 组
+                          · 筛选未合格：{unselectedUnits} 个片段
                         </span>
                       ) : null}
                     </span>
+                    {suite.rejectedMovedRows.length > 0 && (
+                      <button
+                        type="button"
+                        style={{
+                          ...btnPrimaryStyle,
+                          background: 'linear-gradient(135deg, #e11d48, #be123c)',
+                          borderColor: '#fb7185',
+                          color: '#fff',
+                          fontWeight: 700,
+                        }}
+                        onClick={async () => {
+                          try {
+                            const ids = suite.rejectedMovedRows.map((r) => r.id);
+                            await IPC.send('flowPoolStartSelected', ids, 'regenerate');
+                            onSelectAndFocusRows(ids);
+                            message.success(
+                              `🚀 已立即开始重新生成本套 ${ids.length} 个「已移入不合格」片段（可继续审核）`,
+                            );
+                          } catch (e: any) {
+                            message.error(e?.message || String(e));
+                          }
+                        }}
+                        title={`一键重新生成本套已移入「不合格」目录的 ${suite.rejectedMovedRows.length} 个片段`}
+                      >
+                        🚀 重跑本套不合格 ({suite.rejectedMovedRows.length})
+                      </button>
+                    )}
+                    {suite.missingRows.length > 0 && (
+                      <button
+                        type="button"
+                        style={{
+                          ...btnPrimaryStyle,
+                          background: 'linear-gradient(135deg, #ea580c, #dc2626)',
+                          borderColor: '#f97316',
+                          color: '#fff',
+                          fontWeight: 700,
+                        }}
+                        onClick={async () => {
+                          try {
+                            const ids = suite.missingRows.map((r) => r.id);
+                            await IPC.send('flowPoolStartSelected', ids, 'regenerate');
+                            onSelectAndFocusRows(ids);
+                            message.success(
+                              `🚀 已立即开始补生本套 ${ids.length} 个未生成片段（可继续审核）`,
+                            );
+                          } catch (e: any) {
+                            message.error(e?.message || String(e));
+                          }
+                        }}
+                        title={`一键开始生成本套尚未生成视频的 ${suite.missingRows.length} 个缺失片段`}
+                      >
+                        🚀 一键补生本套未生成 ({suite.missingRows.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      style={{
+                        ...btnSecondaryStyle,
+                        borderColor: 'rgba(129, 140, 248, 0.45)',
+                        color: '#a5b4fc',
+                      }}
+                      onClick={() => {
+                        const opts = {
+                          scope: 'suite' as const,
+                          suiteName: suite.suiteName,
+                          folderMode: 'selected_assets' as const,
+                          autoAnalyze: false,
+                        };
+                        if (onPushToVk) {
+                          onPushToVk(opts);
+                          return;
+                        }
+                        IPC.send('flowPoolPushToVideoKit', opts)
+                          .then((res) =>
+                            message.success(
+                              `✂️ 已推送「${suite.suiteName}」（${res.rowCount} 条生成资料）到 VideoKit`,
+                            ),
+                          )
+                          .catch((e: any) => message.error(e?.message || String(e)));
+                      }}
+                      title={
+                        suiteInVk
+                          ? `该套已推送过 VK；若 VK 重启或需重新载入，点击可重新推送本套「${suite.suiteName}」到 VideoKit`
+                          : `仅将本套「${suite.suiteName}」推送到 VideoKit 文案自动剪辑`
+                      }
+                    >
+                      {suiteInVk ? '🔄 重推本套到 VK' : '✂️ 推送本套到 VK'}
+                    </button>
                     <button
                       type="button"
                       style={btnSecondaryStyle}
                       onClick={() => {
-                        const firstFile = suite.groups[0]?.files[0];
+                        const firstFile = suite.groups.find((g) => g.files.length > 0)?.files[0];
                         if (firstFile) IPC.send('flowPoolOpenPath', firstFile.path);
                       }}
                     >
@@ -2062,8 +4055,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                         color: '#4ade80',
                       }}
                       onClick={() => {
-                        const allFilesInSuite = suite.groups.flatMap((g) =>
-                          g.files.length > 0 ? [g.files[0]] : [],
+                        const allFilesInSuite = suiteUnits.flatMap((u) =>
+                          u.files.length > 0 ? [u.files[0]] : [],
                         );
                         handlePassGroup(allFilesInSuite, true);
                       }}
@@ -2085,6 +4078,19 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                         }}
                       >
                         {filteredGroups.map(({ group, originalGroupIndex }) => {
+                          const isFolderMode = suite.groupingMode === 'folder';
+                          const folderUnits = isFolderMode ? getGroupUnits(group, 'folder') : [];
+                          const isMissingClipGroup = !isFolderMode && group.files.length === 0;
+                          const row = isFolderMode
+                            ? folderUnits.length === 1
+                              ? folderUnits[0].row
+                              : undefined
+                            : group.matchedRow;
+                          const isMovedRejectedGroup =
+                            isMissingClipGroup && isRowMovedToRejected(row);
+                          const groupRegenCount = getGroupRegenCount(group, row);
+                          const rowMarkedForRegen = isRowMarkedForRegen(row);
+                          const rowRegeneratingNow = isRowRegeneratingNow(row);
                           const passCount = group.files.filter(
                             (f) => statuses[f.path] === 'pass',
                           ).length;
@@ -2094,21 +4100,101 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                           const rejectCount = group.files.filter(
                             (f) => statuses[f.path] === 'reject',
                           ).length;
-                          const badge = formatGroupBadge(passCount, usableCount, rejectCount);
+                          const folderRejectedCount = isFolderMode
+                            ? folderUnits.filter((u) => u.files.length === 0 && isRowMovedToRejected(u.row)).length
+                            : 0;
+                          const folderMissingCount = isFolderMode
+                            ? folderUnits.filter((u) => u.files.length === 0 && !isRowMovedToRejected(u.row)).length
+                            : 0;
+                          const badge = isMovedRejectedGroup
+                            ? {
+                                text: '🗑️ 已移入「不合格」目录',
+                                style: {
+                                  display: 'inline-block',
+                                  padding: '1px 8px',
+                                  borderRadius: 999,
+                                  fontSize: 11,
+                                  fontWeight: 800,
+                                  background: 'rgba(244, 63, 94, 0.24)',
+                                  color: '#fda4af',
+                                  border: '1px solid rgba(251, 113, 133, 0.65)',
+                                } as React.CSSProperties,
+                              }
+                            : isMissingClipGroup
+                              ? {
+                                  text: '⚠️ 尚未生成视频',
+                                  style: {
+                                    display: 'inline-block',
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    fontSize: 11,
+                                    fontWeight: 800,
+                                    background: 'rgba(239, 68, 68, 0.22)',
+                                    color: '#fca5a5',
+                                    border: '1px solid rgba(248, 113, 113, 0.55)',
+                                  } as React.CSSProperties,
+                                }
+                              : formatGroupBadge(passCount, usableCount, rejectCount);
                           const allPassed =
                             group.files.length > 0 && passCount === group.files.length;
-                          const row = group.matchedRow;
-                          const nameSubgroups =
-                            suite.groupingMode === 'folder'
-                              ? visualReviewNameSubgroups(group.files, numericSuffix)
-                              : [];
+                          const nameSubgroups = isFolderMode
+                            ? folderUnits.filter((u) => {
+                                if (view === 'pass') return u.files.length > 0;
+                                if (
+                                  isNeedsReview &&
+                                  u.files.some(
+                                    (f) =>
+                                      statuses[f.path] === 'pass' || statuses[f.path] === 'usable',
+                                  )
+                                ) {
+                                  return false;
+                                }
+                                if (vkReturnedOnly && !u.row?.vkReturnState) return false;
+                                if (
+                                  rejectedMovedOnly &&
+                                  !(u.files.length === 0 && isRowMovedToRejected(u.row))
+                                ) {
+                                  return false;
+                                }
+                                if (
+                                  markedRegenOnly &&
+                                  !(isRowMarkedForRegen(u.row) || isRowRegeneratingNow(u.row))
+                                ) {
+                                  return false;
+                                }
+                                if (
+                                  regeneratedOnly &&
+                                  !(getGroupRegenCount({ files: u.files, matchedRow: u.row }, u.row) > 0)
+                                ) {
+                                  return false;
+                                }
+                                if (
+                                  prePasteOldOnly &&
+                                  !(
+                                    u.files.length > 0 &&
+                                    u.files.every((f) =>
+                                      isSuspectOldOrCrossBatchFile(
+                                        f,
+                                        u.row,
+                                        statuses[f.path],
+                                        rootDir,
+                                      ),
+                                    )
+                                  )
+                                ) {
+                                  return false;
+                                }
+                                return true;
+                              })
+                            : [];
 
                           return (
                             <section
                               key={group.rawKey}
                               data-review-group={encodeURIComponent(group.rawKey)}
                               onMouseEnter={() => {
-                                if (groupHoverPreview) setPlayingGroupKey(group.rawKey);
+                                if (groupHoverPreview && !isMissingClipGroup)
+                                  setPlayingGroupKey(group.rawKey);
                               }}
                               onMouseLeave={() => {
                                 if (playingGroupKey === group.rawKey) setPlayingGroupKey(null);
@@ -2116,19 +4202,33 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                               style={{
                                 minWidth: 0,
                                 gridColumn:
-                                  group.files.length > 3 || suite.groupingMode === 'folder'
+                                  group.files.length > 3 || isFolderMode
                                     ? '1 / -1'
                                     : undefined,
-                                border:
-                                  passCount > 0
-                                    ? '1px solid rgba(74, 222, 128, 0.25)'
-                                    : '1px solid #1e293b',
+                                border: rowRegeneratingNow
+                                  ? '1.5px solid rgba(59, 130, 246, 0.8)'
+                                  : rowMarkedForRegen
+                                    ? '1.5px dashed rgba(168, 85, 247, 0.8)'
+                                    : isMovedRejectedGroup
+                                      ? '1.5px dashed rgba(251, 113, 133, 0.7)'
+                                      : isMissingClipGroup
+                                        ? '1.5px dashed rgba(248, 113, 113, 0.65)'
+                                        : passCount > 0
+                                          ? '1px solid rgba(74, 222, 128, 0.25)'
+                                          : '1px solid #1e293b',
                                 borderRadius: 7,
                                 padding: 6,
-                                background:
-                                  passCount > 0
-                                    ? 'linear-gradient(rgba(74, 222, 128, .03), rgba(74, 222, 128, .03)), #0f172a'
-                                    : '#0f172a',
+                                background: rowRegeneratingNow
+                                  ? 'linear-gradient(135deg, rgba(30, 58, 138, 0.28), rgba(15, 23, 42, 0.96))'
+                                  : rowMarkedForRegen
+                                    ? 'linear-gradient(135deg, rgba(88, 28, 135, 0.26), rgba(15, 23, 42, 0.96))'
+                                    : isMovedRejectedGroup
+                                      ? 'linear-gradient(135deg, rgba(136, 19, 55, 0.26), rgba(15, 23, 42, 0.96))'
+                                      : isMissingClipGroup
+                                        ? 'linear-gradient(135deg, rgba(127, 29, 29, 0.24), rgba(15, 23, 42, 0.96))'
+                                        : passCount > 0
+                                          ? 'linear-gradient(rgba(74, 222, 128, .03), rgba(74, 222, 128, .03)), #0f172a'
+                                          : '#0f172a',
                               }}
                             >
                               {/* 片段组头部：1. 片段 1 | 1 个候选 | 已选 0 个 | 改词/标重跑/整组通过 */}
@@ -2141,13 +4241,237 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                   flexWrap: 'wrap',
                                 }}
                               >
-                                <strong style={{ minWidth: 100, color: '#f8fafc', fontSize: 13 }}>
-                                  {currentSuiteOffset + originalGroupIndex + 1}. {row?.groupName || `${suite.suiteName} - ${group.key}`}
+                                <strong
+                                  style={{
+                                    minWidth: 100,
+                                    color: isMovedRejectedGroup
+                                      ? '#fda4af'
+                                      : isMissingClipGroup
+                                        ? '#fca5a5'
+                                        : '#f8fafc',
+                                    fontSize: 13,
+                                    wordBreak: 'break-all',
+                                  }}
+                                >
+                                  {currentSuiteOffset + originalGroupIndex + 1}.{' '}
+                                  {isFolderMode
+                                    ? group.key
+                                    : row?.groupName || `${suite.suiteName} - ${group.key}`}
                                 </strong>
-                                <span style={{ fontSize: 12, color: '#94a3b8' }}>
-                                  {group.files.length} 个{view === 'pass' ? '已选' : '候选'}
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    color: isMovedRejectedGroup
+                                      ? '#fda4af'
+                                      : isMissingClipGroup
+                                        ? '#f87171'
+                                        : '#94a3b8',
+                                    fontWeight: isMissingClipGroup ? 700 : 400,
+                                  }}
+                                >
+                                  {isMovedRejectedGroup
+                                    ? '成片在「不合格」'
+                                    : isMissingClipGroup
+                                      ? '0 个候选（缺失）'
+                                      : `${group.files.length} 个${view === 'pass' ? '已选' : '候选'}`}
                                 </span>
                                 <span style={badge.style}>{badge.text}</span>
+                                {isFolderMode && folderRejectedCount > 0 && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 8px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      background: 'rgba(244, 63, 94, 0.22)',
+                                      color: '#fda4af',
+                                      border: '1px solid rgba(251, 113, 133, 0.6)',
+                                    }}
+                                  >
+                                    🗑️ {folderRejectedCount} 个不合格已在原位标出
+                                  </span>
+                                )}
+                                {isFolderMode && folderMissingCount > 0 && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 8px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      background: 'rgba(239, 68, 68, 0.2)',
+                                      color: '#fca5a5',
+                                      border: '1px solid rgba(248, 113, 113, 0.55)',
+                                    }}
+                                  >
+                                    ⚠️ {folderMissingCount} 个缺失已在原位标出
+                                  </span>
+                                )}
+                                {rowRegeneratingNow && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 8px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      background: 'rgba(37, 99, 235, 0.28)',
+                                      color: '#93c5fd',
+                                      border: '1px solid rgba(96, 165, 250, 0.7)',
+                                    }}
+                                  >
+                                    🔄 正在重新生成中…
+                                  </span>
+                                )}
+                                {!rowRegeneratingNow && rowMarkedForRegen && (
+                                  <span
+                                    title="此片段已标记为「待生成/待重新生成」，已在主界面任务表中勾选，可随时统一批量启动生成"
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 8px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      background: 'rgba(139, 92, 246, 0.28)',
+                                      color: '#e9d5ff',
+                                      border: '1px solid rgba(192, 132, 252, 0.7)',
+                                    }}
+                                  >
+                                    ⏳ 已标记「待生成」
+                                  </span>
+                                )}
+                                {(() => {
+                                  const isGroupPrePasteOld =
+                                    !isFolderMode &&
+                                    group.files.length > 0 &&
+                                    group.files.every((f) =>
+                                      isSuspectOldOrCrossBatchFile(f, row, statuses[f.path], rootDir),
+                                    );
+                                  if (isGroupPrePasteOld) {
+                                    const anyCross = group.files.some((f) =>
+                                      isCrossBatchVideoFile(f, rootDir),
+                                    );
+                                    return (
+                                      <span
+                                        title={`此片段原视频移入「不合格」后，被系统从 ~/Downloads 下载夹误找回或跨批次串入旧视频（并非新生成）${groupRegenCount > 0 ? `；历史曾重跑 ${groupRegenCount} 次` : ''}`}
+                                        style={{
+                                          display: 'inline-block',
+                                          padding: '1px 8px',
+                                          borderRadius: 999,
+                                          fontSize: 11,
+                                          fontWeight: 800,
+                                          background: 'rgba(217, 119, 6, 0.28)',
+                                          color: '#fef08a',
+                                          border: '1px solid rgba(251, 191, 36, 0.75)',
+                                        }}
+                                      >
+                                        {anyCross ? '⚠️ 跨批串入旧片' : '⚠️ 下载夹误找回旧片'}
+                                        {groupRegenCount > 0 ? `（历史×${groupRegenCount}）` : ''}
+                                      </span>
+                                    );
+                                  }
+                                  if (groupRegenCount > 0) {
+                                    return (
+                                      <span
+                                        title={`此片段是重新生成的成片（累计重生成 ${groupRegenCount} 次；旧版本已备份在 _旧视频回收站 或 不合格 目录）`}
+                                        style={{
+                                          display: 'inline-block',
+                                          padding: '1px 8px',
+                                          borderRadius: 999,
+                                          fontSize: 11,
+                                          fontWeight: 800,
+                                          background: 'rgba(217, 119, 6, 0.26)',
+                                          color: '#fde68a',
+                                          border: '1px solid rgba(251, 191, 36, 0.65)',
+                                        }}
+                                      >
+                                        🔁 已重新生成{groupRegenCount > 1 ? ` ×${groupRegenCount}` : ''}
+                                      </span>
+                                    );
+                                  }
+                                  return null;
+                                })()}
+                                {row?.vkReturnState === 'pending_regen' && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      background: 'rgba(234, 88, 12, 0.25)',
+                                      color: '#fdba74',
+                                      border: '1px solid rgba(251, 146, 60, 0.6)',
+                                    }}
+                                  >
+                                    🔗 VK打回·待重跑
+                                  </span>
+                                )}
+                                {row?.vkReturnState === 'running_regen' && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      background: 'rgba(37, 99, 235, 0.25)',
+                                      color: '#93c5fd',
+                                      border: '1px solid rgba(96, 165, 250, 0.6)',
+                                    }}
+                                  >
+                                    ⚡ VK打回·重跑中
+                                  </span>
+                                )}
+                                {row?.vkReturnState === 'synced_back' && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      background: 'rgba(22, 163, 74, 0.22)',
+                                      color: '#86efac',
+                                      border: '1px solid rgba(74, 222, 128, 0.5)',
+                                    }}
+                                  >
+                                    ✅ VK重跑已回传
+                                  </span>
+                                )}
+                                {row?.vkUpdatedPrompt && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 6px',
+                                      borderRadius: 4,
+                                      fontSize: 10,
+                                      fontWeight: 700,
+                                      background: 'rgba(124, 58, 237, 0.25)',
+                                      color: '#ddd6fe',
+                                      border: '1px solid rgba(167, 139, 250, 0.5)',
+                                    }}
+                                  >
+                                    ✏️ VK已同步改词
+                                  </span>
+                                )}
+                                {row?.vkUpdatedImage && (
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '1px 6px',
+                                      borderRadius: 4,
+                                      fontSize: 10,
+                                      fontWeight: 700,
+                                      background: 'rgba(8, 145, 178, 0.25)',
+                                      color: '#a5f3fc',
+                                      border: '1px solid rgba(34, 211, 238, 0.5)',
+                                    }}
+                                  >
+                                    🖼 VK已换图
+                                  </span>
+                                )}
 
                                 <div
                                   style={{
@@ -2161,48 +4485,74 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                     <>
                                       <Tooltip
                                         title={
-                                          row.status === 'assigned' || row.status === 'running'
-                                            ? `正在后台重新生成此片段：${row.groupName}`
-                                            : `立即在后台开始重新生成此片段（不关闭当前审核界面，可继续往下审核）\n关联图片：${row.imageName || '未填'}\n生成命名：${row.groupName}`
+                                          rowMarkedForRegen
+                                            ? `当前已标记为「待生成」并在主表勾选；点击可取消待生成标记并恢复为已完成`
+                                            : `仅将此片段标记为「待生成/待重新生成」并在任务表中自动勾选（不立即启动浏览器，方便全部审完后统一生成或通过顶部「⏳ 仅看已标待生成」快速回看）`
                                         }
                                       >
                                         <button
                                           type="button"
-                                          disabled={row.status === 'assigned' || row.status === 'running'}
+                                          disabled={rowRegeneratingNow}
+                                          onClick={() => handleToggleMarkRegenRow(row)}
+                                          style={{
+                                            padding: '2px 8px',
+                                            fontSize: 11,
+                                            fontWeight: 700,
+                                            background: rowMarkedForRegen
+                                              ? 'linear-gradient(135deg, #7c3aed, #6d28d9)'
+                                              : 'rgba(245, 158, 11, 0.16)',
+                                            border: rowMarkedForRegen
+                                              ? '1px solid #c084fc'
+                                              : '1px solid rgba(251, 191, 36, 0.5)',
+                                            borderRadius: 4,
+                                            color: rowMarkedForRegen ? '#ffffff' : '#fde68a',
+                                            cursor: rowRegeneratingNow ? 'default' : 'pointer',
+                                            boxShadow: rowMarkedForRegen
+                                              ? '0 1px 4px rgba(124, 58, 237, 0.35)'
+                                              : 'none',
+                                          }}
+                                        >
+                                          {rowMarkedForRegen ? '⏳ 已标待生成 (取消)' : '⏳ 标记为待生成'}
+                                        </button>
+                                      </Tooltip>
+                                      <Tooltip
+                                        title={
+                                          rowRegeneratingNow
+                                            ? `正在后台重新生成此片段：${row.groupName}`
+                                            : `立即在后台开始重新生成此片段（不关闭当前审核界面，可继续往下审核）\n关联图片：${row.imageName || '未填'}\n生成命名：${row.groupName}${groupRegenCount > 0 ? `\n此片段已重新生成过 ${groupRegenCount} 次` : ''}`
+                                        }
+                                      >
+                                        <button
+                                          type="button"
+                                          disabled={rowRegeneratingNow}
                                           onClick={() => handleDirectRegenerateRow(row)}
                                           style={{
                                             padding: '2px 9px',
                                             fontSize: 11,
                                             fontWeight: 700,
-                                            background:
-                                              row.status === 'assigned' || row.status === 'running'
-                                                ? 'linear-gradient(135deg, #1677ff, #0958d9)'
-                                                : row.status === 'pending' &&
-                                                    (row.forceRegenerate || /重新生成/.test(row.message || ''))
-                                                  ? 'linear-gradient(135deg, #8b5cf6, #6d28d9)'
-                                                  : 'linear-gradient(135deg, #f97316, #ea580c)',
-                                            border:
-                                              row.status === 'assigned' || row.status === 'running'
-                                                ? '1px solid #3b82f6'
-                                                : row.status === 'pending' &&
-                                                    (row.forceRegenerate || /重新生成/.test(row.message || ''))
-                                                  ? '1px solid #a78bfa'
-                                                  : '1px solid #fb923c',
+                                            background: rowRegeneratingNow
+                                              ? 'linear-gradient(135deg, #1677ff, #0958d9)'
+                                              : rowMarkedForRegen
+                                                ? 'linear-gradient(135deg, #8b5cf6, #6d28d9)'
+                                                : 'linear-gradient(135deg, #f97316, #ea580c)',
+                                            border: rowRegeneratingNow
+                                              ? '1px solid #3b82f6'
+                                              : rowMarkedForRegen
+                                                ? '1px solid #a78bfa'
+                                                : '1px solid #fb923c',
                                             borderRadius: 4,
                                             color: '#ffffff',
-                                            cursor:
-                                              row.status === 'assigned' || row.status === 'running'
-                                                ? 'default'
-                                                : 'pointer',
+                                            cursor: rowRegeneratingNow ? 'default' : 'pointer',
                                             boxShadow: '0 1px 4px rgba(0, 0, 0, 0.28)',
                                           }}
                                         >
-                                          {row.status === 'assigned' || row.status === 'running'
+                                          {rowRegeneratingNow
                                             ? '🔄 重新生成中…'
-                                            : row.status === 'pending' &&
-                                                (row.forceRegenerate || /重新生成/.test(row.message || ''))
-                                              ? '🚀 重新生成 (已排队)'
-                                              : '🚀 重新生成'}
+                                            : rowMarkedForRegen
+                                              ? '🚀 立即生成 (已标待生成)'
+                                              : groupRegenCount > 0
+                                                ? `🚀 再次重生成 (已重跑${groupRegenCount}次)`
+                                                : '🚀 重新生成'}
                                         </button>
                                       </Tooltip>
                                       <Tooltip
@@ -2273,61 +4623,99 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                       </Tooltip>
                                     </>
                                   )}
-                                  {allPassed ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => handlePassGroup(group.files, false)}
-                                      style={{
-                                        padding: '2px 8px',
-                                        fontSize: 11,
-                                        background: 'rgba(34, 197, 94, 0.2)',
-                                        border: '1px solid #16a34a',
-                                        borderRadius: 4,
-                                        color: '#86efac',
-                                        cursor: 'pointer',
-                                      }}
-                                    >
-                                      ✓ 全组已合格 (点击清除)
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => handlePassGroup(group.files, true)}
-                                      style={{
-                                        padding: '2px 8px',
-                                        fontSize: 11,
-                                        background: 'rgba(34, 197, 94, 0.12)',
-                                        border: '1px solid rgba(74, 222, 128, 0.3)',
-                                        borderRadius: 4,
-                                        color: '#4ade80',
-                                        cursor: 'pointer',
-                                      }}
-                                    >
-                                      ✅ 整组通过
-                                    </button>
-                                  )}
-                                  {!allPassed && (passCount > 0 || usableCount > 0 || rejectCount > 0) && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handlePassGroup(group.files, false)}
-                                      style={{
-                                        padding: '2px 8px',
-                                        fontSize: 11,
-                                        background: 'rgba(255, 255, 255, 0.06)',
-                                        border: '1px solid rgba(255, 255, 255, 0.15)',
-                                        borderRadius: 4,
-                                        color: '#94a3b8',
-                                        cursor: 'pointer',
-                                      }}
-                                    >
-                                      ↺ 清除本组
-                                    </button>
-                                  )}
+                                  {!isMissingClipGroup &&
+                                    (allPassed ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handlePassGroup(group.files, false)}
+                                        style={{
+                                          padding: '2px 8px',
+                                          fontSize: 11,
+                                          background: 'rgba(34, 197, 94, 0.2)',
+                                          border: '1px solid #16a34a',
+                                          borderRadius: 4,
+                                          color: '#86efac',
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        ✓ 全组已合格 (点击清除)
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => handlePassGroup(group.files, true)}
+                                        style={{
+                                          padding: '2px 8px',
+                                          fontSize: 11,
+                                          background: 'rgba(34, 197, 94, 0.12)',
+                                          border: '1px solid rgba(74, 222, 128, 0.3)',
+                                          borderRadius: 4,
+                                          color: '#4ade80',
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        ✅ 整组通过
+                                      </button>
+                                    ))}
+                                  {!isMissingClipGroup &&
+                                    !allPassed &&
+                                    (passCount > 0 || usableCount > 0 || rejectCount > 0) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handlePassGroup(group.files, false)}
+                                        style={{
+                                          padding: '2px 8px',
+                                          fontSize: 11,
+                                          background: 'rgba(255, 255, 255, 0.06)',
+                                          border: '1px solid rgba(255, 255, 255, 0.15)',
+                                          borderRadius: 4,
+                                          color: '#94a3b8',
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        ↺ 清除本组
+                                      </button>
+                                    )}
                                 </div>
                               </div>
 
-                              {/* 组内候选视频卡片列表（按文件夹分组时 1:1 复刻 VideoKit 彩色名称子分组框） */}
-                              {nameSubgroups.length > 0 ? (
+                              {/* 组内候选视频卡片列表（无论「按文件名分组」还是「按文件夹分组」，缺失与已移入不合格的片段均以同尺寸 9:16 占位卡片在原序号位置展示） */}
+                              {isMissingClipGroup ? (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    gap: 6,
+                                    padding: '1px 1px 5px',
+                                  }}
+                                >
+                                  {(() => {
+                                    const phInfo = resolveRowInfoFromRow(row);
+                                    return (
+                                      <InPlaceProblemCard
+                                        segmentLabel={group.key}
+                                        suiteName={suite.suiteName}
+                                        row={row}
+                                        cardWidth={cardWidth}
+                                        hoverRate={hoverRate}
+                                        hoverAudio={hoverAudio}
+                                        showCardInfo={cardInfoMaster}
+                                        showFileName={showCardFileName}
+                                        showScriptText={showCardScript}
+                                        showFinalPrompt={showCardPrompt}
+                                        scriptText={phInfo.scriptText}
+                                        finalPrompt={phInfo.finalPrompt}
+                                        onToggleMarkRegen={handleToggleMarkRegenRow}
+                                        onDirectRegenerate={handleDirectRegenerateRow}
+                                        onEditRow={handleEditRowFromCard}
+                                        onRescueRejected={handleRescueRejectedFromCard}
+                                        onOpenPreview={setPreviewFile}
+                                        onLocateRejected={handleLocateRejectedFromCard}
+                                      />
+                                    );
+                                  })()}
+                                </div>
+                              ) : isFolderMode ? (
                                 <div
                                   style={{
                                     display: 'flex',
@@ -2338,6 +4726,92 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                   }}
                                 >
                                   {nameSubgroups.map((subgroup) => {
+                                    const subgroupRow = subgroup.row;
+                                    const subMarked = isRowMarkedForRegen(subgroupRow);
+                                    const subRunning = isRowRegeneratingNow(subgroupRow);
+                                    const subRegenCount = getGroupRegenCount(
+                                      { files: subgroup.files, matchedRow: subgroupRow },
+                                      subgroupRow,
+                                    );
+                                    if (subgroup.files.length === 0) {
+                                      const subMovedRejected = isRowMovedToRejected(subgroupRow);
+                                      const phBorderColor = subRunning
+                                        ? '#3b82f6'
+                                        : subMarked
+                                          ? '#a855f7'
+                                          : subMovedRejected
+                                            ? '#fb7185'
+                                            : '#f87171';
+                                      const phBg = subRunning
+                                        ? 'rgba(30, 58, 138, 0.24)'
+                                        : subMarked
+                                          ? 'rgba(88, 28, 135, 0.22)'
+                                          : subMovedRejected
+                                            ? 'rgba(136, 19, 55, 0.22)'
+                                            : 'rgba(127, 29, 29, 0.2)';
+                                      const phInfo = resolveRowInfoFromRow(subgroupRow);
+                                      return (
+                                        <div
+                                          key={subgroup.key}
+                                          data-review-subgroup={encodeURIComponent(
+                                            `${group.rawKey}::${subgroup.key}`,
+                                          )}
+                                          style={{
+                                            display: 'flex',
+                                            flexDirection: 'column',
+                                            flex: '0 0 auto',
+                                            width: cardWidth + 10,
+                                            minWidth: 0,
+                                            maxWidth: '100%',
+                                            boxSizing: 'border-box',
+                                            border: `1.5px dashed ${phBorderColor}`,
+                                            borderRadius: 5,
+                                            padding: 4,
+                                            background: phBg,
+                                            boxShadow: `inset 0 0 0 1px ${phBorderColor}30`,
+                                          }}
+                                        >
+                                          <div
+                                            title={`${subgroup.key}（${subMovedRejected ? '成片在「不合格」目录' : '尚未生成视频'}）`}
+                                            style={{
+                                              minWidth: 0,
+                                              fontSize: 10,
+                                              color: subMovedRejected ? '#fda4af' : '#fca5a5',
+                                              fontWeight: 800,
+                                              margin: '0 1px 4px',
+                                              whiteSpace: 'normal',
+                                              wordBreak: 'break-all',
+                                              lineHeight: 1.35,
+                                            }}
+                                          >
+                                            {subgroup.key} ·{' '}
+                                            {subMovedRejected ? '🗑️在「不合格」' : '⚠️缺失未生成'}
+                                            {subRegenCount > 0 ? ` · 🔁×${subRegenCount}` : ''}
+                                          </div>
+                                          <InPlaceProblemCard
+                                            segmentLabel={subgroup.key}
+                                            suiteName={suite.suiteName}
+                                            row={subgroupRow}
+                                            cardWidth={cardWidth}
+                                            hoverRate={hoverRate}
+                                            hoverAudio={hoverAudio}
+                                            showCardInfo={cardInfoMaster}
+                                            showFileName={showCardFileName}
+                                            showScriptText={showCardScript}
+                                            showFinalPrompt={showCardPrompt}
+                                            scriptText={phInfo.scriptText}
+                                            finalPrompt={phInfo.finalPrompt}
+                                            onToggleMarkRegen={handleToggleMarkRegenRow}
+                                            onDirectRegenerate={handleDirectRegenerateRow}
+                                            onEditRow={handleEditRowFromCard}
+                                            onRescueRejected={handleRescueRejectedFromCard}
+                                            onOpenPreview={setPreviewFile}
+                                            onLocateRejected={handleLocateRejectedFromCard}
+                                          />
+                                        </div>
+                                      );
+                                    }
+
                                     const color = visualReviewNameGroupColor(subgroup.key);
                                     const columns = Math.min(3, subgroup.files.length);
                                     const subgroupWidth =
@@ -2345,6 +4819,9 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                     return (
                                       <div
                                         key={subgroup.key}
+                                        data-review-subgroup={encodeURIComponent(
+                                          `${group.rawKey}::${subgroup.key}`,
+                                        )}
                                         style={{
                                           display: 'flex',
                                           flexDirection: 'column',
@@ -2368,39 +4845,86 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                             color,
                                             fontWeight: 700,
                                             margin: '0 1px 4px',
-                                            whiteSpace: 'nowrap',
-                                            overflow: 'hidden',
-                                            textOverflow: 'ellipsis',
+                                            whiteSpace: 'normal',
+                                            wordBreak: 'break-all',
+                                            lineHeight: 1.35,
                                           }}
                                         >
                                           {subgroup.key} · {subgroup.files.length} 个
+                                          {subgroup.files.length > 0 &&
+                                          subgroup.files.every((f) =>
+                                            isSuspectOldOrCrossBatchFile(
+                                              f,
+                                              subgroupRow,
+                                              statuses[f.path],
+                                              rootDir,
+                                            ),
+                                          )
+                                            ? ` · ⚠️误找回旧片${subRegenCount > 0 ? `(历史×${subRegenCount})` : ''}`
+                                            : subRegenCount > 0
+                                              ? ` · 🔁已重生成×${subRegenCount}`
+                                              : ''}
                                         </div>
+                                        {subgroupRow && (
+                                          <div style={{ display: 'flex', gap: 4, marginBottom: 4, flexWrap: 'wrap' }}>
+                                            <button
+                                              type="button"
+                                              disabled={subRunning}
+                                              onClick={() => handleToggleMarkRegenRow(subgroupRow)}
+                                              style={{
+                                                ...btnSecondaryStyle,
+                                                fontSize: 10,
+                                                padding: '2px 6px',
+                                                background: subMarked ? '#7c3aed' : 'rgba(245, 158, 11, 0.16)',
+                                                borderColor: subMarked ? '#c084fc' : 'rgba(251, 191, 36, 0.5)',
+                                                color: subMarked ? '#fff' : '#fde68a',
+                                              }}
+                                            >
+                                              {subMarked ? '⏳ 已标待生成(取消)' : '⏳ 标记待生成'}
+                                            </button>
+                                            <button type="button" disabled={subRunning} title={`重新生成此片段：${subgroupRow.groupName}\n关联图片：${subgroupRow.imageName || '未填'}`} onClick={() => handleDirectRegenerateRow(subgroupRow)} style={{ ...btnSecondaryStyle, fontSize: 10, padding: '2px 6px' }}>
+                                              {subRunning ? '生成中…' : '🚀 重新生成'}
+                                            </button>
+                                          </div>
+                                        )}
                                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                                          {subgroup.files.map((file) => (
-                                            <VKVideoCard
-                                              key={file.path}
-                                              file={file}
-                                              status={statuses[file.path]}
-                                              isActive={activePath === file.path}
-                                              cardWidth={cardWidth}
-                                              hoverRate={hoverRate}
-                                              hoverAudio={hoverAudio}
-                                              groupPlaying={
-                                                groupHoverPreview &&
-                                                playingGroupKey === group.rawKey
-                                              }
-                                              onActivate={setActivePath}
-                                              onSetStatus={handleSetFileStatus}
-                                              onOpenPreview={setPreviewFile}
-                                              onContextMenu={(e, f) =>
-                                                setContextMenu({
-                                                  x: e.clientX,
-                                                  y: e.clientY,
-                                                  file: f,
-                                                })
-                                              }
-                                            />
-                                          ))}
+                                          {subgroup.files.map((file) => {
+                                            const cardInfo = resolveCardRowInfo(
+                                              file,
+                                              subgroupRow || row,
+                                            );
+                                            return (
+                                              <VKVideoCard
+                                                key={file.path}
+                                                file={file}
+                                                status={statuses[file.path]}
+                                                isActive={activePath === file.path}
+                                                cardWidth={cardWidth}
+                                                hoverRate={hoverRate}
+                                                hoverAudio={hoverAudio}
+                                                groupPlaying={
+                                                  groupHoverPreview &&
+                                                  playingGroupKey === group.rawKey
+                                                }
+                                                showCardInfo={cardInfoMaster}
+                                                showFileName={showCardFileName}
+                                                showScriptText={showCardScript}
+                                                showFinalPrompt={showCardPrompt}
+                                                scriptText={cardInfo.scriptText}
+                                                finalPrompt={cardInfo.finalPrompt}
+                                                isPrePasteOldVideo={cardInfo.isPrePasteOldVideo}
+                                                prePasteBadgeText={cardInfo.prePasteBadgeText}
+                                                isTrulyDoneInCurrentRow={
+                                                  cardInfo.isTrulyDoneInCurrentRow
+                                                }
+                                                prePasteTooltip={cardInfo.prePasteTooltip}
+                                                onActivate={setActivePath}
+                                                onSetStatus={handleSetFileStatus}
+                                                onOpenPreview={setPreviewFile}
+                                                onContextMenu={handleCardContextMenu}
+                                              />
+                                            );
+                                          })}
                                         </div>
                                       </div>
                                     );
@@ -2415,26 +4939,37 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                     padding: '1px 1px 5px',
                                   }}
                                 >
-                                  {group.files.map((file) => (
-                                    <VKVideoCard
-                                      key={file.path}
-                                      file={file}
-                                      status={statuses[file.path]}
-                                      isActive={activePath === file.path}
-                                      cardWidth={cardWidth}
-                                      hoverRate={hoverRate}
-                                      hoverAudio={hoverAudio}
-                                      groupPlaying={
-                                        groupHoverPreview && playingGroupKey === group.rawKey
-                                      }
-                                      onActivate={setActivePath}
-                                      onSetStatus={handleSetFileStatus}
-                                      onOpenPreview={setPreviewFile}
-                                      onContextMenu={(e, f) =>
-                                        setContextMenu({ x: e.clientX, y: e.clientY, file: f })
-                                      }
-                                    />
-                                  ))}
+                                  {group.files.map((file) => {
+                                    const cardInfo = resolveCardRowInfo(file, row);
+                                    return (
+                                      <VKVideoCard
+                                        key={file.path}
+                                        file={file}
+                                        status={statuses[file.path]}
+                                        isActive={activePath === file.path}
+                                        cardWidth={cardWidth}
+                                        hoverRate={hoverRate}
+                                        hoverAudio={hoverAudio}
+                                        groupPlaying={
+                                          groupHoverPreview && playingGroupKey === group.rawKey
+                                        }
+                                        showCardInfo={cardInfoMaster}
+                                        showFileName={showCardFileName}
+                                        showScriptText={showCardScript}
+                                        showFinalPrompt={showCardPrompt}
+                                        scriptText={cardInfo.scriptText}
+                                        finalPrompt={cardInfo.finalPrompt}
+                                        isPrePasteOldVideo={cardInfo.isPrePasteOldVideo}
+                                        prePasteBadgeText={cardInfo.prePasteBadgeText}
+                                        isTrulyDoneInCurrentRow={cardInfo.isTrulyDoneInCurrentRow}
+                                        prePasteTooltip={cardInfo.prePasteTooltip}
+                                        onActivate={setActivePath}
+                                        onSetStatus={handleSetFileStatus}
+                                        onOpenPreview={setPreviewFile}
+                                        onContextMenu={handleCardContextMenu}
+                                      />
+                                    );
+                                  })}
                                 </div>
                               )}
                             </section>
@@ -2480,8 +5015,22 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         >
           <span style={{ fontSize: 12, color: '#94a3b8' }}>
             合格 <b style={{ color: '#4ade80' }}>{reportData.passCount}</b> · 勉强{' '}
-            <b style={{ color: '#facc15' }}>{reportData.usableCount}</b> · 未标记默认不合格（待重跑/缺失{' '}
-            <b style={{ color: '#fb923c' }}>{reportData.unqualifiedAndMissingRowIds.length}</b> 组）
+            <b style={{ color: '#facc15' }}>{reportData.usableCount}</b>
+            {reportData.rejectedMovedRowsList.length > 0 && (
+              <>
+                {' '}
+                · 已移入不合格{' '}
+                <b style={{ color: '#fda4af' }}>{reportData.rejectedMovedRowsList.length}</b> 组
+              </>
+            )}
+            {reportData.missingRowsList.length > 0 && (
+              <>
+                {' '}
+                · 缺失未生成 <b style={{ color: '#f87171' }}>{reportData.missingRowsList.length}</b> 组
+              </>
+            )}{' '}
+            · 待重跑/缺失合计{' '}
+            <b style={{ color: '#fb923c' }}>{reportData.unqualifiedAndMissingRowIds.length}</b> 组
           </span>
 
           <button
@@ -2584,6 +5133,121 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             onClick={() => setReportOpen(true)}
           >
             📋 当前审核报告
+          </button>
+
+          <button
+            type="button"
+            style={{
+              ...btnPrimaryStyle,
+              background: '#16a34a',
+              borderColor: '#16a34a',
+            }}
+            title="仅将整套所有片段均已有「合格/勉强」成片、且尚未推送过 VK 的套推送到 VideoKit 文案自动剪辑"
+            onClick={() => {
+              const opts = {
+                scope: 'approved' as const,
+                folderMode: 'selected_assets' as const,
+                autoAnalyze: false,
+              };
+              if (onPushToVk) {
+                onPushToVk(opts);
+                return;
+              }
+              IPC.send('flowPoolPushToVideoKit', opts)
+                .then((res) =>
+                  message.success(
+                    `✂️ 已推送 ${res.suiteCount} 套审核通过的文件夹、${res.rowCount} 条生成资料到 VideoKit`,
+                  ),
+                )
+                .catch((e: any) => message.error(e?.message || String(e)));
+            }}
+          >
+            ✂️ 推审核通过且未推的套到 VK
+          </button>
+
+          <button
+            type="button"
+            style={{
+              ...btnPrimaryStyle,
+              background: '#4f46e5',
+              borderColor: '#4f46e5',
+            }}
+            title="将本批各套文件夹、生成资料表格、提取口播文案一键推送到 VideoKit「文案自动剪辑 · 批量任务」（若存在『已选素材』子目录则优先使用）"
+            onClick={() => {
+              const opts = {
+                scope: 'all' as const,
+                folderMode: 'selected_assets' as const,
+                autoAnalyze: false,
+              };
+              if (onPushToVk) {
+                onPushToVk(opts);
+                return;
+              }
+              IPC.send('flowPoolPushToVideoKit', opts)
+                .then((res) =>
+                  message.success(
+                    `✂️ 已推送 ${res.suiteCount} 套文件夹、${res.rowCount} 条生成资料到 VideoKit 文案自动剪辑`,
+                  ),
+                )
+                .catch((e: any) => message.error(e?.message || String(e)));
+            }}
+          >
+            ✂️ 推送全部到 VK
+          </button>
+
+          <button
+            type="button"
+            style={{
+              ...btnPrimaryStyle,
+              background: '#7c3aed',
+              borderColor: '#7c3aed',
+            }}
+            title="一键推送到 VideoKit「文案自动剪辑 · 批量任务」并立即开始自动分析"
+            onClick={() => {
+              const opts = {
+                scope: 'all' as const,
+                folderMode: 'selected_assets' as const,
+                autoAnalyze: true,
+              };
+              if (onPushToVk) {
+                onPushToVk(opts);
+                return;
+              }
+              IPC.send('flowPoolPushToVideoKit', opts)
+                .then((res) =>
+                  message.success(
+                    `⚡ 已推送 ${res.suiteCount} 套文件夹到 VideoKit 并启动自动分析`,
+                  ),
+                )
+                .catch((e: any) => message.error(e?.message || String(e)));
+            }}
+          >
+            ⚡ 推送到 VK 并直接分析
+          </button>
+
+          <button
+            type="button"
+            style={{
+              ...btnSecondaryStyle,
+              fontSize: 12,
+              padding: '4px 9px',
+            }}
+            title="点击检测与 VideoKit（开发版/打包版）的联动连线状态"
+            onClick={() => {
+              IPC.send('flowPoolGetVkBridgeStatus')
+                .then((res) => {
+                  if (res?.connected) {
+                    message.success(
+                      `🟢 VideoKit 已连线（${res.mode === 'dev' ? '开发版' : '打包版'}${typeof res.taskCount === 'number' ? ` · 当前 ${res.taskCount} 套任务` : ''}）`,
+                    );
+                  } else {
+                    message.info('⚪ 当前未检测到运行中的 VideoKit，点击推送将自动唤醒');
+                  }
+                })
+                .catch((e: any) => message.error(e?.message || String(e)));
+            }}
+          >
+            🔗 检测 VK 连线
           </button>
 
           <button
@@ -2784,12 +5448,21 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             <span style={{ color: '#fca5a5', fontWeight: 700 }}>
               {reportData.unselectedGroupCount} 组没有合格素材
             </span>
+            {reportData.rejectedMovedRowsList.length > 0 && (
+              <>
+                {' '}
+                ·{' '}
+                <span style={{ color: '#fda4af', fontWeight: 700 }}>
+                  🗑️ {reportData.rejectedMovedRowsList.length} 条已移入「不合格」目录
+                </span>
+              </>
+            )}
             {reportData.missingRowsList.length > 0 && (
               <>
                 {' '}
                 ·{' '}
                 <span style={{ color: '#fbbf24', fontWeight: 700 }}>
-                  {reportData.missingRowsList.length} 条缺失未生成
+                  ⚠️ {reportData.missingRowsList.length} 条缺失未生成
                 </span>
               </>
             )}
@@ -3054,7 +5727,9 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                   textUnderlineOffset: 3,
                                 }}
                               >
-                                没有合格或勉强素材（{r.files.length} 个候选）
+                                {r.files.length === 0 && isRowMovedToRejected(r.matchedRow)
+                                  ? '🗑️ 成片已移入「不合格」目录（点击定位可预览/重跑/救回）'
+                                  : `没有合格或勉强素材（${r.files.length} 个候选）`}
                               </button>
                             ) : (
                               r.selectedFiles.map((sf, sIdx) => (
@@ -3241,9 +5916,9 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                       maxWidth: 118,
                                       padding: '3px 4px',
                                       fontSize: 9,
-                                      whiteSpace: 'nowrap',
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'normal',
+                                      wordBreak: 'break-all',
+                                      lineHeight: 1.3,
                                     }}
                                   >
                                     {file.name}
@@ -3338,9 +6013,12 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             }}
           >
             <video
-              key={reportHoverPreview.file.path}
+              key={`${reportHoverPreview.file.path}_${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`}
               ref={reportPreviewVideoRef}
-              src={mediaUrl(reportHoverPreview.file.path, reportHoverPreview.file.mtimeMs)}
+              src={mediaUrl(
+                reportHoverPreview.file.path,
+                `${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`,
+              )}
               autoPlay
               loop
               playsInline
@@ -3390,7 +6068,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         {previewFile && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
             <video
-              src={mediaUrl(previewFile.path, previewFile.mtimeMs)}
+              key={`${previewFile.path}_${previewFile.mtimeMs}_${previewFile.size}`}
+              src={mediaUrl(previewFile.path, `${previewFile.mtimeMs}_${previewFile.size}`)}
               controls
               autoPlay
               loop
@@ -3435,6 +6114,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
               <Button
                 onClick={async () => {
                   try {
+                    updateRowSpokenScriptOnEdit(editingRow.row, editingRow.prompt, editingRow.spokenScript);
                     await IPC.send('flowPoolUpdateRowFromReview', {
                       rowId: editingRow.row.id,
                       imageName: editingRow.imageName,
@@ -3447,7 +6127,9 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                     message.success(
                       editingRow.isSplitNew
                         ? `✅ 已保存拆分新任务「${editingRow.groupName}」`
-                        : '已保存修改并标记为「待重新生成」',
+                        : editingRow.row.status === 'assigned' || editingRow.row.status === 'running'
+                          ? `✏️ 已保存新内容，等当前批次跑完后自动重新生成：${editingRow.groupName}`
+                          : '已保存修改并标记为「待重新生成」',
                     );
                     setEditingRow(null);
                   } catch (e: any) {
@@ -3461,6 +6143,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                 type="primary"
                 onClick={async () => {
                   try {
+                    updateRowSpokenScriptOnEdit(editingRow.row, editingRow.prompt, editingRow.spokenScript);
                     await IPC.send('flowPoolUpdateRowFromReview', {
                       rowId: editingRow.row.id,
                       imageName: editingRow.imageName,
@@ -3529,12 +6212,27 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
             </div>
             <div>
               <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>
-                最终描述词（第 4 列）：
+                最终描述词（第 4 列 · 视频生成实际使用）：
               </div>
               <Input.TextArea
                 rows={7}
                 value={editingRow.prompt}
                 onChange={(e) => setEditingRow({ ...editingRow, prompt: e.target.value })}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>
+                📋 独立口播文案（第 5 列 · 可选，仅用于审核核对与 VK 剪辑；留空则自动从描述词提取）：
+              </div>
+              <Input.TextArea
+                rows={2}
+                placeholder={
+                  extractSpokenScriptFromPrompt(editingRow.prompt || '')
+                    ? `当前留空自动提取：${extractSpokenScriptFromPrompt(editingRow.prompt || '')}`
+                    : '可粘贴独立口播文案；留空则自动从上方描述词提取'
+                }
+                value={editingRow.spokenScript !== undefined ? editingRow.spokenScript : getExplicitSpokenScript(editingRow.row)}
+                onChange={(e) => setEditingRow({ ...editingRow, spokenScript: e.target.value })}
               />
             </div>
           </div>

@@ -72,6 +72,14 @@ export async function restoreOrCreateWindow() {
     window.restore();
   }
 
+  if (!window.isVisible()) {
+    window.show();
+  }
+
+  if (process.platform === 'darwin') {
+    app.focus({ steal: true });
+  }
+
   window.focus();
 }
 export { mainWindow };

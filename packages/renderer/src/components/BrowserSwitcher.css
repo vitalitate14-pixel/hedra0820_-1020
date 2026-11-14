@@ -32,9 +32,11 @@ body.browser-switcher-body { margin: 0; overflow: hidden; background: transparen
 .previous .dock-active-dot { width: 11px; left: 25px; border-radius: 3px; background: #efc477; opacity: 1; box-shadow: 0 0 6px #e4a84370; }
 .selected .dock-active-dot { width: 15px; left: 23px; border-radius: 3px; background: #abcfff; opacity: 1; box-shadow: 0 0 7px #92bcff; }
 .done .dock-active-dot { background: #88dcaa; }
-.dock-controls { display: flex; flex-direction: column; justify-content: center; align-items: center; flex-shrink: 0; gap: 0; width: 29px; margin-left: 7px; border-left: 1px solid #ffffff24; padding-left: 6px; }
-.dock-controls button { width: 22px; height: 20px; border-radius: 6px; font-size: 18px; color: #c4d2ee; }
+.dock-controls { display: grid; grid-template-columns: repeat(2, 19px); justify-content: center; align-content: center; align-items: center; flex-shrink: 0; gap: 2px; width: auto; margin-left: 7px; border-left: 1px solid #ffffff24; padding-left: 6px; }
+.dock-controls button { width: 19px; height: 20px; border-radius: 6px; font-size: 15px; line-height: 20px; color: #c4d2ee; }
 .dock-controls button:hover, .dock-manage[aria-pressed=true] { background: #ffffff1a; color: white; }
+.dock-controls .dock-close { color: #fca5a5; font-size: 16px; font-weight: 600; }
+.dock-controls .dock-close:hover { background: #ef444445; color: #fee2e2; }
 .dock-tooltip { position: fixed; top: 0; left: 0; max-width: min(280px, calc(100vw - 8px)); background: #1c2233ed; border: 1px solid #ffffff28; border-radius: 8px; padding: 5px 10px; text-align: center; z-index: 50; pointer-events: none; box-shadow: 0 2px 8px #0003; }
 .dock-tooltip strong, .dock-tooltip span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; line-height: 14px; }
 .dock-tooltip span { color: #a9b6d0; }
@@ -76,8 +78,8 @@ body.browser-switcher-body { margin: 0; overflow: hidden; background: transparen
 .vertical .switcher-windows::-webkit-scrollbar { width: 3px; }
 .vertical .switcher-row { flex: 0 0 66px; }
 .vertical .switcher-row:hover { transform: scale(1.04); }
-.vertical .dock-controls { flex-direction: row; justify-content: center; width: 64px; height: 26px; gap: 1px; padding: 4px 0 0; margin: 3px 0 0; border-left: none; border-top: 1px solid #ffffff24; }
-.vertical .dock-controls button { width: 15px; height: 20px; font-size: 15px; }
+.vertical .dock-controls { display: grid; grid-template-columns: repeat(3, 19px); justify-content: center; width: 64px; height: auto; gap: 2px; padding: 4px 0 0; margin: 3px 0 0; border-left: none; border-top: 1px solid #ffffff24; }
+.vertical .dock-controls button { width: 19px; height: 19px; font-size: 14px; line-height: 19px; }
 .vertical .dock-empty { width: 62px; padding: 10px 2px; white-space: normal; text-align: center; font-size: 10px; line-height: 1.7; }
 .vertical .dock-panel { flex: 1; min-width: 0; align-self: flex-end; max-height: 100%; }
 .vertical .dock-tooltip { max-width: calc(100vw - 8px); }
@@ -88,12 +90,9 @@ body.browser-switcher-body { margin: 0; overflow: hidden; background: transparen
 .browser-switcher .dock-panel-dismiss { position: absolute; top: 5px; right: 8px; width: 24px; height: 24px; border-radius: 6px; font-size: 20px; color: #bac5d7; }
 .browser-switcher .dock-panel-dismiss:hover { background: #ffffff20; }
 
-/* ---------- 第 5 个控制按钮（画面开关）：压缩按钮高度，保持图标栏高度不变 ---------- */
-.dock-controls button { height: 16px; font-size: 15px; line-height: 16px; }
+/* ---------- 画面开关状态样式 ---------- */
 .dock-controls .dock-preview-toggle { font-size: 12px; }
 .dock-controls .dock-preview-toggle[aria-pressed=true] { color: #9fd0ff; background: #4f8cff2e; }
-.vertical .dock-controls { flex-wrap: wrap; height: auto; row-gap: 2px; }
-.vertical .dock-controls button { width: 20px; height: 18px; }
 
 /* ---------- 分组标题 ---------- */
 .dock-rail { position: relative; }
@@ -106,26 +105,29 @@ body.browser-switcher-body { margin: 0; overflow: hidden; background: transparen
 .preview-placeholder { display: grid; place-items: center; height: 100%; padding: 6px; text-align: center; white-space: pre-line; font-size: 10px; line-height: 1.6; color: #8f9bb3; }
 .preview-caption { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 3px; padding: 10px 6px 3px; background: linear-gradient(180deg, transparent, #000a 60%); font-size: 10px; line-height: 14px; pointer-events: none; }
 .preview-email { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #eef3ff; }
-.preview-caption i { flex-shrink: 0; max-width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: normal; padding: 0 4px; border-radius: 4px; background: #3b82f640; color: #d5e4ff; }
+.preview-groups { display: flex; flex: 0 1 auto; min-width: 0; max-width: 75%; gap: 3px; overflow-x: auto; scrollbar-width: none; pointer-events: auto; }
+.preview-groups::-webkit-scrollbar { display: none; }
+.preview-caption i { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: normal; padding: 0 4px; border-radius: 4px; background: #3b82f640; color: #d5e4ff; }
 .preview-badge { flex-shrink: 0; font-weight: 600; padding: 0 4px; border-radius: 4px; }
 .preview-badge.running { background: #3b82f6; color: white; }
 .preview-badge.waiting { background: #64748b; color: white; }
 .preview-badge.action { background: #ef4444; color: white; animation: dock-blink 1s infinite; }
 .preview-badge.success { background: #22a05b; color: white; }
 .preview-badge.error { background: #f59e0b; color: #2b1900; }
-.preview-expand { position: absolute; top: 4px; left: 4px; width: 20px; height: 20px; border-radius: 6px; background: #000000a0 !important; color: #e5edff !important; font-size: 13px !important; line-height: 20px; opacity: 0; transition: opacity .15s; }
-.switcher-preview:hover .preview-expand, .preview-expand:focus-visible { opacity: 1; }
-.preview-quick-actions { position: absolute; top: 4px; right: 4px; display: flex; gap: 3px; opacity: 0; transition: opacity .15s; z-index: 4; }
-.switcher-preview:hover .preview-quick-actions, .preview-quick-actions:focus-within { opacity: 1; }
-.preview-quick-actions button { padding: 1px 5px !important; border-radius: 5px; font-size: 10px !important; line-height: 16px; font-weight: 600; border: 1px solid #ffffff35 !important; box-shadow: 0 2px 5px #0006; }
-.preview-skip-only { background: #1e293be6 !important; color: #e2e8f0 !important; }
+.preview-top-right-bar { position: absolute; top: 26px; right: 3px; display: flex; align-items: flex-end; z-index: 4; max-width: calc(100% - 6px); }
+.preview-quick-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; opacity: 0; transition: opacity .15s; min-width: 0; }
+.switcher-preview:hover .preview-quick-actions, .preview-quick-actions.expanded, .preview-quick-actions:focus-within { opacity: 1; }
+.preview-quick-actions button { height: 19px; padding: 0 5px !important; border-radius: 5px; font-size: 10px !important; line-height: 17px; font-weight: 600; border: 1px solid #ffffff38 !important; box-shadow: 0 2px 5px #0006; white-space: nowrap; }
+.preview-skip-trigger { background: #0f172ad8 !important; color: #cbd5e1 !important; font-size: 9.5px !important; font-weight: 500 !important; padding: 0 5px !important; border-color: #ffffff30 !important; opacity: .9; }
+.preview-skip-trigger:hover { opacity: 1; background: #1e293bee !important; color: #fff !important; }
+.preview-skip-only { background: #1e293bf2 !important; color: #e2e8f0 !important; }
 .preview-skip-only:hover { background: #334155 !important; }
-.preview-skip-abn { background: #dc2626e6 !important; color: #ffffff !important; border-color: #fca5a588 !important; }
+.preview-skip-only.confirm { background: #2563ebf2 !important; color: #ffffff !important; border-color: #93c5fd !important; }
+.preview-skip-abn { background: #dc2626f0 !important; color: #ffffff !important; border-color: #fca5a588 !important; }
 .preview-skip-abn:hover { background: #b91c1c !important; }
-.switcher-skip-icon { position: absolute; z-index: 3; left: -3px; bottom: -3px; width: 18px; height: 18px; border-radius: 50%; background: #451a1ae8 !important; color: #fecaca !important; font-size: 10px !important; line-height: 16px; border: 1px solid #f8717188 !important; opacity: 0; transition: opacity .15s, transform .15s; }
-.switcher-row:hover .switcher-skip-icon, .switcher-skip-icon:focus-visible { opacity: 1; }
-.switcher-skip-icon:hover { transform: scale(1.15); background: #dc2626 !important; color: #fff !important; }
-.with-previews .switcher-skip-icon { bottom: 2px; left: 2px; }
+.preview-skip-abn.confirm { background: #b91c1c !important; color: #fef08a !important; border-color: #fde047 !important; }
+.preview-skip-cancel { background: #0f172ae6 !important; color: #cbd5e1 !important; padding: 0 4px !important; }
+.preview-skip-cancel:hover { background: #334155 !important; color: #fff !important; }
 .switcher-row.needs-action { border-color: #ff6b6b !important; animation: dock-pulse 1.2s infinite; }
 @keyframes dock-blink { 50% { opacity: .45; } }
 @keyframes dock-pulse { 0%, 100% { box-shadow: 0 0 0 1px #ff6b6b70; } 50% { box-shadow: 0 0 0 3px #ff6b6bcc, 0 0 14px #ff4d4d88; } }
@@ -140,7 +142,7 @@ body.browser-switcher-body { margin: 0; overflow: hidden; background: transparen
 .with-previews .switcher-icon, .with-previews .switcher-icon img { width: 32px; height: 32px; }
 .with-previews .dock-fallback-icon { font-size: 26px; }
 .with-previews .dock-active-dot, .with-previews .selected .dock-active-dot, .with-previews .previous .dock-active-dot { left: 50%; transform: translateX(-50%); }
-.with-previews .switcher-mark { top: 0; right: 0; }
+.with-previews .switcher-mark { top: 8px; right: 7px; z-index: 5; }
 
 .vertical.with-previews .dock-rail { width: auto; height: 100%; max-height: 100%; overflow: hidden; }
 .vertical.with-previews .dock-grip { width: 100%; align-self: stretch; }
@@ -148,6 +150,30 @@ body.browser-switcher-body { margin: 0; overflow: hidden; background: transparen
 .vertical.with-previews .switcher-row { flex-direction: row; width: auto; flex: 0 0 auto; }
 .vertical.with-previews .switcher-preview { order: 1; }
 .vertical.with-previews .dock-active-dot { left: 4px; top: 50%; bottom: auto; transform: translateY(-50%); width: 4px !important; height: 12px; }
+
+/* 快捷复制放在图标旁边，不覆盖浏览器画面。 */
+.switcher-copy-actions { display: flex; justify-content: center; gap: 2px; }
+.browser-switcher .switcher-copy-actions button { padding: 2px 4px; border-radius: 4px; background: #ffffff1b; color: #dbeafe; font-size: 10px; line-height: 15px; white-space: nowrap; }
+.browser-switcher .switcher-copy-actions button:hover { background: #4f8cff80; color: white; }
+.with-copy-buttons:not(.with-previews):not(.vertical) .dock-rail { height: 116px; }
+.with-copy-buttons:not(.with-previews):not(.vertical) .switcher-windows { height: 112px; }
+.with-copy-buttons:not(.with-previews) .switcher-row { flex: 0 0 120px; width: 120px; height: 90px; display: flex; flex-direction: column; align-items: center; }
+.with-copy-buttons:not(.with-previews) .dock-active-dot { left: 50%; transform: translateX(-50%); }
+.vertical.with-copy-buttons:not(.with-previews) .dock-rail { width: 130px; }
+.vertical.with-copy-buttons:not(.with-previews) .switcher-windows { width: 126px; }
+.vertical.with-copy-buttons:not(.with-previews) .switcher-row { flex: 0 0 90px; }
+.with-previews.with-copy-buttons:not(.vertical) .switcher-copy-actions { order: 1; }
+.vertical.with-previews.with-copy-buttons .switcher-copy-actions { flex-direction: column; order: 2; }
+.vertical.with-previews.with-copy-buttons .switcher-mark { left: 36px; right: auto; }
+
+/* 竖向自动换列：先向下排列，空间不足时向右增加列。 */
+.vertical.wrap-columns .dock-rail { width: auto; min-width: 72px; flex: 1; }
+.vertical.wrap-columns .switcher-windows { width: 100%; flex-flow: column wrap; align-items: flex-start; align-content: flex-start; overflow-x: auto; overflow-y: hidden; }
+.vertical.wrap-columns .switcher-windows::-webkit-scrollbar { width: auto; height: 3px; }
+.vertical.wrap-columns .switcher-row { flex: 0 0 66px; }
+.vertical.wrap-columns.with-copy-buttons:not(.with-previews) .switcher-row { flex-basis: 90px; }
+.vertical.wrap-columns.with-previews .switcher-row { flex: 0 0 auto; width: calc(var(--pw) + 55px); }
+.vertical.wrap-columns.with-previews.with-copy-buttons .switcher-row { width: calc(var(--pw) + 110px); }
 
 /* ---------- 悬停时弹出的画面（hover） ---------- */
 .dock-hover-preview { position: fixed; top: 0; left: 0; z-index: 60; pointer-events: none; padding: 4px; border-radius: 12px; background: #1c2233f2; border: 1px solid #ffffff30; box-shadow: 0 6px 18px #0006; }

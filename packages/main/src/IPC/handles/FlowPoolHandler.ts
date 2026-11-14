@@ -1,9 +1,11 @@
-import { clipboard, dialog, shell } from 'electron';
-import { existsSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { clipboard, dialog, nativeImage, shell } from 'electron';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { IPCMain } from '@main/IPC/IPCMain';
 import { MainMessage, RenderMessage } from '@main/IPC/messageType';
 import { flowPoolManager } from '@main/flowPool/manager';
+import { getFlowPoolDir } from '@main/flowPool/store';
 
 /** Flow 批量（浏览器轮换池）IPC —— 只新增，不改动原有任何消息 */
 export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
@@ -11,6 +13,16 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     flowPoolManager.refreshImages();
     return flowPoolManager.getState();
   });
+  IPC.on('flowPoolGetVkBatchGroups', async () => flowPoolManager.getVkBatchGroups());
+  IPC.on('flowPoolGetVkBatches', async () => flowPoolManager.getVkBatches());
+  IPC.on('flowPoolBindTaskOutputFolder', async () => {
+    const state = flowPoolManager.getState();
+    const result = await dialog.showOpenDialog({ title: '绑定当前任务的固定保存目录', properties: ['openDirectory'], defaultPath: state.currentTaskOutputDir || state.settings.outputDir });
+    if (result.canceled || !result.filePaths[0]) return { canceled: true };
+    flowPoolManager.bindTaskOutputDir(result.filePaths[0]);
+    return { canceled: false, folder: result.filePaths[0] };
+  });
+  IPC.on('flowPoolOrganizeTaskMedia', async (execute, sourceRoot) => flowPoolManager.organizeTaskMedia(execute === true, undefined, sourceRoot));
   IPC.on('flowPoolUpdateSettings', async (patch) => flowPoolManager.updateSettings(patch || {}));
   IPC.on('flowPoolPickFolder', async (kind) => {
     const curDir = kind === 'material' ? flowPoolManager.getState().settings.materialDir : flowPoolManager.getState().settings.outputDir;
@@ -70,14 +82,23 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     return flowPoolManager.findAssets();
   });
   IPC.on('flowPoolRefreshImages', async () => flowPoolManager.refreshImages());
-  IPC.on('flowPoolCheckGenerated', async () => flowPoolManager.checkGenerated());
+  IPC.on('flowPoolCheckGenerated', async (chooseFolder) => {
+    if (!chooseFolder) return flowPoolManager.checkGenerated();
+    const res = await dialog.showOpenDialog({
+      title: '选择要检测成片的文件夹',
+      properties: ['openDirectory'],
+      defaultPath: flowPoolManager.getState().settings.outputDir || undefined,
+    });
+    if (res.canceled || !res.filePaths.length) return { generated: 0, canceled: true };
+    return { ...flowPoolManager.checkGeneratedInFolder(res.filePaths[0]), folder: res.filePaths[0] };
+  });
   IPC.on('flowPoolResetRows', async (ids, onlyFailed) => flowPoolManager.resetRows(ids, !!onlyFailed));
   IPC.on('flowPoolCancelRegenerate', async (ids) => flowPoolManager.cancelRegenerate(Array.isArray(ids) ? ids : null));
   IPC.on('flowPoolMarkProblemRows', async (rows, opts) =>
     flowPoolManager.markProblemRowsFromPaste(Array.isArray(rows) ? rows : [], opts || {}),
   );
-  IPC.on('flowPoolVisualReviewScan', async (customDir, onlyCurrentTasks) =>
-    flowPoolManager.visualReviewScan(customDir, onlyCurrentTasks !== false),
+  IPC.on('flowPoolVisualReviewScan', async (customDir, onlyCurrentTasks, includeOldVersions) =>
+    flowPoolManager.visualReviewScan(customDir, onlyCurrentTasks !== false, includeOldVersions === true),
   );
   IPC.on('flowPoolPickReviewFolder', async (defaultDir) => {
     const startDir = defaultDir || flowPoolManager.getState().settings.outputDir;
@@ -128,6 +149,8 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     ),
   );
   IPC.on('flowPoolOpenAccountManual', async (payload) => flowPoolManager.openAccountManualOnly(payload || {}));
+  IPC.on('flowPoolPushToVideoKit', async (payload) => flowPoolManager.pushToVideoKit(payload || {}));
+  IPC.on('flowPoolGetVkBridgeStatus', async () => flowPoolManager.getVkBridgeStatus());
   IPC.on('flowPoolFlipRows', async (ids, flip, rerun) => flowPoolManager.flipRows(Array.isArray(ids) ? ids : [], flip !== false, !!rerun));
   IPC.on('flowPoolStart', async (fromStart, targetRowIds) => flowPoolManager.start(typeof fromStart === 'boolean' ? fromStart : undefined, Array.isArray(targetRowIds) ? targetRowIds : null));
   IPC.on('flowPoolStartSelected', async (ids, mode, fromStart) =>
@@ -139,7 +162,11 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   );
   IPC.on('flowPoolPause', async () => flowPoolManager.pause());
   IPC.on('flowPoolResume', async () => flowPoolManager.resume());
-  IPC.on('flowPoolStop', async () => flowPoolManager.stop());
+  IPC.on('flowPoolStop', async (stopAll) => flowPoolManager.stop(!!stopAll));
+  IPC.on('flowPoolSwitchTaskTab', async (tabId) => flowPoolManager.switchTaskTab(String(tabId || '')));
+  IPC.on('flowPoolAddTaskTab', async (name) => flowPoolManager.addTaskTab(name ? String(name) : undefined));
+  IPC.on('flowPoolRenameTaskTab', async (tabId, name) => flowPoolManager.renameTaskTab(String(tabId || ''), String(name || '')));
+  IPC.on('flowPoolDeleteTaskTab', async (tabId) => flowPoolManager.deleteTaskTab(String(tabId || '')));
   IPC.on('flowPoolSkipAccount', async (id) => flowPoolManager.skipAccount(Number(id)));
   IPC.on('flowPoolSkipAndMark', async (target, opts) => flowPoolManager.skipAndMarkAccount(target || {}, opts));
   IPC.on('flowPoolAckAlert', async () => flowPoolManager.ackAlert());
@@ -158,5 +185,32 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       });
     }
     return { ok: true };
+  });
+  IPC.on('flowPoolCopyImageToClipboard', async (imagePath) => {
+    const cleanPath = String(imagePath || '').trim();
+    if (!cleanPath || !existsSync(cleanPath)) {
+      throw new Error('未找到对应的图片文件，请先点击「🖼 查找/刷新素材」');
+    }
+    let img = nativeImage.createFromPath(cleanPath);
+    if (img.isEmpty() && process.platform === 'darwin') {
+      const tmpDir = getFlowPoolDir();
+      mkdirSync(tmpDir, { recursive: true });
+      const tmpPng = join(tmpDir, `_clip_copy_${Date.now()}.png`);
+      await new Promise<void>((resolve, reject) => {
+        execFile('/usr/bin/sips', ['-s', 'format', 'png', cleanPath, '--out', tmpPng], { timeout: 15000 }, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+      img = nativeImage.createFromPath(tmpPng);
+      try {
+        unlinkSync(tmpPng);
+      } catch {}
+    }
+    if (img.isEmpty()) {
+      throw new Error('读取图片数据失败，不支持该图片格式');
+    }
+    clipboard.writeImage(img);
+    return { ok: true, name: basename(cleanPath), path: cleanPath };
   });
 }

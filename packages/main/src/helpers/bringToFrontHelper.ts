@@ -30,17 +30,34 @@ async function bringToFront(page: Page, email: string, options?: { reason?: Brin
     const background = await isBackgroundLoginEnabled();
     if (background && reason === 'success') return;
 
+    // 后台模式下的“人工处理”：Google 登录途中经常短暂经过 CheckCookie / AccountChooser / oauth 等正常跳转页，
+    // 会被误判为需要人工验证。先等 6 秒，页面仍停在同一地址才真正切到前台，避免窗口一闪而过打扰用户。
     if (background && reason === 'manual') {
-        notifyManualAction(email);
+        const urlAtCall = safeUrl(page);
+        void (async () => {
+            await new Promise((r) => setTimeout(r, 6000));
+            if (page.isClosed() || safeUrl(page) !== urlAtCall) return;
+            notifyManualAction(email);
+            await activatePage(page, email).catch(() => { });
+        })();
+        return;
     }
 
+    await activatePage(page, email);
+}
+
+function safeUrl(page: Page): string {
+    try { return page.url(); } catch { return ''; }
+}
+
+async function activatePage(page: Page, email: string) {
     if (platform() === 'win32') {
         const devPath = path.join(app.getAppPath(), "buildResources", "nircmdc.exe")
         const prodPath = path.join(app.getAppPath(), "buildResources", "nircmdc.exe")
         const nircmdcPath = isDev ? devPath : prodPath;
         exec(`${nircmdcPath} win activate title "${btoa(email).replace(/=/g, '')}"`);
     }
-    // 后台启动的应用被隐藏，人工处理时显式显示对应账号进程。
+    // 后台启动的应用被隐藏，人工处理时显式显示对应账号进程（activate-app 会先解除焦点保安对它的保护）。
     if (process.platform === 'darwin') {
         const { emailToPidMap } = await import('./chromeOperator');
         const pid = emailToPidMap.get(email);
@@ -50,6 +67,17 @@ async function bringToFront(page: Page, email: string, options?: { reason?: Brin
         }
     }
     await page.bringToFront();
+}
+
+/**
+ * 自动化流程里“切到该标签页”的通用入口：
+ * 后台静默模式下直接跳过（Playwright/CDP 对非前台标签页同样可以读写点击，Page.bringToFront 在 macOS 上会把整个 Chrome 拉到最前抢焦点）；
+ * 关闭后台模式时保持原来的行为。
+ */
+export async function bringPageToFrontIfAllowed(page: Page | null | undefined): Promise<void> {
+    if (!page || page.isClosed()) return;
+    if (await isBackgroundLoginEnabled()) return;
+    await page.bringToFront().catch(() => { });
 }
 
 // 同一账号短时间内只提醒一次，避免轮询中重复弹通知

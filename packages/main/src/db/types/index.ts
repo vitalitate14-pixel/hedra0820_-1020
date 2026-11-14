@@ -15,6 +15,8 @@ export type SettingsType = {
   allowManualGoogleRecaptcha?: boolean;
   // 后台静默登录：不抢焦点，只有需要人工验证时才置顶（默认开启）
   backgroundLogin?: boolean;
+  // 焦点保安：后台运行的账号浏览器若自己跳到前台 / 露出窗口，立即藏回去（默认开启，仅 macOS）
+  focusGuardEnabled?: boolean;
   // 自动排列相关设置
   autoArrange?: boolean;
   gridCols?: number;

@@ -7,6 +7,17 @@ import BookmarkManager from '@renderer/views/BookmarkManager';
 import FlowPool from '@renderer/views/FlowPool';
 import MusePool from '@renderer/views/MusePool';
 
+function resolveInitialRouteEntry(): string {
+  try {
+    const raw = (new URLSearchParams(window.location.search).get('initialRoute') || '').trim();
+    const valid = Object.values(RouterNameEnum) as string[];
+    if (valid.includes(raw)) {
+      return `/${raw}`;
+    }
+  } catch {}
+  return `/${RouterNameEnum.ACCOUNTS}`;
+}
+
 const router = createMemoryRouter([
   {
     path: '/',
@@ -34,6 +45,7 @@ const router = createMemoryRouter([
     element: <MusePool />,
   },
 ] as any, {
+  initialEntries: [resolveInitialRouteEntry()],
   future: {
     v7_startTransition: true,
     v7_relativeSplatPath: true,

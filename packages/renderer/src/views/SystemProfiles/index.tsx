@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { IPC } from '@renderer/IPC';
 import { Avatar, Badge, Card, Empty, List, Space, Typography, Tag, Button, Input, Modal, Checkbox, Segmented, Select } from 'antd';
-import { getSelectedGroup, setSelectedGroup as setSelectedGroupStorage, getGroupUrlMap } from '@renderer/utils/storage';
+import { getSelectedGroup, setSelectedGroup as setSelectedGroupStorage, getGroupUrlMap, getGroupList, setGroupList, GROUP_LIST_LOCAL_UPDATED_EVENT } from '@renderer/utils/storage';
 import { buildUrlMapByGroup } from '@renderer/utils/openStrategy';
 
 type SysProfile = {
@@ -64,6 +64,32 @@ export default function SystemProfiles() {
     return () => clearInterval(timer);
   }, [profiles]);
 
+  const [groupsTick, setGroupsTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const remote = await IPC.send('getGroups');
+        if (!cancelled && Array.isArray(remote) && remote.length > 0) {
+          setGroupList(remote, { sync: false });
+        }
+      } catch {}
+    })();
+    const onLocalUpdate = () => setGroupsTick((v) => v + 1);
+    window.addEventListener(GROUP_LIST_LOCAL_UPDATED_EVENT, onLocalUpdate);
+    const remover = IPC.on('groupsChange', (newGroups: any) => {
+      if (Array.isArray(newGroups)) {
+        setGroupList(newGroups, { sync: false });
+      }
+    });
+    return () => {
+      cancelled = true;
+      window.removeEventListener(GROUP_LIST_LOCAL_UPDATED_EVENT, onLocalUpdate);
+      remover();
+    };
+  }, []);
+
   const allTags = useMemo(() => {
     const set = new Set<string>();
     for (const dir of Object.keys(meta)) {
@@ -74,14 +100,7 @@ export default function SystemProfiles() {
 
   const grouped = useMemo(() => {
     // 使用与账号页一致的分组标签列表
-    const readGroups = () => {
-      try {
-        return (JSON.parse(localStorage.getItem('__GROUP_TAGS__') || '[]') || []).filter(Boolean).map(String);
-      } catch {
-        return [];
-      }
-    };
-    const groups = readGroups();
+    const groups = getGroupList();
     const by: Record<string, SysProfile[]> = {};
     for (const g of groups) by[g] = [];
     const rest: SysProfile[] = [];
@@ -92,7 +111,7 @@ export default function SystemProfiles() {
       if (!inAny) rest.push(p);
     }
     return { by, rest, groups } as { by: Record<string, SysProfile[]>; rest: SysProfile[]; groups: string[] };
-  }, [profiles, meta]);
+  }, [profiles, meta, groupsTick]);
 
   return (
     <Card

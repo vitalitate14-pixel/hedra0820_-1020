@@ -16,6 +16,11 @@ import { openBrowserSwitcher } from './helpers/browserSwitcherManager';
 import { optimizeOversizedInlineNoteImages } from './helpers/metaMigration';
 import { registerMediaProtocol, registerMediaSchemePrivileges } from './flowPool/mediaProtocol';
 import { startFocusGuard } from './helpers/focusGuard';
+import { syncRunningAccountBrowsers } from './helpers/runningAccountBrowsers';
+import { firefoxPoolManager } from './firefoxPool/manager';
+import { musePoolManager } from './musePool/manager';
+import { initAuthSheetAndPetOnBoot } from './helpers/petWindowManager';
+import { startAiApiServer } from './aiApi/server';
 
 registerMediaSchemePrivileges();
 
@@ -75,6 +80,20 @@ app
         console.log(`[MetaMigration] Optimized ${migration.optimized} inline image(s), saved ${Math.round(migration.savedBytes / 1024)} KB`);
       }
       resetAccountsInfo();
+      void syncRunningAccountBrowsers(true).catch((e) => console.error('[RunningBrowserSync]', e));
+      if (firefoxPoolManager.hasAnyBindings()) {
+        void musePoolManager.ensureStarted().catch((e) => console.error('[MusePoolInit]', e));
+      }
+      try {
+        startAiApiServer();
+      } catch (e) {
+        console.error('[AiApi]', e);
+      }
+      try {
+        initAuthSheetAndPetOnBoot();
+      } catch (e) {
+        console.error('[DesktopPetInit]', e);
+      }
       return restoreOrCreateWindow().then(() => {
         if (process.env.HEDRA_SHOW_BROWSER_SWITCHER === '1' || process.argv.includes('--show-browsers')) openBrowserSwitcher();
       });

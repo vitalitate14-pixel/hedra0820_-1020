@@ -185,17 +185,41 @@ export function resolveImage(imageName: string, groupName: string, filesOrPool: 
 
 /** 校验单行图片元数据：若原图在磁盘上被同名替换/修改，自动清理过期的翻转缓存并更新 uploadName 与 updatedAt */
 export function refreshRowImageMeta(r: FlowRow, forceTimestamp = false): boolean {
-  if (!r.imagePath || !existsSync(r.imagePath)) return false;
-  const expectedFlippedName = uploadNameFor(r.imagePath, 'F');
-  if (r.flippedPath) {
-    if (!existsSync(r.flippedPath) || basename(r.flippedPath) !== expectedFlippedName) {
-      r.flippedPath = undefined;
+  let changed = false;
+  if (r.imagePath && existsSync(r.imagePath)) {
+    const expectedFlippedName = uploadNameFor(r.imagePath, 'F');
+    if (r.flippedPath) {
+      if (!existsSync(r.flippedPath) || basename(r.flippedPath) !== expectedFlippedName) {
+        r.flippedPath = undefined;
+      }
+    }
+    const nextUpload = r.flippedPath ? basename(r.flippedPath) : uploadNameFor(r.imagePath);
+    if (r.uploadName !== nextUpload) {
+      r.uploadName = nextUpload;
+      changed = true;
     }
   }
-  const nextUpload = r.flippedPath ? basename(r.flippedPath) : uploadNameFor(r.imagePath);
-  const changed = r.uploadName !== nextUpload;
-  if (changed || forceTimestamp) {
-    r.uploadName = nextUpload;
+  if (r.endImagePath && existsSync(r.endImagePath)) {
+    const expectedEndFlippedName = uploadNameFor(r.endImagePath, 'F');
+    if (r.endFlippedPath) {
+      if (!existsSync(r.endFlippedPath) || basename(r.endFlippedPath) !== expectedEndFlippedName) {
+        r.endFlippedPath = undefined;
+      }
+    }
+    const nextEndUpload = r.endFlippedPath ? basename(r.endFlippedPath) : uploadNameFor(r.endImagePath);
+    if (r.endUploadName !== nextEndUpload) {
+      r.endUploadName = nextEndUpload;
+      changed = true;
+    }
+  } else if (!r.endImageName) {
+    if (r.endImagePath || r.endFlippedPath || r.endUploadName) {
+      r.endImagePath = undefined;
+      r.endFlippedPath = undefined;
+      r.endUploadName = undefined;
+      changed = true;
+    }
+  }
+  if (changed || (forceTimestamp && ((r.imagePath && existsSync(r.imagePath)) || (r.endImagePath && existsSync(r.endImagePath))))) {
     r.updatedAt = Date.now();
   }
   return changed;
@@ -217,23 +241,59 @@ export function findAssets(rows: FlowRow[], materialDir?: string) {
   let missing = 0;
   const stamp = Date.now();
   for (const r of rows) {
+    let primaryOk = false;
     const p = resolveImage(r.imageName, r.groupName, pool);
     if (p) {
       if (r.imagePath !== p) {
         r.flippedPath = undefined;
       }
       r.imagePath = p;
-      refreshRowImageMeta(r, true);
-      r.updatedAt = stamp;
-      found++;
+      primaryOk = true;
     } else if (r.imagePath && existsSync(r.imagePath)) {
-      // 保留之前已经匹配成功的路径，但重新校验磁盘文件变化并强制刷新缩略图版本
+      primaryOk = true;
+    } else {
+      r.imagePath = undefined;
+      r.flippedPath = undefined;
+      r.uploadName = undefined;
+    }
+
+    let endOk = true;
+    const cleanEndName = String(r.endImageName || '').trim();
+    if (cleanEndName) {
+      let ep = resolveImage(cleanEndName, r.groupName, pool);
+      if (!ep && r.imagePath && existsSync(r.imagePath)) {
+        const sibling = join(dirname(r.imagePath), basename(cleanEndName.replace(/\\/g, '/')));
+        if (existsSync(sibling)) ep = sibling;
+      }
+      if (ep) {
+        if (r.endImagePath !== ep) {
+          r.endFlippedPath = undefined;
+        }
+        r.endImagePath = ep;
+        endOk = true;
+      } else if (r.endImagePath && existsSync(r.endImagePath)) {
+        endOk = true;
+      } else {
+        r.endImagePath = undefined;
+        r.endFlippedPath = undefined;
+        r.endUploadName = undefined;
+        endOk = false;
+      }
+    } else if (r.endImagePath && !existsSync(r.endImagePath)) {
+      r.endImagePath = undefined;
+      r.endFlippedPath = undefined;
+      r.endUploadName = undefined;
+    }
+
+    if (primaryOk && endOk) {
       refreshRowImageMeta(r, true);
       r.updatedAt = stamp;
       found++;
     } else {
-      r.imagePath = undefined;
-      r.flippedPath = undefined;
+      if (primaryOk || (cleanEndName && endOk)) {
+        refreshRowImageMeta(r, true);
+        r.updatedAt = stamp;
+      }
       missing++;
     }
   }

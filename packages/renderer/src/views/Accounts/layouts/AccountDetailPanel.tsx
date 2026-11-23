@@ -8,6 +8,7 @@ import { BadgeStrip, BadgeSelector, BadgePresetManager, BadgePanel, useBadgePres
 import RichNoteEditor from '../components/RichNoteEditor';
 import ColorableTag from '../components/ColorableTag';
 import { AccountExtensionIcons, AccountHistoryBadge } from '../components/AccountExtensionIcons';
+import { stripOrdTags } from '@renderer/utils/tags';
 
 const statusColors: Record<string, string> = {
     waiting: '#f59e0b', running: '#3b82f6', waiting_for_action: '#f97316', error: '#ef4444', success: '#22c55e',
@@ -152,7 +153,7 @@ export default function AccountDetailPanel({
         );
     }
 
-    const tags = meta?.tags?.filter(t => !t.startsWith('__ord_')) || [];
+    const tags = stripOrdTags(meta?.tags || []);
     const status = account.status || 'waiting';
     const statusLabel = getAccountStatusLabel(status, account.lastVerifiedTimestamp, account.logs);
     const statusTooltip = getAccountStatusTooltip(status, account.lastVerifiedTimestamp, account.logs);

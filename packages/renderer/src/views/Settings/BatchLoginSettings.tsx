@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Switch, Space, Typography, message, Select, Button, Tag } from 'antd';
+import { Switch, Space, Typography, message, Select, Button, Tag, InputNumber } from 'antd';
 import { useMiniSwitcher } from '@renderer/hooks/useMiniSwitcher';
 import { IPC } from '@renderer/IPC';
 
@@ -20,6 +20,7 @@ export default function BatchLoginSettings() {
   const [loading, setLoading] = useState(true);
   const [autoCloseOnSuccess, setAutoCloseOnSuccess] = useState(false);
   const [delaySec, setDelaySec] = useState(5);
+  const [maxConcurrentTasks, setMaxConcurrentTasks] = useState(2);
   const [enableNoteWidget, setEnableNoteWidget] = useState(true);
   const [allowManualGoogleRecaptcha, setAllowManualGoogleRecaptcha] = useState(false);
   const [backgroundLogin, setBackgroundLogin] = useState(true);
@@ -45,6 +46,7 @@ export default function BatchLoginSettings() {
         if (!mounted) return;
         setAutoCloseOnSuccess(!!settings?.autoCloseBrowserOnSuccess);
         setDelaySec(Number(settings?.autoCloseBrowserOnSuccessDelaySec) === 10 ? 10 : 5);
+        setMaxConcurrentTasks(Math.max(1, Math.min(20, Math.floor(Number(settings?.maxConcurrentTasks) || 2))));
         setEnableNoteWidget(settings?.enableNoteWidget !== false);
         setAllowManualGoogleRecaptcha(!!settings?.allowManualGoogleRecaptcha);
         setBackgroundLogin(settings?.backgroundLogin !== false);
@@ -93,6 +95,20 @@ export default function BatchLoginSettings() {
         window.dispatchEvent(new CustomEvent('APP_SETTINGS_UPDATED'));
       } catch { }
       message.success(`已设置：成功后 ${value} 秒自动关闭`);
+    } catch (error) {
+      message.error((error as Error)?.message || '保存设置失败');
+    }
+  };
+
+  const handleMaxConcurrentChange = async (value: number | null) => {
+    const next = Math.max(1, Math.min(20, Math.floor(Number(value) || 2)));
+    setMaxConcurrentTasks(next);
+    try {
+      await window.db.Settings.updateSettings({ maxConcurrentTasks: next } as any);
+      try {
+        window.dispatchEvent(new CustomEvent('APP_SETTINGS_UPDATED'));
+      } catch { }
+      message.success(`已设置：批量任务同时最多运行 ${next} 个窗口（立即生效）`);
     } catch (error) {
       message.error((error as Error)?.message || '保存设置失败');
     }
@@ -228,6 +244,21 @@ export default function BatchLoginSettings() {
           onChange={handleManualGoogleRecaptchaToggle}
         />
         <Typography.Text>Google 人机验证时保留浏览器，等待手动验证</Typography.Text>
+      </Space>
+      <Space align="center">
+        <Typography.Text>批量任务同时运行窗口数（并发数）</Typography.Text>
+        <InputNumber
+          size="small"
+          min={1}
+          max={20}
+          style={{ width: 84 }}
+          value={maxConcurrentTasks}
+          disabled={loading}
+          onChange={handleMaxConcurrentChange}
+        />
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          范围 1~20（默认 2），修改后立即生效；遇到人工验证时会自动暂停开新窗。
+        </Typography.Text>
       </Space>
       <Space align="center">
         <Switch

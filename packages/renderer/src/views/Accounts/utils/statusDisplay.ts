@@ -19,6 +19,7 @@ export function getAccountStatusLabel(status: string, lastVerifiedTimestamp?: nu
     if (/账号已注销/.test(logs || '')) return '账号已注销';
     if (/密码错误|账号或者密码错误|密码.{0,60}(?:更改|不正确)|wrong password|password was changed/i.test(logs || '')) return '密码错误';
     if (/人机验证|人機驗證|reCAPTCHA/i.test(logs || '')) return '人机验证';
+    if (/需要二维码验证|二维码验证|扫描二维码|扫码验证|scan.*qr/i.test(logs || '')) return '需要二维码验证';
     if (/手机验证|手机上确认|手机号|短信验证|phone verification/i.test(logs || '')) return '需要手机验证';
     return '登录失败';
   }

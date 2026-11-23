@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import BrowserSwitcher from './components/BrowserSwitcher';
 import BrowserViewer from './components/BrowserViewer';
+import DesktopPet from './components/DesktopPet';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
 import relativeTime from 'dayjs/plugin/relativeTime';
@@ -36,7 +37,15 @@ console.warn = (message, ...args) => {
   const root = createRoot(container);
   root.render(
     <SWRProvider>
-      {new URLSearchParams(window.location.search).has('viewer') ? <BrowserViewer /> : new URLSearchParams(window.location.search).has('browsers') ? <BrowserSwitcher /> : <App />}
+      {new URLSearchParams(window.location.search).has('pet') ? (
+        <DesktopPet />
+      ) : new URLSearchParams(window.location.search).has('viewer') ? (
+        <BrowserViewer />
+      ) : new URLSearchParams(window.location.search).has('browsers') ? (
+        <BrowserSwitcher />
+      ) : (
+        <App />
+      )}
     </SWRProvider>,
   );
 })();

@@ -56,6 +56,8 @@ export const TASK_SOURCE_LABEL: Record<MuseTaskSource, string> = {
   manual: '手动发送',
   auto_assign: '自动分配',
   resend: '重发',
+  patrol: '值班轮巡',
+  ai: '🤖 AI 发送',
 };
 
 class TaskRecordStore {
@@ -119,6 +121,9 @@ class TaskRecordStore {
   }
 
   flush() {
+    // 本次运行还没读过记录文件时绝不写盘：否则软件刚启动就退出/重启（开发模式改代码时很常见）
+    // 会用内存里的空数据把整份任务记录覆盖清空
+    if (!this.loaded) return;
     try {
       const file = this.filePath();
       const tmp = `${file}.tmp`;
@@ -239,6 +244,24 @@ class TaskRecordStore {
     this.changed();
   }
 
+  /** 重试轮次：将上一轮未成功的账号在当前批次中的记录重新置为排队中 */
+  requeueForRetry(runId: string | undefined, keys: string[], retryRound: number, maxRetryRounds: number) {
+    if (!runId || !keys.length) return;
+    this.ensureLoaded();
+    const now = Date.now();
+    keys.forEach((key, idx) => {
+      const rec = (this.data.recordsByKey[key] || []).find((r) => r.runId === runId);
+      if (!rec) return;
+      rec.status = 'queued';
+      rec.queuePos = idx + 1;
+      rec.stage = `等待第 ${retryRound}/${maxRetryRounds} 轮自动重试…`;
+      rec.reason = undefined;
+      rec.steps = undefined;
+      rec.updatedAt = now;
+    });
+    this.changed();
+  }
+
   getLatest(key: string): MuseTaskRecord | undefined {
     this.ensureLoaded();
     return this.data.recordsByKey[key]?.[0];
@@ -255,6 +278,12 @@ class TaskRecordStore {
     return this.data.runs.find((r) => r.id === runId)?.text;
   }
 
+  /** 某账号在某次任务里的记录 */
+  getRecordFor(key: string, runId: string): MuseTaskRecord | undefined {
+    this.ensureLoaded();
+    return (this.data.recordsByKey[key] || []).find((r) => r.runId === runId);
+  }
+
   /** 某账号在某次任务里实际发送的完整内容 */
   getTextFor(key: string, runId: string): string | undefined {
     this.ensureLoaded();
@@ -269,6 +298,19 @@ class TaskRecordStore {
     return Object.entries(this.data.recordsByKey)
       .filter(([, list]) => (list[0]?.updatedAt || 0) >= since)
       .map(([k]) => k);
+  }
+
+  /** 移除指定账号的任务记录缓存，避免被删除成员因近期记录在列表里复活 */
+  removeKeys(keys: string[]) {
+    this.ensureLoaded();
+    let dirty = false;
+    for (const k of keys) {
+      if (k && k in this.data.recordsByKey) {
+        delete this.data.recordsByKey[k];
+        dirty = true;
+      }
+    }
+    if (dirty) this.changed();
   }
 
   getRunSummaries(limit = 8): MuseTaskRunSummary[] {
@@ -295,6 +337,22 @@ class TaskRecordStore {
         bucketByKey,
       };
     });
+  }
+
+  /** 某次任务里每个账号的记录（AI 操作接口查询用） */
+  getRunRecords(runId: string): { run: { id: string; sourceLabel: string; text: string; startedAt: number; finishedAt?: number } | null; records: MuseTaskRecord[] } {
+    this.ensureLoaded();
+    const run = this.data.runs.find((r) => r.id === runId);
+    if (!run) return { run: null, records: [] };
+    const records: MuseTaskRecord[] = [];
+    for (const key of run.keys) {
+      const rec = (this.data.recordsByKey[key] || []).find((r) => r.runId === run.id);
+      if (rec) records.push(rec);
+    }
+    return {
+      run: { id: run.id, sourceLabel: run.sourceLabel, text: run.text, startedAt: run.startedAt, finishedAt: run.finishedAt },
+      records,
+    };
   }
 }
 

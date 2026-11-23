@@ -11,6 +11,8 @@ export type SettingsType = {
   runFlag: boolean;
   autoCloseBrowserOnSuccess?: boolean;
   autoCloseBrowserOnSuccessDelaySec?: number;
+  // 账号管理批量任务同时运行的浏览器最大并发数（1~20，默认 2）
+  maxConcurrentTasks?: number;
   // Google reCAPTCHA 出现时，是否保留浏览器供用户手动完成验证
   allowManualGoogleRecaptcha?: boolean;
   // 后台静默登录：不抢焦点，只有需要人工验证时才置顶（默认开启）

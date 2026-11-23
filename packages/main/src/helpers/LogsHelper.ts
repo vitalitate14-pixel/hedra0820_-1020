@@ -2,7 +2,7 @@ import { inspect } from 'util';
 import { mainWindow } from '../mainWindow';
 
 export function renderLog(...data) {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   let dataStr = data.toString();
   try {
     dataStr = JSON.stringify(data);

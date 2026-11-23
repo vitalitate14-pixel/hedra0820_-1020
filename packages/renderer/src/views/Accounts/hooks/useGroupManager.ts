@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { stripOrdTags, isHiddenOrdTag } from '@renderer/utils/tags';
+import { GROUP_LIST_LOCAL_UPDATED_EVENT } from '@renderer/utils/storage';
 import { IPC } from '@renderer/IPC';
 import type { AccountMeta } from '@main/helpers/metaStore';
 
@@ -15,9 +16,19 @@ export function useGroupManager(
 
   const readGroups = useCallback((): string[] => {
     try {
-      return (JSON.parse(localStorage.getItem(storageKey) || '[]') || [])
-        .filter(tag => tag && !isHiddenOrdTag(tag))
-        .map(String);
+      const raw = JSON.parse(localStorage.getItem(storageKey) || '[]') || [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of raw) {
+        if (item == null) continue;
+        const clean = String(item).trim();
+        if (!clean || ['全部', '未分组'].includes(clean) || isHiddenOrdTag(clean)) continue;
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          out.push(clean);
+        }
+      }
+      return out;
     } catch {
       return [];
     }
@@ -25,15 +36,35 @@ export function useGroupManager(
 
   const [groupsVersion, setGroupsVersion] = useState(0);
 
+  useEffect(() => {
+    const bump = () => setGroupsVersion((v) => v + 1);
+    window.addEventListener(GROUP_LIST_LOCAL_UPDATED_EVENT, bump);
+    return () => {
+      window.removeEventListener(GROUP_LIST_LOCAL_UPDATED_EVENT, bump);
+    };
+  }, []);
+
   const groupList = useMemo(() => readGroups(), [readGroups, groupsVersion]);
   const groupSet = useMemo(() => new Set(groupList), [groupList]);
 
   const writeGroups = useCallback(
-    (arr: string[]) => {
-      const clean = (arr || []).filter(tag => tag && !isHiddenOrdTag(tag)).map(String);
+    (arr: string[], writeOptions?: { sync?: boolean; allowEmpty?: boolean }) => {
+      const seen = new Set<string>();
+      const clean: string[] = [];
+      for (const item of arr || []) {
+        if (item == null) continue;
+        const s = String(item).trim();
+        if (!s || ['全部', '未分组'].includes(s) || isHiddenOrdTag(s)) continue;
+        if (!seen.has(s)) {
+          seen.add(s);
+          clean.push(s);
+        }
+      }
       try {
         localStorage.setItem(storageKey, JSON.stringify(clean));
-        IPC.send('syncGroups', clean);
+        if (writeOptions?.sync !== false) {
+          IPC.send('syncGroups', clean, writeOptions?.allowEmpty ? { allowEmpty: true } : undefined);
+        }
       } catch {}
       setGroupsVersion((v) => v + 1);
     },

@@ -2,9 +2,11 @@ import { ChromeBookmarks } from '@main/helpers/bookmarksTemplate';
 import { AccountMeta } from '@main/helpers/metaStore';
 import type { FlowPoolAlert, FlowPoolSettings, FlowPoolState } from '@main/flowPool/types';
 import type {
+  MuseArchiveKind,
   MuseAutoAssignConfig,
   MuseBatchSendConfig,
   MuseImageAttachment,
+  MusePatrolConfig,
   MusePickedImageItem,
   MusePoolSettings,
   MusePoolState,
@@ -12,14 +14,35 @@ import type {
   MuseSendResultItem,
   MuseSheetSyncPreview,
   MuseTaskRecord,
+  MuseWorkerCard,
 } from '@main/musePool/types';
 import type { MuseInvitePoolState } from '@main/modules/MuseInviteStore';
 import type { FocusGuardStatus } from '@main/helpers/focusGuard';
+import type { FirefoxPoolSettings, FirefoxPoolState } from '@main/firefoxPool/types';
+import type { FirefoxBatchSignupConfig, FirefoxBatchSignupState } from '@main/firefoxPool/batchSignup';
+import type {
+  AuthSheetMonitorConfig,
+  AuthSheetMonitorState,
+  DesktopPetSettings,
+  DesktopPetState,
+} from '@main/musePool/authSheetTypes';
+import type { FbBanCheckProgress, FbBanCheckRecord } from '@main/modules/FbBanEmailChecker';
+import type { MuseCloudLinkRecord } from '@main/modules/MuseCloudLinkStore';
+import type { EnableDevModeSummary } from '@main/modules/ChromeDevModeEnabler';
+import type {
+  BatchInstallExtensionProgress,
+  BatchInstallExtensionSummary,
+} from '@main/modules/ChromeExtensionBatchInstaller';
+import type { PasswordBackupBatch } from '@main/modules/PasswordBackupStore';
 import { message } from 'antd';
 
 export type RenderMessage = {
   //  打开一个浏览器地址
   openLink(link: string): Promise<void>;
+  //  新建独立副窗口（双开/多开视图，共享同一套数据库与后端服务）
+  openSecondaryWindow(payload?: {
+    route?: string;
+  }): Promise<{ ok: boolean; windowId?: number; seq?: number; count?: number; error?: string }>;
   //  获取一些需要注入到 renderer 的 window 变量上的值
   getInjectGlobalVars(): Promise<any>;
 
@@ -33,8 +56,11 @@ export type RenderMessage = {
     ids: number[],
     type:
       | 'google'
+      | 'google_2fa'
+      | 'google_pwd'
       | 'email'
       | 'gmail'
+      | 'outlook'
       | 'flow'
       | 'heygen'
       | 'dreamina'
@@ -43,7 +69,9 @@ export type RenderMessage = {
       | 'muse'
       | 'muse_invite'
       | 'muse_connect'
-      | 'muse_collect',
+      | 'muse_disconnect'
+      | 'muse_collect'
+      | 'muse_privacy',
     targetUrl?: string,
     runOptions?: {
       autoCloseAfterSignup?: boolean;
@@ -54,8 +82,12 @@ export type RenderMessage = {
       tempMaxUses?: number;
       batchId?: string;
       autoCloseAfterConnect?: boolean;
+      autoCloseAfterDisconnect?: boolean;
       forceReCollect?: boolean;
       autoCloseAfterCollect?: boolean;
+      autoCloseAfterPrivacy?: boolean;
+      newPassword?: string;
+      newPasswordMap?: Record<string, string>;
     },
   ): Promise<void>;
 
@@ -87,7 +119,8 @@ export type RenderMessage = {
 
   // 标签/备注
   getAccountMeta(ids: number[]): Promise<Record<number, AccountMeta>>;
-  renameAccountGroup(oldName: string, newName: string): Promise<{ count: number }>;
+  renameAccountGroup(oldName: string, newName: string): Promise<{ count: number; groups: string[]; groupUrls: Record<string, string> }>;
+  deleteAccountGroup(groupNames: string | string[]): Promise<{ count: number; groups: string[]; groupUrls: Record<string, string> }>;
   setAccountMeta({
     id,
     tags,
@@ -107,8 +140,12 @@ export type RenderMessage = {
   }): Promise<string>;
 
   // 打开/关闭/获取状态
-  openBrowsersByIds(ids: number[], urlMap?: Record<number, string>): Promise<number[]>;
-  closeBrowsersByIds(ids: number[]): Promise<void>;
+  openBrowsersByIds(
+    ids: number[],
+    urlMap?: Record<number, string>,
+    forceEngine?: 'chrome' | 'firefox',
+  ): Promise<number[]>;
+  closeBrowsersByIds(ids: number[], forceEngine?: 'chrome' | 'firefox'): Promise<void>;
   stopRunningTasks(ids: number[]): Promise<void>;
 
   // 焦点保安（macOS）：防止后台账号浏览器抢占焦点
@@ -116,6 +153,7 @@ export type RenderMessage = {
   focusGuardPause(minutes: number): Promise<FocusGuardStatus>;
   resetAccountStatus(ids: number[]): Promise<void>;
   getBrowserOpenStates(ids: number[]): Promise<Record<number, boolean>>;
+  getBrowserEngineOpenStates(ids: number[]): Promise<Record<number, { chrome: boolean; firefox: boolean }>>;
   getProfileReadyStates(ids: number[]): Promise<Record<number, boolean>>;
 
   // 登录状态检测（离线读取 Cookies 数据库）
@@ -351,9 +389,9 @@ export type RenderMessage = {
   stopWatchBrowserBookmarks(): Promise<boolean>;
 
   // 分组与分组网址同步
-  syncGroups(groups: string[]): Promise<boolean>;
+  syncGroups(groups: string[], options?: { allowEmpty?: boolean }): Promise<boolean>;
   getGroups(): Promise<string[]>;
-  syncGroupUrls(map: Record<string, string>): Promise<boolean>;
+  syncGroupUrls(map: Record<string, string>, options?: { replace?: boolean }): Promise<boolean>;
   getGroupUrls(): Promise<Record<string, string>>;
   getPresetOpenLinks(): Promise<Array<{ id: string; name: string; url: string }>>;
   syncPresetOpenLinks(links: Array<{ id: string; name: string; url: string }>): Promise<boolean>;
@@ -370,7 +408,18 @@ export type RenderMessage = {
   flowPoolNewBatchFolder(): Promise<{ batchSubdir: string; fullPath: string }>;
   flowPoolOrganizeOutputDir(): Promise<{ movedFolders: number; batchSubdir: string; fullPath: string }>;
   flowPoolSetReplaceOld(ids: string[], value: boolean): Promise<void>;
-  flowPoolSetRows(rows: Array<{ imageName: string; groupName: string; prompt: string; spokenScript?: string }>, mode: 'replace' | 'append'): Promise<{ added: number; total: number }>;
+  flowPoolSetRows(
+    rows: Array<{
+      imageName: string;
+      endImageName?: string;
+      mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
+      groupName: string;
+      prompt: string;
+      spokenScript?: string;
+    }>,
+    mode: 'replace' | 'append',
+    opts?: { keepOldVideo?: boolean; preserveSpokenScript?: boolean; promptNote?: string },
+  ): Promise<{ added: number; total: number }>;
   flowPoolDeleteRows(ids: string[]): Promise<void>;
   flowPoolFindAssets(pickFolder?: boolean): Promise<{ found: number; missing: number; indexed: number; canceled?: boolean; dir?: string }>;
   flowPoolRefreshImages(): Promise<{ updated: number }>;
@@ -386,7 +435,15 @@ export type RenderMessage = {
       suiteName?: string;
       keepExistingPrompt?: boolean;
     }>,
-    opts?: { appendUnmatched?: boolean; autoStart?: boolean; fromStart?: boolean },
+    opts?: {
+      appendUnmatched?: boolean;
+      autoStart?: boolean;
+      fromStart?: boolean;
+      keepOldVideo?: boolean;
+      onlyChangedPrompts?: boolean;
+      preserveSpokenScript?: boolean;
+      promptNote?: string;
+    },
   ): Promise<{
     matchedIds: string[];
     addedIds: string[];
@@ -436,12 +493,25 @@ export type RenderMessage = {
     prompt?: string;
     imageName?: string;
     imagePath?: string;
+    endImageName?: string;
+    endImagePath?: string;
+    clearEndImage?: boolean;
+    mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES' | '';
     groupName?: string;
     sourceRowId?: string;
     sourcePrompt?: string;
     markRegen?: boolean;
     autoStart?: boolean;
     fromStart?: boolean;
+    keepOldVideo?: boolean;
+    targetVersion?: number;
+  }): Promise<{ ok: boolean; row: any }>;
+  flowPoolSwitchPromptVersion(payload: {
+    rowId: string;
+    version: number;
+    markRegen?: boolean;
+    autoStart?: boolean;
+    keepOldVideo?: boolean;
   }): Promise<{ ok: boolean; row: any }>;
   flowPoolSplitRow(payload: {
     sourceRowId: string;
@@ -456,7 +526,18 @@ export type RenderMessage = {
   flowPoolPickRowImage(payload?: {
     rowId?: string;
     currentImagePath?: string;
-  }): Promise<{ canceled: boolean; imagePath?: string; imageName?: string; uploadName?: string }>;
+    slot?: 'primary' | 'end';
+  }): Promise<{ canceled: boolean; imagePath?: string; imageName?: string; uploadName?: string; slot?: 'primary' | 'end' }>;
+  flowPoolSetRowEndImageByName(
+    rowId: string,
+    endImageName: string,
+  ): Promise<{ endImageName?: string; endImagePath?: string; endUploadName?: string; matched?: boolean; ok?: boolean }>;
+  flowPoolClearRowEndImage(rowId: string): Promise<{ ok: boolean }>;
+  flowPoolSwapRowImages(rowId: string): Promise<{ ok: boolean }>;
+  flowPoolSetRowsMode(
+    ids: string[],
+    mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES' | null,
+  ): Promise<{ count: number }>;
   flowPoolListSiblingImages(payload?: {
     imagePath?: string;
     groupName?: string;
@@ -511,7 +592,7 @@ export type RenderMessage = {
       label: string;
     }>;
   }>;
-  flowPoolFlipRows(ids: string[], flip: boolean, rerun: boolean): Promise<{ count: number }>;
+  flowPoolFlipRows(ids: string[], flip: boolean, rerun: boolean, target?: 'primary' | 'end' | 'both'): Promise<{ count: number }>;
   flowPoolStart(fromStart?: boolean, targetRowIds?: string[] | null): Promise<{ ok: boolean }>;
   flowPoolStartSelected(ids: string[], mode: 'supplement' | 'regenerate', fromStart?: boolean): Promise<{ ok: boolean; count: number }>;
   flowPoolPause(): Promise<void>;
@@ -520,6 +601,7 @@ export type RenderMessage = {
   flowPoolSwitchTaskTab(tabId: string): Promise<FlowPoolState>;
   flowPoolAddTaskTab(name?: string): Promise<FlowPoolState>;
   flowPoolRenameTaskTab(tabId: string, name: string): Promise<FlowPoolState>;
+  flowPoolMoveTaskTab(tabId: string, direction: number): Promise<FlowPoolState>;
   flowPoolDeleteTaskTab(tabId: string): Promise<FlowPoolState>;
   flowPoolSkipAccount(accountId: number): Promise<void>;
   flowPoolSkipAndMark(
@@ -549,6 +631,19 @@ export type RenderMessage = {
   }): Promise<MusePoolState>;
   musePoolDeleteGroup(groupId: string): Promise<MusePoolState>;
   musePoolAssignWorkersGroup(payload: { keys: string[]; groupId: string }): Promise<MusePoolState>;
+  musePoolUpdateSoftwareGroup(payload: {
+    keys: string[];
+    groupName?: string;
+    mode: 'replace' | 'toggle' | 'clear';
+    createIfMissing?: boolean;
+  }): Promise<{ state: MusePoolState; updatedCount: number; skippedNoAccountCount: number }>;
+  musePoolSetArchiveStatus(payload: {
+    keys: string[];
+    kind: MuseArchiveKind | null;
+    note?: string;
+    syncSoftwareGroup?: string;
+    closeBrowsers?: boolean;
+  }): Promise<{ state: MusePoolState; affectedCount: number; closedCount: number }>;
   musePoolClearGroupSentLogs(groupId: string): Promise<MusePoolState>;
   musePoolSendMessages(payload: {
     items: Array<{ key: string; text: string; images?: MuseImageAttachment[] }>;
@@ -581,7 +676,13 @@ export type RenderMessage = {
     payload: string[] | { keys: string[]; groupId?: string },
   ): Promise<{ closed: number; stopped?: boolean }>;
   musePoolCancelBatchJob(groupId?: string): Promise<{ cancelled: boolean }>;
-  musePoolForgetWorker(key: string): Promise<MusePoolState>;
+  musePoolForgetWorker(payload: string | { key: string; releaseEmployeeId?: boolean }): Promise<MusePoolState>;
+  musePoolRemoveMembers(payload: {
+    keys: string[];
+    mode: 'group_only' | 'forget_member';
+    releaseEmployeeId?: boolean;
+  }): Promise<MusePoolState>;
+  musePoolListRememberedWorkers(): Promise<MuseWorkerCard[]>;
   musePoolOpenExternalUrl(url: string): Promise<void>;
   musePoolSaveScheduledTask(input: MuseScheduledTaskInput): Promise<MusePoolState>;
   musePoolToggleScheduledTask(payload: { id: string; enabled: boolean }): Promise<MusePoolState>;
@@ -612,10 +713,64 @@ export type RenderMessage = {
   }): Promise<{ started: boolean; message?: string; state: MusePoolState }>;
   musePoolStopBatchSend(payload?: { skipSlotKey?: string }): Promise<MusePoolState>;
   musePoolRetryBatchSend(): Promise<{ started: boolean; message?: string; state: MusePoolState }>;
+  /** 自动机器人值班轮巡（分批打开 + 驻留点允许 + 到时间间隔结束才关窗） */
+  musePoolUpdatePatrolConfig(patch: Partial<MusePatrolConfig>): Promise<MusePoolState>;
+  musePoolStartPatrol(payload: {
+    targetKeys: string[];
+    targetEmails?: string[];
+    targetEmployeeIds?: string[];
+    softwareCategory?: string;
+    softwareCategories?: string[];
+    groupId?: string;
+    config?: Partial<MusePatrolConfig>;
+  }): Promise<{ started: boolean; message?: string; state: MusePoolState }>;
+  musePoolControlPatrol(payload: {
+    action: 'stop' | 'pause' | 'resume' | 'next_wave_now';
+    closeCurrentWave?: boolean;
+  }): Promise<MusePoolState>;
   /** 员工卡片执行记录（展开时获取） */
   musePoolGetTaskHistory(key: string): Promise<Array<MuseTaskRecord & { fullText?: string }>>;
   /** 重发：已开窗的直接发，未开窗的走滑窗（发完就走） */
   musePoolResendTasks(payload: { keys: string[]; runId?: string }): Promise<{ started: boolean; message: string }>;
+  /** AI 操作接口：状态 / 开关 / 重置口令 / 操作日志 */
+  aiApiGetStatus(): Promise<{ enabled: boolean; port: number; maxTargetsPerCall: number }>;
+  aiApiSetEnabled(payload: { enabled: boolean }): Promise<{ enabled: boolean; port: number }>;
+  aiApiResetToken(): Promise<{ ok: boolean }>;
+  aiApiGetLog(payload?: { limit?: number }): Promise<Array<Record<string, unknown>>>;
+  /** 巡一遍：逐个在火狐窗口内切到未连上的标签页，让它连上群控 */
+  musePoolPatrolConnect(payload: { keys: string[]; perTabWaitMs?: number }): Promise<{
+    ok: boolean;
+    message: string;
+    total: number;
+    alreadyConnected: number;
+    connected: number;
+    noComposer: string[];
+    stillOffline: string[];
+    noTab: string[];
+  }>;
+  /** 批量查询在线账号的 Muse 使用额度并保存到卡片显示（autoOpen=true 时自动打开未上线账号查完后关闭） */
+  musePoolCheckQuota(payload: {
+    keys: string[];
+    delayMs?: number;
+    autoOpen?: boolean;
+    autoCloseOpened?: boolean;
+    concurrency?: number;
+  }): Promise<{
+    ok: boolean;
+    message: string;
+    rateLimited: boolean;
+    results: Array<{ key: string; emp: string; ok: boolean; quota?: any; error?: string }>;
+  }>;
+  /** 复查「🟡已发未响应」：读开着的窗口确认 Muse 是否已执行 */
+  musePoolRecheckTasks(payload: { keys: string[]; runId?: string }): Promise<{
+    ok: boolean;
+    message: string;
+    toOk: number;
+    toErr: number;
+    stillWarn: number;
+    offline: number;
+    unreadable: number;
+  }>;
   musePoolResolvePendingVerify(payload: {
     key: string;
     action: 'confirm_lock' | 'release';
@@ -639,6 +794,170 @@ export type RenderMessage = {
   museInviteTransferCollectedToPool(payload?: {
     maxUses?: number;
   }): Promise<{ added: number; skipped: number; updated: number; state: MuseInvitePoolState }>;
+
+  // Firefox 多容器引擎（与 Chrome 双引擎共存，独立隔离状态）
+  firefoxPoolGetState(): Promise<FirefoxPoolState>;
+  firefoxPoolCheckLogin(accountId: number): Promise<{ status: 'logged_in' | 'login_required' | 'unknown'; error?: string }>;
+  firefoxPoolUpdateSettings(patch: Partial<FirefoxPoolSettings>): Promise<FirefoxPoolState>;
+  firefoxPoolAssignAccounts(payload: {
+    accountIds: number[];
+    targetInstanceId?: string;
+    targetInstanceIds?: string[];
+  }): Promise<{ assigned: number; state: FirefoxPoolState }>;
+  firefoxPoolUnassignAccounts(accountIds: number[]): Promise<FirefoxPoolState>;
+  firefoxPoolCreateInstance(): Promise<FirefoxPoolState>;
+  firefoxPoolDeleteInstance(payload: { instanceId: string; trashProfile?: boolean }): Promise<FirefoxPoolState>;
+  firefoxPoolRenameInstance(payload: { instanceId: string; name: string }): Promise<FirefoxPoolState>;
+  firefoxPoolLaunchInstance(instanceId: string): Promise<{ ok: boolean; error?: string; state: FirefoxPoolState }>;
+  firefoxPoolCloseInstance(instanceId: string): Promise<FirefoxPoolState>;
+  firefoxPoolOpenAccountTab(payload: {
+    accountId: number;
+    url?: string;
+    active?: boolean;
+    focusWindow?: boolean;
+    reuseOnlySameHost?: boolean;
+  }): Promise<{ ok: boolean; error?: string }>;
+  firefoxPoolOpenLoginHelper(payload: {
+    accountId: number;
+    url?: string;
+    focusWindow?: boolean;
+  }): Promise<{ ok: boolean; error?: string }>;
+  firefoxPoolSyncMuseLogin(payload: {
+    accountId: number;
+    otpTimeoutSec?: number;
+    focusWindow?: boolean;
+    closeTabAfterLogin?: boolean;
+  }): Promise<{ ok: boolean; alreadyLoggedIn?: boolean; aborted?: boolean; gmailNotLoggedIn?: boolean; error?: string }>;
+  firefoxPoolCancelSyncMuseLogin(payload?: {
+    accountIds?: number[];
+  }): Promise<{ ok: boolean; cancelled: number }>;
+  firefoxPoolCloseAccountTabs(accountIds: number[]): Promise<{ closed: number }>;
+  firefoxPoolStartBatchSignup(
+    config: Partial<FirefoxBatchSignupConfig>,
+  ): Promise<{ ok: boolean; error?: string; state: FirefoxBatchSignupState }>;
+  firefoxPoolStopBatchSignup(): Promise<FirefoxBatchSignupState>;
+  firefoxPoolGetBatchSignupState(): Promise<FirefoxBatchSignupState>;
+  firefoxPoolRecoverSignupContainers(payload?: {
+    autoRedeemInvite?: boolean;
+    allowedInviteCodes?: string[];
+  }): Promise<{ ok: boolean; recovered: number; redeemed: number; details: string[]; error?: string }>;
+  firefoxPoolPruneInstance(instanceId: string): Promise<{
+    ok: boolean;
+    unassignedAccounts: number;
+    removedContainers: number;
+    closedTabs: number;
+    state: FirefoxPoolState;
+    error?: string;
+  }>;
+  firefoxPoolBatchItemAction(payload: {
+    index: number;
+    action: 'focus_muse' | 'focus_mail' | 'resend_otp' | 'abandon';
+  }): Promise<{ ok: boolean; message?: string; error?: string; state: FirefoxBatchSignupState }>;
+  firefoxPoolImportExternalMuse(): Promise<{
+    ok: boolean;
+    imported: number;
+    skipped: number;
+    error?: string;
+    state: FirefoxPoolState;
+  }>;
+  firefoxPoolRedeemUnredeemed(payload?: {
+    allowedInviteCodes?: string[];
+    accountIds?: number[];
+  }): Promise<{ ok: boolean; total: number; redeemed: number; stillPending: number; error?: string }>;
+
+  // 24-授权处理总表精准自动授权监控
+  authSheetGetState(): Promise<AuthSheetMonitorState>;
+  authSheetUpdateConfig(patch: Partial<AuthSheetMonitorConfig>): Promise<AuthSheetMonitorState>;
+  authSheetScanNow(payload?: { executePending?: boolean }): Promise<AuthSheetMonitorState>;
+  authSheetSelectTaskFilter(payload: {
+    tab?: string;
+    batch?: string;
+  }): Promise<AuthSheetMonitorState>;
+  authSheetTriggerRow(payload: {
+    rowKey: string;
+    force?: boolean;
+  }): Promise<{ ok: boolean; message: string; state: AuthSheetMonitorState }>;
+  authSheetMarkRowManual(payload: {
+    rowKey: string;
+  }): Promise<{ ok: boolean; message: string; state: AuthSheetMonitorState }>;
+  authSheetMarkReportsRead(payload?: {
+    reportKey?: string;
+  }): Promise<AuthSheetMonitorState>;
+  authSheetClearLogs(): Promise<AuthSheetMonitorState>;
+
+  // 桌面宠物悬浮提醒窗
+  petGetState(): Promise<DesktopPetState>;
+  petOpen(): Promise<DesktopPetState>;
+  petClose(): Promise<DesktopPetState>;
+  petToggle(): Promise<DesktopPetState>;
+  petDismissBubble(): Promise<DesktopPetState>;
+  petShowBubble(): Promise<DesktopPetState>;
+  petUpdateSettings(patch: Partial<DesktopPetSettings>): Promise<DesktopPetState>;
+  petAckAlerts(alertId?: string): Promise<DesktopPetState>;
+  petTestAlert(): Promise<DesktopPetState>;
+  petOpenMainConsole(payload?: { openAuthModal?: boolean }): Promise<{ ok: boolean }>;
+
+  /** 批量检测勾选账号情况（FB 封号邮件 / 邮箱登录状态 / Muse 额度，可按项勾选） */
+  startFbBanCheck(payload: {
+    accountIds: number[];
+    concurrency?: number;
+    tagName?: string;
+    verificationTagName?: string;
+    checkFbBan?: boolean;
+    checkGmailLogin?: boolean;
+    checkMuseQuota?: boolean;
+  }): Promise<{ started: boolean; reason?: string }>;
+  stopFbBanCheck(): Promise<boolean>;
+  getFbBanCheckProgress(): Promise<FbBanCheckProgress | null>;
+  getFbBanCheckHistory(): Promise<FbBanCheckRecord[]>;
+  getMuseCloudLinkStatusMap(): Promise<Record<string, MuseCloudLinkRecord>>;
+  enableChromeDevModeByIDs(ids: number[], opts?: { concurrency?: number }): Promise<EnableDevModeSummary>;
+  pickUnpackedExtensionDir(defaultPath?: string): Promise<{
+    canceled: boolean;
+    path?: string;
+    name?: string;
+    version?: string;
+    error?: string;
+  }>;
+  batchInstallUnpackedExtensionByIDs(
+    ids: number[],
+    opts: { extensionPath?: string; directConfirmDefaultDir?: boolean; concurrency?: number },
+  ): Promise<BatchInstallExtensionSummary>;
+  stopBatchInstallUnpackedExtension(): Promise<boolean>;
+  getBatchInstallExtensionProgress(): Promise<BatchInstallExtensionProgress | null>;
+  batchUpdateAccountPasswords(payload: {
+    updates: Array<{ id: number; password: string }>;
+    note?: string;
+  }): Promise<{ updatedCount: number; batchId: string; backupFilePath: string; batch: PasswordBackupBatch }>;
+  listPasswordBackups(): Promise<{ backupFilePath: string; batches: PasswordBackupBatch[] }>;
+  listGoogle2FABackups(): Promise<{
+    backupFilePath: string;
+    records: Array<{
+      ts: string;
+      accountId?: number;
+      email: string;
+      oldSecret: string;
+      newSecret: string;
+      status: 'staged' | 'committed' | 'failed';
+      note?: string;
+      dbMatchesNew?: boolean;
+      dbMatchesOld?: boolean;
+    }>;
+  }>;
+  restorePasswordBackup(payload: {
+    batchId: string;
+    accountIds?: number[];
+  }): Promise<{ restoredCount: number }>;
+  batchUpdateAccount2FA(payload: {
+    updates: Array<{ id: number; twoFactorCode: string }>;
+    note?: string;
+  }): Promise<{ updatedCount: number; backupFilePath: string }>;
+  restoreGoogle2FABackup(payload: {
+    accountId?: number;
+    email?: string;
+    secretToRestore: string;
+    note?: string;
+  }): Promise<{ restored: boolean }>;
 };
 
 export type MainMessage = {
@@ -662,6 +981,9 @@ export type MainMessage = {
   /** 浏览器书签文件发生变化 */
   bookmarkFileChanged(): void;
 
+  /** 账号 Chrome 插件变更（批量复制/安装后通知前端刷新插件列） */
+  profileExtensionsChange(emails?: string[]): void;
+
   /** Flow 批量：状态变化 */
   flowPoolStateChange(state: FlowPoolState): void;
   /** Flow 批量：连续失败报警 */
@@ -675,4 +997,19 @@ export type MainMessage = {
 
   /** Mini 浏览器悬浮窗：打开/关闭或自动弹出开关变化 */
   miniSwitcherStateChange(state: { open: boolean; autoOpen: boolean }): void;
+
+  /** 24-授权处理总表精准自动授权：状态更新 */
+  authSheetStateChange(state: AuthSheetMonitorState): void;
+
+  /** 桌面宠物悬浮窗：状态更新 */
+  petStateChange(state: DesktopPetState): void;
+
+  /** 从桌面宠物一键唤起主控制台「24表精准授权」配置弹窗 */
+  openAuthSheetModalFromPet(): void;
+
+  /** 批量检测 FB 封号邮件进度更新 */
+  fbBanCheckProgress(progress: FbBanCheckProgress): void;
+
+  /** Muse / Google 云端关联状态更新 */
+  museCloudLinkChange(): void;
 };

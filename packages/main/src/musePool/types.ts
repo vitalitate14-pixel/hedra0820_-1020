@@ -34,6 +34,19 @@ export type MuseSourceMode = 'remembered' | 'live' | 'category' | 'merged';
 /** 默认「未分组」桶 ID（所有尚未分配进自定义分组的账号均归属此组，保证一个账号只存在于一个组） */
 export const MUSE_UNGROUPED_ID = '__UNGROUPED__';
 
+/** 独立「归档/离职库」虚拟视图 ID（收录废物/他人占用·跳槽/停用员工，日常隐藏但永久封存原工号） */
+export const MUSE_ARCHIVE_GROUP_ID = '__ARCHIVED__';
+
+export type MuseArchiveKind = 'waste' | 'taken_over' | 'suspended';
+
+export interface MuseArchivedWorkerRecord {
+  kind: MuseArchiveKind;
+  note?: string;
+  archivedAt: number;
+  preservedEmployeeName?: string;
+  previousMuseGroupId?: string;
+}
+
 export type MuseGroupViewMode = 'tabs' | 'split';
 
 export interface MuseAccountGroup {
@@ -92,6 +105,15 @@ export interface MusePoolSettings {
   batchIntervalSec?: number;
 }
 
+export interface MuseWorkerQuota {
+  freeUsedPct?: number;
+  freeResetText?: string;
+  extraUsedPct?: number;
+  extraRemainingText?: string;
+  rawText?: string;
+  checkedAt: number;
+}
+
 export interface MuseWorkerCard {
   /** 唯一标识（已关联账号用 acc:<id>，未关联外部窗口用 client:<clientId>） */
   key: string;
@@ -102,7 +124,13 @@ export interface MuseWorkerCard {
   accountId?: number;
   email: string;
   tags: string[];
+  /** 当前账号所属的「软件账号组」（lowDb.groups 规范分组，不含 🚨异常账号 等非分组标签） */
+  softwareGroups?: string[];
   noteText: string;
+  /** 若已归档/离职，记录归档类型（waste=废物淘汰，taken_over=他人占用·跳槽，suspended=停用封存） */
+  archiveKind?: MuseArchiveKind;
+  archiveNote?: string;
+  archiveAt?: number;
   pid?: number;
   /** 是否已连上 muse.ai 页面 */
   online: boolean;
@@ -119,6 +147,12 @@ export interface MuseWorkerCard {
   /** 抓取到的待批准卡片具体请求内容摘要 */
   approvalDetail?: string;
   hasComposer: boolean;
+  /** Muse 右侧状态文字（已连接 / 正在预热 / 正在连接… / 各种工作中文字） */
+  museStatus?: string;
+  /** 状态分类：loading / warming / connecting / ready / unknown / approval / disconnected / error / out_of_credits；旧插件没有此字段 */
+  museStage?: string;
+  /** 最近一次查到的 Muse 使用额度 */
+  quota?: MuseWorkerQuota;
   /** 该浏览器当前打开了多少个 muse.ai 标签页（多个标签页会自动合并为同一张浏览器卡片） */
   tabCount?: number;
   url?: string;
@@ -146,6 +180,12 @@ export interface MuseWorkerCard {
   lastSentAt?: number;
   /** 该账号最近一次批量任务记录（滑窗群发 / 定时 / 同步群发 / 手动发送等） */
   lastTask?: MuseTaskRecord;
+  /** 若该账号已托管在 Firefox 多容器引擎中，携带对应实例与容器信息 */
+  firefoxInfo?: {
+    ffInstanceId: string;
+    containerName: string;
+    cookieStoreId?: string;
+  };
 }
 
 /** 定时触发方式：loop = 每隔固定分钟循环，once = 单次倒计时，daily = 每天固定时间点（如 "09:00"） */
@@ -306,7 +346,7 @@ export interface MuseAutoAssignJobStatus {
 }
 
 export interface MuseBatchSendConfig {
-  /** 每次最多同时打开的窗口槽位数（1~10，默认 5） */
+  /** 同时发送的窗口槽位数（1~20，默认 10） */
   concurrency: number;
   /** 单次最多发送多少个账号（0 表示不限，默认 0；支持设 200 等） */
   maxSendCount: number;
@@ -328,11 +368,34 @@ export interface MuseBatchSendConfig {
   backgroundOpen: boolean;
   /** 发完就走：确认 Muse 已开始执行后立即关窗换下一个，不等回复（默认 false） */
   noWaitReply?: boolean;
+  /** 发送确认后自动关闭窗口前的驻留复核秒数（2~60，默认 6 秒；确保插件抓到真实上屏状态并检测失败/重试按钮） */
+  closeDelaySec?: number;
+  /** 一轮发送结束后对失败/未成功账号自动重试的最多轮数（0~10，默认 3；0 表示不自动重试） */
+  autoRetryRounds?: number;
+  /** 重试满轮后若仍发送失败，是否保留最后一组失败账号窗口不关闭（默认 true） */
+  keepFailedOpenAfterFinalRetry?: boolean;
+  /**
+   * 流水线发送（默认 true）：消息一发出就让出槽位，马上开下一个窗口发送；
+   * 已发出的窗口在后台继续等确认，确认到就关，没确认到最多等 confirmTimeoutSec 秒
+   */
+  pipelineSend?: boolean;
+  /** 流水线模式下同时开着的窗口总上限（含后台等确认的，5~100，默认 40） */
+  maxOpenWindows?: number;
+  /** 流水线模式下发出后等待确认 Muse 开始执行的最长秒数（30~900，默认 300 = 5 分钟） */
+  confirmTimeoutSec?: number;
 }
 
 // ==================== 员工卡片执行记录 ====================
 
-export type MuseTaskSource = 'batch_send' | 'scheduled' | 'broadcast' | 'manual' | 'auto_assign' | 'resend';
+export type MuseTaskSource =
+  | 'batch_send'
+  | 'scheduled'
+  | 'broadcast'
+  | 'manual'
+  | 'auto_assign'
+  | 'resend'
+  | 'patrol'
+  | 'ai';
 
 /**
  * 单个账号在一次批量任务中的状态
@@ -445,8 +508,126 @@ export interface MuseBatchSendJobStatus {
   promptPreview: string;
   lastText?: string;
   retryableKeys?: string[];
+  /** 当前所处轮次：0 = 首轮发送，1..N = 第 1..N 轮失败自动重试 */
+  retryRound?: number;
+  /** 本次配置的最多自动重试轮数（默认 3） */
+  maxRetryRounds?: number;
+  /** 当前轮次需要处理的账号总数 */
+  roundTotal?: number;
+  /** 当前轮次已处理完成的账号数 */
+  roundDone?: number;
+  /** 重试满轮后仍发送失败并保留未关闭窗口的账号 keys */
+  keptOpenFailedKeys?: string[];
   slots: MuseBatchSendSlotStatus[];
   recentLogs: MuseBatchSendLogEntry[];
+}
+
+// ==================== 自动机器人值班轮巡（驻留点允许 · 到点才关窗） ====================
+
+export type MusePatrolStopMode = 'rounds' | 'hours' | 'infinite';
+
+export interface MusePatrolConfig {
+  /** 每批打开并驻留的浏览器数量（1~50，默认 15） */
+  waveSize: number;
+  /** 打开这批浏览器时的启动并发步长（1~10，默认 4，防瞬间拉起过多浏览器卡顿） */
+  openConcurrency: number;
+  /** 单窗口打开等待输入框就绪超时秒数（15~180，默认 45） */
+  readyTimeoutSec: number;
+  /** 每批浏览器保持开启驻留的时间间隔（分钟，支持 0.5~120，默认 5；到时间间隔结束才统一关窗！） */
+  stayMinutes: number;
+  /** 整轮所有批次全部巡完后，进入下一轮前的休息分钟数（0~120，默认 0 表示无缝进下一轮） */
+  roundRestMinutes: number;
+  /** 值班结束条件：rounds 按轮数 / hours 按小时 / infinite 持续值班直到手动停 */
+  stopMode: MusePatrolStopMode;
+  /** stopMode === 'rounds' 时的总轮数（1~999，默认 6） */
+  maxRounds: number;
+  /** stopMode === 'hours' 时的总小时数（0.5~168，默认 4） */
+  maxHours: number;
+  /** 打开后若当前没有现成待点允许，是否自动发送询问消息（默认 true） */
+  autoAskEnabled: boolean;
+  /** 自动询问话术 */
+  askPrompt: string;
+  /** 执行中员工免打扰：打开时若员工正在输出/干活且无授权锁，不发询问打断，仅静默驻留盯梢点允许（默认 true） */
+  skipAskWhenWorking: boolean;
+  /** 遇到「始终允许」与「允许一次」同时存在时，优先点击「始终允许」（默认 true） */
+  preferAlwaysAllow: boolean;
+  /** 保留每批启动前原本就已手动打开的窗口，在驻留到点时不自动关闭（默认 true） */
+  keepAlreadyOpenWindows: boolean;
+  /** 后台静默打开浏览器不抢当前焦点（默认 true） */
+  backgroundOpen: boolean;
+}
+
+export interface MusePatrolWorkerState {
+  key: string;
+  email: string;
+  employeeName?: string;
+  wasOpen: boolean;
+  phase:
+    | 'queued'
+    | 'opening'
+    | 'inspecting'
+    | 'asking'
+    | 'guarding'
+    | 'closing'
+    | 'done'
+    | 'failed';
+  stageText: string;
+  approvedCount: number;
+  asked: boolean;
+  replied: boolean;
+  lastActionAt?: number;
+}
+
+export interface MusePatrolLogEntry {
+  id: string;
+  round: number;
+  waveIndex: number;
+  key?: string;
+  email?: string;
+  employeeName?: string;
+  kind: 'approved' | 'asked' | 'replied_ok' | 'wave_summary' | 'failed' | 'info';
+  detail: string;
+  at: number;
+}
+
+export interface MusePatrolJobStatus {
+  running: boolean;
+  paused: boolean;
+  stopping: boolean;
+  startedAt: number;
+  finishedAt?: number;
+  /** stopMode === 'hours' 时的结束时间戳 */
+  endDeadlineAt?: number;
+  stopMode: MusePatrolStopMode;
+  maxRounds: number;
+  maxHours: number;
+  currentRound: number;
+  currentWaveIndex: number;
+  totalWavesPerRound: number;
+  totalTargets: number;
+  waveSize: number;
+  stayMinutes: number;
+  roundRestMinutes: number;
+  phase:
+    | 'opening_wave'
+    | 'guarding_wave'
+    | 'closing_wave'
+    | 'round_rest'
+    | 'paused'
+    | 'stopped';
+  phaseStartedAt: number;
+  /** 当前批次驻留到点统一关窗的时间戳（供前端每秒倒计时） */
+  waveCloseAt?: number;
+  /** 轮间休息结束进入下一轮的时间戳 */
+  nextRoundAt?: number;
+  totalApprovedClicks: number;
+  totalApprovedWorkers: number;
+  totalAskedCount: number;
+  totalRepliedCount: number;
+  totalWavesCompleted: number;
+  groupId?: string;
+  currentWaveWorkers: MusePatrolWorkerState[];
+  recentLogs: MusePatrolLogEntry[];
 }
 
 export interface MuseSheetSyncPreview {
@@ -468,8 +649,14 @@ export interface MusePoolState {
   groups: MuseAccountGroup[];
   groupSentLogs: Record<string, MuseGroupSentLogItem[]>;
   categories: string[];
+  /** 来自软件全局账号库（lowDb.groups）的软件账号分组全量列表 */
+  softwareGroups: string[];
   /** 软件账号库各分类/分组的账号总数与当前在线数（即使尚未被 Muse 记住或读取也包含在内） */
   softwareCategoryStats?: Array<{ name: string; total: number; online: number }>;
+  /** 在职已记住员工去重总数（无论当前处于何种来源筛选模式均反映常驻记忆池人数） */
+  rememberedTotalCount?: number;
+  /** 已封存历史工号列表（含已发定号但被释放/已归档/已忘记保留封存的工号） */
+  retiredEmployeeIds?: string[];
   employeeOptions: string[];
   quickTemplates: string[];
   scheduledTasks: MuseScheduledTask[];
@@ -481,6 +668,9 @@ export interface MusePoolState {
   /** 滑动并发群发（限流控窗 + 超时刷新追问 + 自动关窗）配置与实时状态 */
   batchSendConfig: MuseBatchSendConfig;
   batchSendJob?: MuseBatchSendJobStatus | null;
+  /** 自动机器人值班轮巡（分批打开 + 驻留盯梢点允许 + 到点才关窗）配置与实时状态 */
+  patrolConfig: MusePatrolConfig;
+  patrolJob?: MusePatrolJobStatus | null;
   /** 最近的批量任务执行概况（新的在前） */
   taskRuns?: MuseTaskRunSummary[];
   workers: MuseWorkerCard[];

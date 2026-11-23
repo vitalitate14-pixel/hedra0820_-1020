@@ -7,6 +7,8 @@ export * from './IPC/messageType';
 export * from './logsModule/type';
 export * from './flowPool/types';
 export * from './musePool/types';
+export * from './firefoxPool/types';
+export * from './musePool/authSheetTypes';
 export type {
   MuseCollectedInviteRecord,
   MuseInviteCodeRecord,

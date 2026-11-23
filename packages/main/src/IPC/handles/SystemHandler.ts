@@ -1,6 +1,6 @@
 import { app, shell, clipboard } from 'electron';
 import { existsSync, statSync, mkdirSync, writeFileSync, copyFileSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { IPCMain } from '@main/IPC/IPCMain';
 import { taskManager } from '@main/modules/taskManager';
@@ -16,6 +16,14 @@ import {
 import { autoOpenBrowserSwitcher } from '@main/helpers/browserSwitcherManager';
 import { getFocusGuardStatus, pauseFocusGuard } from '@main/helpers/focusGuard';
 import { createNoteWidget, toggleNoteWidget } from '@main/helpers/noteWidgetManager';
+import { createSecondaryWindow } from '@main/mainWindow';
+import { firefoxPoolManager } from '@main/firefoxPool/manager';
+import { musePoolManager } from '@main/musePool/manager';
+import {
+  findRunningPidForAccountEmail,
+  scanRunningSystemChromeProfiles,
+  syncRunningAccountBrowsers,
+} from '@main/helpers/runningAccountBrowsers';
 
 import {
   ensureBaseDataPath,
@@ -33,6 +41,28 @@ import {
 } from '@main/helpers/bookmarksTemplate';
 
 import { getAccountMeta, setAccountMeta, removeAccountMeta } from '@main/helpers/metaStore';
+import {
+  startFbBanCheck,
+  stopFbBanCheck,
+  getFbBanCheckProgress,
+  getFbBanCheckHistory,
+} from '@main/modules/FbBanEmailChecker';
+import { getMuseCloudLinkStatusMap } from '@main/modules/MuseCloudLinkStore';
+import {
+  appendPasswordBackupBatch,
+  findPasswordBackupBatch,
+  getPasswordBackupFilePath,
+  listPasswordBackupBatches,
+  type PasswordBackupItem,
+} from '@main/modules/PasswordBackupStore';
+import { append2FABackup, getGoogle2FABackupPath } from '@main/modules/ChangeGoogle2FA';
+import { enableChromeDevModeForAccounts } from '@main/modules/ChromeDevModeEnabler';
+import {
+  batchInstallUnpackedExtensionForAccounts,
+  getBatchInstallExtensionProgress,
+  pickUnpackedExtensionDir,
+  stopBatchInstallUnpackedExtension,
+} from '@main/modules/ChromeExtensionBatchInstaller';
 import { lowDb } from '@main/lowdb';
 import {
   getMuseInvitePoolState,
@@ -617,15 +647,34 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       const root = roots.find((p) => existsSync(p));
       const locks = ['SingletonLock', 'SingletonCookie', 'LOCK', 'lockfile'];
       const states: Record<string, boolean> = {};
+      const unresolvedDirs: string[] = [];
       for (const dir of dirs) {
         const pid = sysOpenMap[dir];
-        if (pid && isPidAlive(pid)) { states[dir] = true; continue; }
-        // 锁文件兜底
-        if (root) {
-          const dirPath = join(root, dir);
-          states[dir] = locks.some((f) => existsSync(join(dirPath, f)) || existsSync(join(dirPath, 'Default', f)));
+        if (pid && isPidAlive(pid)) {
+          states[dir] = true;
         } else {
-          states[dir] = false;
+          if (pid) delete sysOpenMap[dir];
+          unresolvedDirs.push(dir);
+        }
+      }
+      if (unresolvedDirs.length > 0) {
+        const scanned = root
+          ? await scanRunningSystemChromeProfiles(root).catch(() => new Map<string, number>())
+          : new Map<string, number>();
+        for (const dir of unresolvedDirs) {
+          const scannedPid = scanned.get(dir);
+          if (scannedPid && isPidAlive(scannedPid)) {
+            sysOpenMap[dir] = scannedPid;
+            states[dir] = true;
+            continue;
+          }
+          // 锁文件兜底
+          if (root) {
+            const dirPath = join(root, dir);
+            states[dir] = locks.some((f) => existsSync(join(dirPath, f)) || existsSync(join(dirPath, 'Default', f)));
+          } else {
+            states[dir] = false;
+          }
         }
       }
       return states;
@@ -698,15 +747,42 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     });
     IPC.send('accountMetaChange', id);
     IPC.send('accountDataChange');
+    musePoolManager.notifyExternalAccountMetaUpdated();
     return '';
   });
 
-  // 全局分组同步
+  const normalizeGroupList = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean || ['全部', '未分组'].includes(clean)) continue;
+      if (/^[\s\u200B]*ord:/i.test(clean) || clean.startsWith('__ord_')) continue;
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  };
+
+  // 全局分组同步（后端原子收口：支持多分组共存，重命名/删组仅精准处理目标分组名）
   IPC.on('renameAccountGroup', async (oldName, newName) => {
-    if (typeof oldName !== 'string' || !oldName || typeof newName !== 'string' || !newName.trim() || newName !== newName.trim() || oldName === newName || ['全部', '未分组'].includes(newName)) throw new Error('分组名称无效。');
-    const groups = (lowDb.get('groups').value() as string[]) || [];
-    if (!groups.includes(oldName)) throw new Error('原分组不存在，请刷新后重试。');
-    if (groups.includes(newName)) throw new Error('新分组名称已存在。');
+    const cleanOld = typeof oldName === 'string' ? oldName.trim() : '';
+    const cleanNew = typeof newName === 'string' ? newName.trim() : '';
+    if (!cleanOld || !cleanNew || newName !== cleanNew || cleanOld === cleanNew || ['全部', '未分组'].includes(cleanNew)) {
+      throw new Error('分组名称无效。');
+    }
+    const groups = normalizeGroupList(lowDb.get('groups').value());
+    if (groups.includes(cleanNew)) {
+      throw new Error('新分组名称已存在。');
+    }
+    const nextGroups = groups.includes(cleanOld)
+      ? normalizeGroupList(groups.map(group => (group === cleanOld ? cleanNew : group)))
+      : normalizeGroupList([...groups, cleanNew]);
+
     const previous = (lowDb.get('accountMeta').value() as Record<string, any>) || {};
     const next = { ...previous };
     let count = 0;
@@ -715,52 +791,177 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       const tags = Array.isArray(meta.tags) ? meta.tags : [];
       const running = Array.isArray(meta.runningGroups) ? meta.runningGroups : undefined;
       const times = meta.lastOpenTimeByGroup && typeof meta.lastOpenTimeByGroup === 'object' ? meta.lastOpenTimeByGroup : undefined;
-      if (!tags.includes(oldName) && !running?.includes(oldName) && !(times && Object.prototype.hasOwnProperty.call(times, oldName))) continue;
+      const hasOldTag = tags.some(t => t === oldName || t === cleanOld);
+      const hasOldRunning = !!running?.some(g => g === oldName || g === cleanOld);
+      const hasOldTime = !!(times && (Object.prototype.hasOwnProperty.call(times, oldName) || Object.prototype.hasOwnProperty.call(times, cleanOld)));
+      if (!hasOldTag && !hasOldRunning && !hasOldTime) continue;
+
       const updated = { ...meta };
-      if (tags.includes(oldName)) { updated.tags = [...new Set(tags.map(tag => tag === oldName ? newName : tag))]; count++; }
-      if (running?.includes(oldName)) updated.runningGroups = [...new Set(running.map(group => group === oldName ? newName : group))];
-      if (times && Object.prototype.hasOwnProperty.call(times, oldName)) {
-        updated.lastOpenTimeByGroup = { ...times, [newName]: times[oldName] };
-        delete updated.lastOpenTimeByGroup[oldName];
+      if (hasOldTag) {
+        updated.tags = [...new Set(tags.map(tag => (tag === oldName || tag === cleanOld ? cleanNew : tag)))];
+        count++;
+      }
+      if (hasOldRunning && running) {
+        updated.runningGroups = [...new Set(running.map(group => (group === oldName || group === cleanOld ? cleanNew : group)))];
+      }
+      if (hasOldTime && times) {
+        const mergedTime = Math.max(
+          Number(times[cleanNew] || 0),
+          Number(times[oldName] || 0),
+          Number(times[cleanOld] || 0),
+        );
+        const nextTimes = { ...times };
+        delete nextTimes[oldName];
+        delete nextTimes[cleanOld];
+        if (mergedTime > 0) nextTimes[cleanNew] = mergedTime;
+        updated.lastOpenTimeByGroup = nextTimes;
       }
       next[key] = updated;
     }
-    lowDb.set('accountMeta', next).set('groups', groups.map(group => group === oldName ? newName : group)).write();
+
+    const existingUrls = (lowDb.get('groupUrls').value() as Record<string, string>) || {};
+    const nextUrls: Record<string, string> = { ...existingUrls };
+    const migratedUrl = nextUrls[cleanNew] || nextUrls[oldName] || nextUrls[cleanOld] || '';
+    delete nextUrls[oldName];
+    delete nextUrls[cleanOld];
+    if (migratedUrl || Object.prototype.hasOwnProperty.call(existingUrls, oldName) || Object.prototype.hasOwnProperty.call(existingUrls, cleanOld)) {
+      nextUrls[cleanNew] = migratedUrl;
+    }
+
+    lowDb
+      .set('accountMeta', next)
+      .set('groups', nextGroups)
+      .set('groupUrls', nextUrls)
+      .write();
+
+    void IPC.send('groupsChange', nextGroups);
+    void IPC.send('widgetLinksChange');
     void IPC.send('accountMetaChange');
     void IPC.send('accountDataChange');
-    return { count };
+    musePoolManager.notifyExternalAccountMetaUpdated();
+    return { count, groups: nextGroups, groupUrls: nextUrls };
   });
-  IPC.on('syncGroups', async (groups) => {
-    if (Array.isArray(groups) && groups.length > 0) {
-      lowDb.set('groups', groups).write();
+
+  IPC.on('deleteAccountGroup', async (groupNames) => {
+    const rawList = Array.isArray(groupNames) ? groupNames : [groupNames];
+    const targetSet = new Set<string>();
+    for (const item of rawList) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || ['全部', '未分组'].includes(trimmed)) continue;
+      targetSet.add(item);
+      targetSet.add(trimmed);
+    }
+    const groups = normalizeGroupList(lowDb.get('groups').value());
+    const existingUrls = (lowDb.get('groupUrls').value() as Record<string, string>) || {};
+    if (targetSet.size === 0) {
+      return { count: 0, groups, groupUrls: existingUrls };
+    }
+
+    const nextGroups = groups.filter(group => !targetSet.has(group));
+    const previous = (lowDb.get('accountMeta').value() as Record<string, any>) || {};
+    const next = { ...previous };
+    let count = 0;
+    for (const [key, meta] of Object.entries(previous)) {
+      if (!meta || typeof meta !== 'object') continue;
+      const tags = Array.isArray(meta.tags) ? meta.tags : [];
+      const running = Array.isArray(meta.runningGroups) ? meta.runningGroups : undefined;
+      const times = meta.lastOpenTimeByGroup && typeof meta.lastOpenTimeByGroup === 'object' ? meta.lastOpenTimeByGroup : undefined;
+      const hasTargetTag = tags.some(t => targetSet.has(t));
+      const hasTargetRunning = !!running?.some(g => targetSet.has(g));
+      const hasTargetTime = !!(times && Object.keys(times).some(k => targetSet.has(k)));
+      if (!hasTargetTag && !hasTargetRunning && !hasTargetTime) continue;
+
+      const updated = { ...meta };
+      if (hasTargetTag) {
+        updated.tags = tags.filter(tag => !targetSet.has(tag));
+        count++;
+      }
+      if (hasTargetRunning && running) {
+        updated.runningGroups = running.filter(group => !targetSet.has(group));
+      }
+      if (hasTargetTime && times) {
+        const nextTimes = { ...times };
+        for (const k of Object.keys(nextTimes)) {
+          if (targetSet.has(k)) delete nextTimes[k];
+        }
+        updated.lastOpenTimeByGroup = nextTimes;
+      }
+      next[key] = updated;
+    }
+
+    const nextUrls: Record<string, string> = { ...existingUrls };
+    for (const k of Object.keys(nextUrls)) {
+      if (targetSet.has(k) || targetSet.has(k.trim())) {
+        delete nextUrls[k];
+      }
+    }
+
+    lowDb
+      .set('accountMeta', next)
+      .set('groups', nextGroups)
+      .set('groupUrls', nextUrls)
+      .write();
+
+    void IPC.send('groupsChange', nextGroups);
+    void IPC.send('widgetLinksChange');
+    void IPC.send('accountMetaChange');
+    void IPC.send('accountDataChange');
+    musePoolManager.notifyExternalAccountMetaUpdated();
+    return { count, groups: nextGroups, groupUrls: nextUrls };
+  });
+
+  IPC.on('syncGroups', async (groups, options) => {
+    if (!Array.isArray(groups)) return false;
+    const clean = normalizeGroupList(groups);
+    const existing = normalizeGroupList(lowDb.get('groups').value());
+    if (clean.length === 0 && !options?.allowEmpty && existing.length > 0) {
+      return false;
+    }
+    if (existing.length === clean.length && existing.every((g, i) => g === clean[i])) {
       return true;
     }
-    return false;
+    lowDb.set('groups', clean).write();
+    void IPC.send('groupsChange', clean);
+    musePoolManager.notifyExternalAccountMetaUpdated();
+    return true;
   });
+
   IPC.on('getGroups', async () => {
-    const saved = (lowDb.get('groups').value() as string[]) || [];
-    if (saved.length > 0) return saved;
-    // 兜底：若 lowDb.groups 为空，从 accountMeta 的 tags 中自动提取所有非隐藏分组标签
+    if (lowDb.has('groups').value()) {
+      return normalizeGroupList(lowDb.get('groups').value());
+    }
+    // 仅在旧库从未初始化过 lowDb.groups 时，从 accountMeta 的 tags 兜底提取一次
     const metaMap = (lowDb.get('accountMeta').value() as Record<string, { tags?: string[] }>) || {};
     const inferred = new Set<string>();
     for (const m of Object.values(metaMap)) {
       for (const t of m?.tags || []) {
         if (t && typeof t === 'string' && !/^[\s\u200B]*ord:/i.test(t) && !t.startsWith('__ord_')) {
-          inferred.add(t);
+          inferred.add(t.trim());
         }
       }
     }
-    return [...inferred];
+    return [...inferred].filter(Boolean);
   });
 
   // 全局分组网址同步
-  IPC.on('syncGroupUrls', async (map) => {
+  IPC.on('syncGroupUrls', async (map, options) => {
     if (map && typeof map === 'object') {
+      const cleaned: Record<string, string> = {};
+      for (const [k, v] of Object.entries(map)) {
+        const name = String(k || '').trim();
+        if (!name) continue;
+        cleaned[name] = String(v || '').trim();
+      }
       const existing = (lowDb.get('groupUrls').value() as Record<string, string>) || {};
-      if (Object.keys(map).length === 0 && Object.keys(existing).length > 0) {
+      if (!options?.replace && Object.keys(cleaned).length === 0 && Object.keys(existing).length > 0) {
         return false;
       }
-      lowDb.set('groupUrls', { ...existing, ...map }).write();
+      const next = options?.replace ? cleaned : { ...existing, ...cleaned };
+      if (JSON.stringify(existing) === JSON.stringify(next)) {
+        return true;
+      }
+      lowDb.set('groupUrls', next).write();
       IPC.send('widgetLinksChange');
       return true;
     }
@@ -834,11 +1035,75 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     transferCollectedCodesToRedeemPool(payload?.maxUses),
   );
 
-  // 打开：taskManager → 延迟校验 → 兜底 spawn
-  IPC.on('openBrowsersByIds', async (ids, urlMap) => {
-    const list = normIds(ids);
+  // 普通打开始终使用 Chrome；仅显式指定 Firefox 的专用操作进入火狐容器。
+  IPC.on('openBrowsersByIds', async (ids, urlMap, forceEngine?: 'chrome' | 'firefox') => {
+    const rawList = normIds(ids);
     const { db } = await import('@main/db/DBServer');
     const notRegistered: number[] = [];
+
+    const ffIds =
+      forceEngine === 'chrome'
+        ? []
+        : forceEngine === 'firefox'
+          ? rawList
+          : [];
+    const list =
+      forceEngine === 'chrome'
+        ? rawList
+        : forceEngine === 'firefox'
+          ? []
+          : rawList;
+
+    if (ffIds.length > 0) {
+      await musePoolManager.ensureStarted().catch(() => {});
+      const focusOne = ffIds.length === 1;
+      const ffErrors: string[] = [];
+      for (const ffId of ffIds) {
+        try {
+          const acc = await db.Account.getAccountById(ffId).catch(() => null);
+          const rawUrl = String((urlMap && urlMap[ffId]) || '').trim();
+          const parsedUrls = rawUrl
+            .split(/\r?\n/)
+            .map((u) => u.trim())
+            .filter((u) => u && !/^chrome(?:-extension)?:\/\//i.test(u));
+          const targetUrls = parsedUrls.length > 0 ? parsedUrls : ['https://muse.ai/'];
+          const multi = targetUrls.length > 1;
+          let res: { ok: boolean; error?: string } = { ok: false, error: '打开火狐容器失败' };
+          for (let idx = 0; idx < targetUrls.length; idx++) {
+            const singleRes = await firefoxPoolManager.openAccountTab(
+              ffId,
+              targetUrls[idx],
+              idx === 0 && focusOne,
+              idx === 0 && focusOne,
+              multi,
+            );
+            if (idx === 0 || singleRes.ok) {
+              res = singleRes;
+            }
+          }
+          if (res.ok && acc?.email) {
+            await db.Account.updateAccountsInBulk([{ id: ffId, lastOpenedTimestamp: Date.now() }]).catch(() => {});
+            const { recordBrowserOpen } = await import('@main/helpers/usageTracker');
+            recordBrowserOpen(ffId, acc.email, 'firefox');
+          } else if (!res.ok) {
+            const errMsg = res.error || '打开火狐容器失败';
+            console.warn(`[openBrowsersByIds][firefox] account=${ffId} (${acc?.email || ''}) failed:`, errMsg);
+            ffErrors.push(`${acc?.email || `ID:${ffId}`}: ${errMsg}`);
+            notRegistered.push(ffId);
+          }
+        } catch (e: any) {
+          const errMsg = String(e?.message || e);
+          console.warn(`[openBrowsersByIds][firefox] account=${ffId} threw:`, errMsg);
+          ffErrors.push(`ID:${ffId}: ${errMsg}`);
+          notRegistered.push(ffId);
+        }
+      }
+      if (ffErrors.length > 0) {
+        IPC.send('showMessage', 'warning', `打开火狐容器失败：${ffErrors.slice(0, 2).join('；')}`);
+      }
+      if (!list.length) return notRegistered;
+    }
+
     const canOpen: number[] = [];
     const emailOf: Record<number, string> = {};
     for (const id of list) {
@@ -906,22 +1171,74 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     return notRegistered;
   });
 
-  // 关闭
-  IPC.on('closeBrowsersByIds', async (ids) => {
-    const list = normIds(ids);
-    const { db } = await import('@main/db/DBServer');
+  // 普通关闭只处理 Chrome；火狐容器由 Muse 专用操作管理。
+  async function syncAndEnsureOrphanBrowsersRegistered(
+    idsToSync: number[],
+    dbInstance: any,
+  ): Promise<Record<number, any>> {
+    const accountOf: Record<number, any> = {};
+    for (const id of idsToSync) {
+      try {
+        const acc = await dbInstance.Account.getAccountById(id);
+        if (acc) accountOf[id] = acc;
+      } catch { }
+    }
+    await syncRunningAccountBrowsers(true).catch(() => {});
+    try {
+      const openStates = taskManager.getOpenStatesByIds(idsToSync);
+      for (const id of idsToSync) {
+        const acc = accountOf[id];
+        if (!openStates[id] && acc?.email) {
+          const orphanPid = findRunningPidForAccountEmail(acc.email);
+          if (orphanPid && isPidAlive(orphanPid)) {
+            taskManager.registerExternalBrowser(acc, orphanPid);
+          }
+        }
+      }
+    } catch { }
+    return accountOf;
+  }
 
-    // 获取邮箱映射用于记录
+  IPC.on('closeBrowsersByIds', async (ids, forceEngine?: 'chrome' | 'firefox') => {
+    const rawList = normIds(ids);
+    const { db } = await import('@main/db/DBServer');
+    // 未指定 forceEngine 时（普通行关闭 / 批量关闭），同时关闭 Chrome 窗口和这些账号已打开的火狐容器标签页
+    const ffIds =
+      forceEngine === 'firefox'
+        ? rawList
+        : forceEngine === 'chrome'
+          ? []
+          : rawList.filter((id) => firefoxPoolManager.hasLiveTabForAccount(id));
+    const list = forceEngine === 'firefox' ? [] : rawList;
+
+    if (ffIds.length > 0) {
+      try {
+        await musePoolManager.ensureStarted().catch(() => {});
+        await taskManager.stopTaskByAccountIds(ffIds).catch(() => {});
+        await firefoxPoolManager.closeAccountTabs(ffIds);
+        const { recordBrowserClose } = await import('@main/helpers/usageTracker');
+        for (const id of ffIds) {
+          const acc = await db.Account.getAccountById(id).catch(() => null);
+          if (acc?.email) recordBrowserClose(id, acc.email, 'firefox');
+        }
+      } catch (e) {
+        console.error('[closeBrowsersByIds Firefox]', e);
+      }
+      if (forceEngine === 'firefox' || !list.length) return;
+    }
+
+    // 同步残留浏览器并获取账号邮箱映射用于记录
+    const accountOf = await syncAndEnsureOrphanBrowsersRegistered(list, db);
     const emailOf: Record<number, string> = {};
     for (const id of list) {
-      try {
-        const acc = await db.Account.getAccountById(id);
-        emailOf[id] = acc?.email || '';
-      } catch { }
+      emailOf[id] = accountOf[id]?.email || '';
     }
 
     try {
       await taskManager.closeBrowsersByIds(list);
+      for (const id of list) {
+        delete localOpenMap[id];
+      }
     } catch (error) {
       console.error(error);
       for (const id of list) {
@@ -950,24 +1267,46 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     }
   });
 
-  // 状态
-  IPC.on('getBrowserOpenStates', async (ids) => {
+  const computeBrowserEngineOpenStates = async (ids: any): Promise<Record<number, { chrome: boolean; firefox: boolean }>> => {
     const list = normIds(ids);
-    let states: Record<number, boolean> = {};
+    await syncRunningAccountBrowsers().catch(() => {});
+    if (firefoxPoolManager.hasAnyBindings()) {
+      void musePoolManager.ensureStarted().catch(() => {});
+    }
+    let taskStates: Record<number, boolean> = {};
     try {
-      states = taskManager.getOpenStatesByIds(list) || {};
+      taskStates = taskManager.getOpenStatesByIds(list) || {};
     } catch (error) { }
-    if (!Object.keys(states).length) {
-      for (const id of list) {
+    const result: Record<number, { chrome: boolean; firefox: boolean }> = {};
+    for (const id of list) {
+      let chromeOpen = Boolean(taskStates[id]);
+      if (!chromeOpen) {
         const pid = localOpenMap[id];
         if (pid && isPidAlive(pid)) {
-          states[id] = true;
+          chromeOpen = true;
         } else {
-          states[id] = false;
+          if (pid) delete localOpenMap[id];
+          chromeOpen = false;
         }
       }
+      const firefoxOpen = firefoxPoolManager.hasLiveTabForAccount(id);
+      result[id] = { chrome: chromeOpen, firefox: firefoxOpen };
+    }
+    return result;
+  };
+
+  // 状态
+  IPC.on('getBrowserOpenStates', async (ids) => {
+    const engineStates = await computeBrowserEngineOpenStates(ids);
+    const states: Record<number, boolean> = {};
+    for (const [idStr, st] of Object.entries(engineStates)) {
+      states[Number(idStr)] = Boolean(st.chrome || st.firefox);
     }
     return states;
+  });
+
+  IPC.on('getBrowserEngineOpenStates', async (ids) => {
+    return computeBrowserEngineOpenStates(ids);
   });
 
   // 停止正在运行的登录任务
@@ -1079,6 +1418,7 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     const list = normIds(ids);
     const { db } = await import('@main/db/DBServer');
 
+    await syncAndEnsureOrphanBrowsersRegistered(list, db);
     try {
       await taskManager.closeBrowsersByIds(list);
     } catch {
@@ -1091,6 +1431,9 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
           delete localOpenMap[id];
         }
       }
+    }
+    for (const id of list) {
+      delete localOpenMap[id];
     }
 
     const removed: number[] = [];
@@ -1192,11 +1535,12 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       targetProfiles: string[],
       needCopyExtData?: boolean,
     ) => {
-      return copyProfileExtensions(
+      await copyProfileExtensions(
         getProfilesRoot(),
         sanitizeForFolder(template_profile),
         targetProfiles.map(sanitizeForFolder),
       );
+      void IPC.send('profileExtensionsChange', targetProfiles);
     },
   );
 
@@ -1630,6 +1974,245 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     }
     console.log('[BookmarkWatch] Stopped all watchers');
     return true;
+  });
+
+  // 双开/多开独立副窗口（共享同一套数据库与 Muse 服务，避免端口与 SQLite 锁冲突）
+  IPC.on('openSecondaryWindow', async (payload?: { route?: string }) => {
+    try {
+      const res = await createSecondaryWindow({ route: payload?.route });
+      return { ok: true, ...res };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || String(e) };
+    }
+  });
+
+  IPC.on('startFbBanCheck', async (payload) => {
+    return startFbBanCheck(payload);
+  });
+
+  IPC.on('stopFbBanCheck', async () => {
+    return stopFbBanCheck();
+  });
+
+  IPC.on('getFbBanCheckProgress', async () => {
+    return getFbBanCheckProgress();
+  });
+  IPC.on('getFbBanCheckHistory', async () => getFbBanCheckHistory());
+  IPC.on('getMuseCloudLinkStatusMap', async () => getMuseCloudLinkStatusMap());
+  IPC.on('showFileInFinder', async (filePath) => {
+    const p = String(filePath || '').trim();
+    if (!p) return;
+    if (existsSync(p)) {
+      shell.showItemInFolder(p);
+    } else {
+      const dir = dirname(p);
+      if (existsSync(dir)) {
+        await shell.openPath(dir);
+      }
+    }
+  });
+  IPC.on('enableChromeDevModeByIDs', async (ids, opts) => enableChromeDevModeForAccounts(normIds(ids), opts));
+  IPC.on('pickUnpackedExtensionDir', async (defaultPath) => pickUnpackedExtensionDir(defaultPath));
+  IPC.on('batchInstallUnpackedExtensionByIDs', async (ids, opts) =>
+    batchInstallUnpackedExtensionForAccounts(normIds(ids), opts),
+  );
+  IPC.on('stopBatchInstallUnpackedExtension', async () => stopBatchInstallUnpackedExtension());
+  IPC.on('getBatchInstallExtensionProgress', async () => getBatchInstallExtensionProgress());
+  IPC.on('batchUpdateAccountPasswords', async (payload) => {
+    const rawUpdates = Array.isArray(payload?.updates) ? payload.updates : [];
+    const cleaned = rawUpdates
+      .map((u) => ({ id: Number(u?.id), password: String(u?.password ?? '') }))
+      .filter((u) => Number.isFinite(u.id) && u.password.length > 0);
+    if (!cleaned.length) {
+      throw new Error('没有需要更新的有效密码');
+    }
+    const { db } = await import('@main/db/DBServer');
+    const existingList = await db.Account.getAccountsByIds(cleaned.map((u) => u.id));
+    const byId = new Map(existingList.map((a) => [Number(a.id), a]));
+    const backupItems: PasswordBackupItem[] = [];
+    const toUpdate: Array<{ id: number; password: string }> = [];
+    for (const item of cleaned) {
+      const acc = byId.get(item.id);
+      if (!acc) continue;
+      backupItems.push({
+        accountId: item.id,
+        email: acc.email || '',
+        oldPassword: acc.password || '',
+        newPassword: item.password,
+      });
+      toUpdate.push({ id: item.id, password: item.password });
+    }
+    if (!toUpdate.length) {
+      throw new Error('未找到对应的账号记录');
+    }
+    // 关键保障：先落盘备份所有旧密码，再写入数据库
+    const batch = appendPasswordBackupBatch(backupItems, payload?.note);
+    await db.Account.updateAccountsInBulk(toUpdate);
+    return {
+      updatedCount: toUpdate.length,
+      batchId: batch.batchId,
+      backupFilePath: getPasswordBackupFilePath(),
+      batch,
+    };
+  });
+  IPC.on('listPasswordBackups', async () => listPasswordBackupBatches());
+  IPC.on('listGoogle2FABackups', async () => {
+    const backupFilePath = getGoogle2FABackupPath();
+    if (!existsSync(backupFilePath)) {
+      return { backupFilePath, records: [] };
+    }
+    const { db } = await import('@main/db/DBServer');
+    const allAccounts = await db.Account.getAllAccounts().catch(() => [] as Array<{ id: number; email?: string; twoFactorCode?: string }>);
+    const byId = new Map<number, { id: number; email?: string; twoFactorCode?: string }>();
+    const byEmail = new Map<string, { id: number; email?: string; twoFactorCode?: string }>();
+    for (const a of allAccounts) {
+      byId.set(Number(a.id), a);
+      byEmail.set(String(a.email || '').trim().toLowerCase(), a);
+    }
+    const norm = (s?: string) => String(s || '').replace(/[\s\u00A0-]+/g, '').toUpperCase();
+
+    const lines = readFileSync(backupFilePath, 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const records: Array<{
+      ts: string;
+      accountId?: number;
+      email: string;
+      oldSecret: string;
+      newSecret: string;
+      status: 'staged' | 'committed' | 'failed';
+      note?: string;
+      dbMatchesNew?: boolean;
+      dbMatchesOld?: boolean;
+    }> = [];
+    for (let i = lines.length - 1; i >= 0 && records.length < 200; i--) {
+      try {
+        const r = JSON.parse(lines[i]);
+        const acc =
+          (r.accountId != null ? byId.get(Number(r.accountId)) : undefined) ||
+          byEmail.get(String(r.email || '').trim().toLowerCase());
+        const curDb = norm(acc?.twoFactorCode);
+        const newS = norm(r.newSecret);
+        const oldS = norm(r.oldSecret);
+        records.push({
+          ts: String(r.ts || ''),
+          accountId: r.accountId != null ? Number(r.accountId) : undefined,
+          email: String(r.email || ''),
+          oldSecret: String(r.oldSecret || ''),
+          newSecret: String(r.newSecret || ''),
+          status: r.status === 'committed' ? 'committed' : r.status === 'failed' ? 'failed' : 'staged',
+          note: typeof r.note === 'string' ? r.note : undefined,
+          dbMatchesNew: Boolean(curDb && newS && curDb === newS),
+          dbMatchesOld: Boolean(curDb && oldS && curDb === oldS),
+        });
+      } catch {
+        // ignore malformed line
+      }
+    }
+    return { backupFilePath, records };
+  });
+  IPC.on('restorePasswordBackup', async (payload) => {
+    const batch = findPasswordBackupBatch(String(payload?.batchId || ''));
+    if (!batch) {
+      throw new Error('未找到对应的老密码备份记录');
+    }
+    const filterIds = Array.isArray(payload?.accountIds) && payload.accountIds.length > 0
+      ? new Set(payload.accountIds.map(Number))
+      : null;
+    const targets = filterIds
+      ? batch.items.filter((it) => filterIds.has(Number(it.accountId)))
+      : batch.items;
+    if (!targets.length) {
+      throw new Error('该备份中没有可恢复的账号');
+    }
+    const { db } = await import('@main/db/DBServer');
+    const existingList = await db.Account.getAccountsByIds(targets.map((t) => Number(t.accountId)));
+    const byId = new Map(existingList.map((a) => [Number(a.id), a]));
+    const preRestoreBackup: PasswordBackupItem[] = [];
+    const toUpdate: Array<{ id: number; password: string }> = [];
+    for (const t of targets) {
+      const acc = byId.get(Number(t.accountId));
+      if (!acc) continue;
+      preRestoreBackup.push({
+        accountId: Number(t.accountId),
+        email: acc.email || t.email,
+        oldPassword: acc.password || '',
+        newPassword: t.oldPassword,
+      });
+      toUpdate.push({ id: Number(t.accountId), password: t.oldPassword });
+    }
+    if (!toUpdate.length) {
+      throw new Error('备份中的账号在数据库中已不存在');
+    }
+    appendPasswordBackupBatch(
+      preRestoreBackup,
+      `回滚老密码（来自 ${new Date(batch.ts).toLocaleString('zh-CN')} 备份）`,
+    );
+    await db.Account.updateAccountsInBulk(toUpdate);
+    return { restoredCount: toUpdate.length };
+  });
+  IPC.on('batchUpdateAccount2FA', async (payload) => {
+    const rawUpdates = Array.isArray(payload?.updates) ? payload.updates : [];
+    const cleaned = rawUpdates
+      .map((u) => ({
+        id: Number(u?.id),
+        twoFactorCode: String(u?.twoFactorCode ?? '').replace(/[\s\u00A0-]+/g, '').toUpperCase(),
+      }))
+      .filter((u) => Number.isFinite(u.id));
+    if (!cleaned.length) {
+      throw new Error('没有需要更新的账号 2FA');
+    }
+    const { db } = await import('@main/db/DBServer');
+    const existingList = await db.Account.getAccountsByIds(cleaned.map((u) => u.id));
+    const byId = new Map(existingList.map((a) => [Number(a.id), a]));
+    const toUpdate: Array<{ id: number; twoFactorCode: string }> = [];
+    for (const item of cleaned) {
+      const acc = byId.get(item.id);
+      if (!acc) continue;
+      // 关键保障：先写入旧密钥与新密钥到 google-2fa-backup.jsonl，再更新数据库
+      append2FABackup({
+        ts: new Date().toISOString(),
+        accountId: item.id,
+        email: acc.email || '',
+        oldSecret: acc.twoFactorCode || '',
+        newSecret: item.twoFactorCode,
+        status: 'committed',
+        note: String(payload?.note || '手动修改 2FA'),
+      });
+      toUpdate.push({ id: item.id, twoFactorCode: item.twoFactorCode });
+    }
+    if (!toUpdate.length) {
+      throw new Error('未找到对应的账号记录');
+    }
+    await db.Account.updateAccountsInBulk(toUpdate);
+    return {
+      updatedCount: toUpdate.length,
+      backupFilePath: getGoogle2FABackupPath(),
+    };
+  });
+  IPC.on('restoreGoogle2FABackup', async (payload) => {
+    const secretToRestore = String(payload?.secretToRestore ?? '').replace(/[\s\u00A0-]+/g, '').toUpperCase();
+    const { db } = await import('@main/db/DBServer');
+    let acc = payload?.accountId != null ? await db.Account.getAccountById(Number(payload.accountId)).catch(() => null) : null;
+    if (!acc && payload?.email) {
+      const all = await db.Account.getAllAccounts();
+      acc = all.find((a) => String(a.email || '').trim().toLowerCase() === String(payload.email || '').trim().toLowerCase()) || null;
+    }
+    if (!acc) {
+      throw new Error('未在数据库中找到该账号');
+    }
+    append2FABackup({
+      ts: new Date().toISOString(),
+      accountId: Number(acc.id),
+      email: acc.email || '',
+      oldSecret: acc.twoFactorCode || '',
+      newSecret: secretToRestore,
+      status: 'committed',
+      note: String(payload?.note || '回滚恢复旧 2FA 密钥'),
+    });
+    await db.Account.updateAccount(Number(acc.id), { twoFactorCode: secretToRestore });
+    return { restored: true };
   });
 }
 

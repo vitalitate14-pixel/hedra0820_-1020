@@ -4,6 +4,7 @@ import { IPC } from '@mainIpc';
 import { EVDCheckUpdate } from 'electron-version-deployer-cli/dist/main';
 import { renderLog } from '@main/helpers/LogsHelper';
 import { exportFiles } from '@main/helpers/archiveFilesHelper';
+import { createSecondaryWindow } from '@main/mainWindow';
 
 export function getMenu(): Array<MenuItemConstructorOptions | MenuItem> {
   return [
@@ -63,10 +64,20 @@ export function getMenu(): Array<MenuItemConstructorOptions | MenuItem> {
       label: '快捷操作',
       submenu: [
         {
+          label: '🪟 新建副窗口（双开独立视图）',
+          accelerator: 'Shift+CmdOrCtrl+N',
+          click: function () {
+            createSecondaryWindow().catch((e) => console.error('[Menu] createSecondaryWindow error:', e));
+          },
+        },
+        {
+          type: 'separator',
+        },
+        {
           label: '打开控制台',
           accelerator: 'CmdOrCtrl+M',
           click: function (item: any, focusedWindow: any) {
-            focusedWindow.toggleDevTools();
+            focusedWindow?.toggleDevTools();
           },
         },
         {
@@ -116,6 +127,15 @@ export function getMenu(): Array<MenuItemConstructorOptions | MenuItem> {
       label: '窗口',
       role: 'window',
       submenu: [
+        {
+          label: '🪟 新建副窗口（双开独立视图）',
+          click: function () {
+            createSecondaryWindow().catch((e) => console.error('[Menu] createSecondaryWindow error:', e));
+          },
+        },
+        {
+          type: 'separator',
+        },
         {
           label: '最小化(minimize)',
           accelerator: 'CmdOrCtrl+M',

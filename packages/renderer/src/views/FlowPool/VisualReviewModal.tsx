@@ -2,6 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Input, Modal, Space, Tag, Tooltip, message } from 'antd';
 import { IPC } from '@renderer/IPC';
 import type { FlowRow } from '../../../../main/src/flowPool/types';
+import {
+  getRowPromptVersions,
+  resolveVideoPromptRecord,
+} from '../../../../main/src/flowPool/promptVersions';
+import {
+  PromptVersionBar,
+  PromptVersionComparePanel,
+  getVersionBadgeColor,
+} from './PromptVersionBar';
 import { mediaUrl } from './VideoPreview';
 import {
   SPOKEN_SCRIPT_EVENT,
@@ -353,6 +362,53 @@ function formatShortDateTime(ms: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+let activeHoverVideoEl: HTMLVideoElement | null = null;
+
+/** 统一启动悬停预览播放：先释放上一个悬停视频的音频流，且仅在 NotAllowedError 时静音兜底 */
+function startHoverVideoPlayback(v: HTMLVideoElement, hoverRate: number, hoverAudio: boolean) {
+  if (activeHoverVideoEl && activeHoverVideoEl !== v) {
+    activeHoverVideoEl.muted = true;
+    activeHoverVideoEl.pause();
+  }
+  activeHoverVideoEl = v;
+  v.loop = true;
+  if (v.currentTime >= 0.15) {
+    try {
+      v.currentTime = 0;
+    } catch {}
+  }
+  v.playbackRate = hoverRate || 2;
+  v.preservesPitch = true;
+  v.muted = !hoverAudio;
+  v.play()
+    .then(() => {
+      if (activeHoverVideoEl === v) {
+        v.muted = !hoverAudio;
+      }
+    })
+    .catch((err: any) => {
+      if (activeHoverVideoEl !== v) return;
+      if (err?.name === 'NotAllowedError') {
+        v.muted = true;
+        v.play().catch(() => {});
+      }
+    });
+}
+
+/** 统一停止悬停预览播放：立即静音切断音频流再暂停复位 */
+function stopHoverVideoPlayback(v: HTMLVideoElement, resetFrame = true) {
+  if (activeHoverVideoEl === v) {
+    activeHoverVideoEl = null;
+  }
+  v.muted = true;
+  v.pause();
+  if (resetFrame && v.readyState >= 1) {
+    try {
+      v.currentTime = 0.05;
+    } catch {}
+  }
+}
+
 /**
  * 1:1 复刻 VideoKit 的 visualReviewCard 组件：
  * - IntersectionObserver 可视区懒加载（滑出可视区自动释放解码器，保证上百个视频秒出画面不黑屏）
@@ -377,6 +433,8 @@ const VKVideoCard = React.memo(function VKVideoCard({
   prePasteBadgeText,
   isTrulyDoneInCurrentRow,
   prePasteTooltip,
+  promptVersion,
+  showPromptVersionBadge,
   onActivate,
   onSetStatus,
   onOpenPreview,
@@ -399,6 +457,8 @@ const VKVideoCard = React.memo(function VKVideoCard({
   prePasteBadgeText?: string;
   isTrulyDoneInCurrentRow?: boolean;
   prePasteTooltip?: string;
+  promptVersion?: number;
+  showPromptVersionBadge?: boolean;
   onActivate: (filePath: string) => void;
   onSetStatus: (filePath: string, next?: ReviewStatus) => void;
   onOpenPreview: (file: ScannedVideoFile) => void;
@@ -461,17 +521,7 @@ const VKVideoCard = React.memo(function VKVideoCard({
     setIsCardHovering(true);
     const v = videoRef.current;
     if (!v) return;
-    v.loop = true;
-    try {
-      v.currentTime = 0;
-    } catch {}
-    v.playbackRate = hoverRate || 2;
-    v.preservesPitch = true;
-    v.muted = !hoverAudio;
-    v.play().catch(() => {
-      v.muted = true;
-      v.play().catch(() => {});
-    });
+    startHoverVideoPlayback(v, hoverRate, hoverAudio);
   };
 
   const handleVideoMouseLeave = () => {
@@ -479,14 +529,12 @@ const VKVideoCard = React.memo(function VKVideoCard({
     const v = videoRef.current;
     if (!v) return;
     if (groupPlaying) {
+      if (activeHoverVideoEl === v) activeHoverVideoEl = null;
       v.muted = true;
       v.playbackRate = 4;
       v.play().catch(() => {});
     } else {
-      v.pause();
-      try {
-        v.currentTime = 0.05;
-      } catch {}
+      stopHoverVideoPlayback(v);
       setProgress(0);
     }
   };
@@ -542,6 +590,26 @@ const VKVideoCard = React.memo(function VKVideoCard({
           maxWidth: 'calc(100% - 12px)',
         }}
       >
+        {showPromptVersionBadge && promptVersion ? (
+          <span
+            title={`此视频使用的描述词版本：V${promptVersion}${finalPrompt ? `\n${finalPrompt}` : ''}`}
+            style={{
+              padding: '2px 7px',
+              borderRadius: 4,
+              background: getVersionBadgeColor(promptVersion),
+              color: '#ffffff',
+              fontSize: 11,
+              fontWeight: 800,
+              boxShadow: '0 2px 6px rgba(0, 0, 0, 0.45)',
+              border: '1px solid rgba(255, 255, 255, 0.32)',
+              pointerEvents: 'auto',
+              cursor: 'help',
+              alignSelf: 'flex-start',
+            }}
+          >
+            🧬 V{promptVersion}
+          </span>
+        ) : null}
         {isPrePasteOldVideo && (
           <span
             title={prePasteTooltip}
@@ -645,7 +713,7 @@ const VKVideoCard = React.memo(function VKVideoCard({
           key={src}
           ref={videoRef}
           src={src}
-          preload="metadata"
+          preload="auto"
           muted
           playsInline
           onMouseEnter={handleVideoMouseEnter}
@@ -813,7 +881,7 @@ const VKVideoCard = React.memo(function VKVideoCard({
                   verticalAlign: 'baseline',
                 }}
               >
-                最终描述词
+                {showPromptVersionBadge && promptVersion ? `V${promptVersion} 描述词` : '最终描述词'}
               </span>
               {finalPrompt || '（无关联描述词）'}
             </div>
@@ -1050,7 +1118,7 @@ const InPlaceProblemCard = React.memo(function InPlaceProblemCard({
           <video
             key={`${rejectedPath}_${row?.updatedAt || 0}`}
             src={mediaUrl(rejectedPath, row?.updatedAt)}
-            preload="metadata"
+            preload="auto"
             loop
             playsInline
             muted={!hoverAudio}
@@ -1063,24 +1131,10 @@ const InPlaceProblemCard = React.memo(function InPlaceProblemCard({
               }
             }}
             onMouseEnter={(e) => {
-              const v = e.currentTarget;
-              try {
-                v.currentTime = 0;
-              } catch {}
-              v.playbackRate = hoverRate || 2;
-              v.preservesPitch = true;
-              v.muted = !hoverAudio;
-              v.play().catch(() => {
-                v.muted = true;
-                v.play().catch(() => {});
-              });
+              startHoverVideoPlayback(e.currentTarget, hoverRate, hoverAudio);
             }}
             onMouseLeave={(e) => {
-              const v = e.currentTarget;
-              v.pause();
-              try {
-                v.currentTime = 0.05;
-              } catch {}
+              stopHoverVideoPlayback(e.currentTarget);
             }}
             style={{
               display: 'block',
@@ -1263,7 +1317,10 @@ const InPlaceProblemCard = React.memo(function InPlaceProblemCard({
                   color: '#ddd6fe',
                 }}
               >
-                最终描述词
+                {(() => {
+                  const { versions, activeVersion } = getRowPromptVersions(row);
+                  return versions.length >= 2 || activeVersion > 1 ? `V${activeVersion} 描述词` : '最终描述词';
+                })()}
               </span>
               {finalPrompt || '（无关联描述词）'}
             </div>
@@ -1767,7 +1824,11 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     imagePath?: string;
     groupName: string;
     isSplitNew?: boolean;
+    keepOldVideo?: boolean;
+    targetVersion?: number;
   } | null>(null);
+  // 审核界面按片段展开「多版本描述词对照」面板
+  const [expandedVersionCompareKeys, setExpandedVersionCompareKeys] = useState<Record<string, boolean>>({});
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1801,26 +1862,41 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     }
   }, [open, customDir, outputDir, onlyCurrentTasks, loadReviewData]);
 
-  // 当后台有片段重新生成完成时，自动刷新审核目录文件列表，实时显示新视频与「🔁 已重新生成」标记
-  const rowsDoneSignature = useMemo(
-    () =>
-      rows
-        .filter((r) => r.status === 'done' || r.status === 'generated')
-        .map((r) => `${r.id}:${r.outputPath || ''}:${r.regenCount || 0}:${r.updatedAt || 0}`)
-        .join('|'),
-    [rows],
-  );
-  const prevDoneSigRef = useRef<string>('');
+  // 当后台有片段新生成完成或重生成出新版本时，才自动刷新审核目录文件列表，实时显示新视频与「🔁 已重新生成」标记；
+  // 单纯将已有片段标记为待生成/重新生成（done -> pending）或取消标记（版本未变）不触发全量磁盘扫描
+  const doneVersionMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      if (r.status === 'done' || r.status === 'generated') {
+        map.set(r.id, `${r.outputPath || ''}:${r.regenCount || 0}`);
+      }
+    }
+    return map;
+  }, [rows]);
+  const seenDoneVersionRef = useRef<Map<string, string>>(new Map());
+  const hasInitDoneVersionRef = useRef(false);
   useEffect(() => {
     if (!open) {
-      prevDoneSigRef.current = rowsDoneSignature;
+      seenDoneVersionRef.current = new Map(doneVersionMap);
+      hasInitDoneVersionRef.current = false;
       return;
     }
-    if (prevDoneSigRef.current && prevDoneSigRef.current !== rowsDoneSignature) {
+    if (!hasInitDoneVersionRef.current) {
+      seenDoneVersionRef.current = new Map(doneVersionMap);
+      hasInitDoneVersionRef.current = true;
+      return;
+    }
+    let hasNewOrUpdatedDone = false;
+    for (const [id, sig] of doneVersionMap.entries()) {
+      if (seenDoneVersionRef.current.get(id) !== sig) {
+        hasNewOrUpdatedDone = true;
+        seenDoneVersionRef.current.set(id, sig);
+      }
+    }
+    if (hasNewOrUpdatedDone) {
       loadReviewData(customDir || outputDir, onlyCurrentTasks);
     }
-    prevDoneSigRef.current = rowsDoneSignature;
-  }, [open, rowsDoneSignature, customDir, outputDir, onlyCurrentTasks, loadReviewData]);
+  }, [open, doneVersionMap, customDir, outputDir, onlyCurrentTasks, loadReviewData]);
 
   const [scriptStoreVer, setScriptStoreVer] = useState(0);
   useEffect(() => {
@@ -1842,6 +1918,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
       if (!curRoot) return;
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
         IPC.send('flowPoolVisualReviewSave', {
           rootDir: curRoot,
           batchName: curBatch,
@@ -1851,6 +1928,18 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     },
     [rootDir, batchName],
   );
+
+  // 仅当存在未落盘的防抖保存任务时才立即同步保存，避免每次点标记/重生成都阻塞等待全量保存与广播
+  const flushPendingStatusesSave = useCallback(async () => {
+    if (!saveTimerRef.current || !rootDir) return;
+    clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    await IPC.send('flowPoolVisualReviewSave', {
+      rootDir,
+      batchName,
+      statuses,
+    }).catch(() => {});
+  }, [rootDir, batchName, statuses]);
 
   const handleCardContextMenu = useCallback((e: React.MouseEvent, file: ScannedVideoFile) => {
     setContextMenu({ x: e.clientX, y: e.clientY, file });
@@ -1928,6 +2017,11 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         (file.segmentKey ? rowIndex.bySeg.get(file.segmentKey) : undefined) ||
         fallbackRow;
       const info = resolveRowInfoFromRow(matched);
+      const videoPromptRec = resolveVideoPromptRecord(matched, file.path);
+      const { versions } = getRowPromptVersions(matched);
+      const showPromptVersionBadge = Boolean(
+        videoPromptRec && (versions.length >= 2 || videoPromptRec.version > 1),
+      );
       const st = statuses[file.path];
       const crossBatch = isCrossBatchVideoFile(file, rootDir);
       const isPrePasteOldVideo = isSuspectOldOrCrossBatchFile(file, matched, st, rootDir);
@@ -1942,6 +2036,9 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         : undefined;
       return {
         ...info,
+        finalPrompt: videoPromptRec?.prompt || info.finalPrompt,
+        promptVersion: videoPromptRec?.version,
+        showPromptVersionBadge,
         matchedRow: matched,
         isPrePasteOldVideo,
         prePasteBadgeText,
@@ -2675,13 +2772,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
   const handleDirectRegenerateRow = useCallback(
     async (targetRow: FlowRow) => {
       try {
-        if (rootDir) {
-          await IPC.send('flowPoolVisualReviewSave', {
-            rootDir,
-            batchName,
-            statuses,
-          }).catch(() => {});
-        }
+        await flushPendingStatusesSave();
         await IPC.send('flowPoolStartSelected', [targetRow.id], 'regenerate');
         onSelectAndFocusRows([targetRow.id]);
         message.success(`🚀 已直接开始重新生成：${targetRow.groupName}（可继续审核其他片段）`);
@@ -2689,7 +2780,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         message.error(e?.message || String(e));
       }
     },
-    [rootDir, batchName, statuses, onSelectAndFocusRows],
+    [flushPendingStatusesSave, onSelectAndFocusRows],
   );
 
   // 单段一键切换「标记为待生成 / 取消待生成」（只标记不立即启动浏览器，方便先把所有要重跑的片段标出来）
@@ -2700,13 +2791,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
           await IPC.send('flowPoolCancelRegenerate', [targetRow.id]);
           message.info(`↺ 已取消「${targetRow.groupName}」的待生成标记`);
         } else {
-          if (rootDir) {
-            await IPC.send('flowPoolVisualReviewSave', {
-              rootDir,
-              batchName,
-              statuses,
-            }).catch(() => {});
-          }
+          await flushPendingStatusesSave();
           await IPC.send('flowPoolResetRows', [targetRow.id], false);
           onSelectAndFocusRows([targetRow.id]);
           message.success(`⏳ 已将「${targetRow.groupName}」标记为「待生成 / 待重新生成」`);
@@ -2715,19 +2800,51 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         message.error(e?.message || String(e));
       }
     },
-    [rootDir, batchName, statuses, onSelectAndFocusRows],
+    [flushPendingStatusesSave, onSelectAndFocusRows],
   );
 
-  const handleEditRowFromCard = useCallback((r: FlowRow) => {
+  const handleEditRowFromCard = useCallback((r: FlowRow, presetPrompt?: string, targetVersion?: number) => {
+    const hasExisting = Boolean(
+      r.outputPath || (r.outputPaths && r.outputPaths.length > 0) || r.rejectedOutputPath || r.replaceOld === false,
+    );
+    const { activeVersion } = getRowPromptVersions(r);
     setEditingRow({
       row: r,
-      prompt: r.prompt || '',
+      prompt: presetPrompt !== undefined ? presetPrompt : r.prompt || '',
       imageName: r.imageName || '',
       imagePath: r.imagePath,
       groupName: r.groupName || '',
       isSplitNew: false,
+      keepOldVideo: hasExisting,
+      targetVersion: targetVersion ?? activeVersion,
     });
   }, []);
+
+  const handleSwitchPromptVersion = useCallback(
+    async (targetRow: FlowRow, version: number, mode: 'use' | 'regen') => {
+      try {
+        if (mode === 'regen') {
+          await flushPendingStatusesSave();
+        }
+        await IPC.send('flowPoolSwitchPromptVersion', {
+          rowId: targetRow.id,
+          version,
+          markRegen: mode === 'regen',
+          autoStart: mode === 'regen',
+          keepOldVideo: mode === 'regen' ? true : undefined,
+        });
+        if (mode === 'regen') {
+          onSelectAndFocusRows([targetRow.id]);
+          message.success(`🚀 已切换至 V${version} 描述词并保留旧片开始重新生成：${targetRow.groupName}`);
+        } else {
+          message.success(`🧬 已将「${targetRow.groupName}」当前生效描述词切回 V${version}`);
+        }
+      } catch (e: any) {
+        message.error(e?.message || String(e));
+      }
+    },
+    [flushPendingStatusesSave, onSelectAndFocusRows],
+  );
 
   const handleRescueRejectedFromCard = useCallback(
     async (r: FlowRow) => {
@@ -4556,20 +4673,11 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                         </button>
                                       </Tooltip>
                                       <Tooltip
-                                        title={`关联图片：${row.imageName || '未填'}\n生成命名：${row.groupName}\n描述词：${(row.prompt || '').slice(0, 140)}…\n点击可直接修改描述词并重跑`}
+                                        title={`关联图片：${row.imageName || '未填'}\n生成命名：${row.groupName}\n描述词：${(row.prompt || '').slice(0, 140)}…\n点击可直接修改描述词并重跑（自动保留 V1/V2/V3 历史版本）`}
                                       >
                                         <button
                                           type="button"
-                                          onClick={() =>
-                                            setEditingRow({
-                                              row,
-                                              prompt: row.prompt || '',
-                                              imageName: row.imageName || '',
-                                              imagePath: row.imagePath,
-                                              groupName: row.groupName || '',
-                                              isSplitNew: false,
-                                            })
-                                          }
+                                          onClick={() => handleEditRowFromCard(row)}
                                           style={{
                                             padding: '2px 8px',
                                             fontSize: 11,
@@ -4583,6 +4691,38 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                           ✏️ 改词重跑
                                         </button>
                                       </Tooltip>
+                                      {(() => {
+                                        const { versions } = getRowPromptVersions(row);
+                                        if (versions.length < 2) return null;
+                                        const isExpanded = Boolean(expandedVersionCompareKeys[group.rawKey]);
+                                        return (
+                                          <Tooltip title="展开/收起 V1/V2/V3 各版描述词对照（可一键切回某版或用某版重跑）">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setExpandedVersionCompareKeys((prev) => ({
+                                                  ...prev,
+                                                  [group.rawKey]: !prev[group.rawKey],
+                                                }))
+                                              }
+                                              style={{
+                                                padding: '2px 8px',
+                                                fontSize: 11,
+                                                fontWeight: 700,
+                                                background: isExpanded
+                                                  ? 'rgba(124, 58, 237, 0.35)'
+                                                  : 'rgba(139, 92, 246, 0.16)',
+                                                border: '1px solid rgba(167, 139, 250, 0.5)',
+                                                borderRadius: 4,
+                                                color: '#e9d5ff',
+                                                cursor: 'pointer',
+                                              }}
+                                            >
+                                              🧬 对比版本 ({versions.length}版)
+                                            </button>
+                                          </Tooltip>
+                                        );
+                                      })()}
                                       <Tooltip title="将当前片段拆分为两个片段：自动生成「原名字(2)」新任务，可更换图片（自动同步图片名字）并修改描述词">
                                         <button
                                           type="button"
@@ -4678,6 +4818,19 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                     )}
                                 </div>
                               </div>
+
+                              {row && expandedVersionCompareKeys[group.rawKey] && (
+                                <PromptVersionComparePanel
+                                  row={row}
+                                  busy={rowRegeneratingNow}
+                                  onSwitchVersion={(ver, mode) =>
+                                    handleSwitchPromptVersion(row, ver, mode)
+                                  }
+                                  onEditFromVersion={(entry) =>
+                                    handleEditRowFromCard(row, entry.prompt, entry.version)
+                                  }
+                                />
+                              )}
 
                               {/* 组内候选视频卡片列表（无论「按文件名分组」还是「按文件夹分组」，缺失与已移入不合格的片段均以同尺寸 9:16 占位卡片在原序号位置展示） */}
                               {isMissingClipGroup ? (
@@ -4918,6 +5071,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                                   cardInfo.isTrulyDoneInCurrentRow
                                                 }
                                                 prePasteTooltip={cardInfo.prePasteTooltip}
+                                                promptVersion={cardInfo.promptVersion}
+                                                showPromptVersionBadge={cardInfo.showPromptVersionBadge}
                                                 onActivate={setActivePath}
                                                 onSetStatus={handleSetFileStatus}
                                                 onOpenPreview={setPreviewFile}
@@ -4963,6 +5118,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                         prePasteBadgeText={cardInfo.prePasteBadgeText}
                                         isTrulyDoneInCurrentRow={cardInfo.isTrulyDoneInCurrentRow}
                                         prePasteTooltip={cardInfo.prePasteTooltip}
+                                        promptVersion={cardInfo.promptVersion}
+                                        showPromptVersionBadge={cardInfo.showPromptVersionBadge}
                                         onActivate={setActivePath}
                                         onSetStatus={handleSetFileStatus}
                                         onOpenPreview={setPreviewFile}
@@ -6024,14 +6181,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
               playsInline
               muted={!hoverAudio}
               onLoadedMetadata={(e) => {
-                const v = e.currentTarget;
-                v.playbackRate = hoverRate || 2;
-                v.preservesPitch = true;
-                v.muted = !hoverAudio;
-                v.play().catch(() => {
-                  v.muted = true;
-                  v.play().catch(() => {});
-                });
+                startHoverVideoPlayback(e.currentTarget, hoverRate, hoverAudio);
               }}
               style={{
                 display: 'block',
@@ -6123,6 +6273,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                       prompt: editingRow.prompt,
                       markRegen: !editingRow.isSplitNew,
                       autoStart: false,
+                      keepOldVideo: editingRow.isSplitNew ? undefined : editingRow.keepOldVideo,
+                      targetVersion: editingRow.targetVersion,
                     });
                     message.success(
                       editingRow.isSplitNew
@@ -6152,6 +6304,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                       prompt: editingRow.prompt,
                       markRegen: true,
                       autoStart: true,
+                      keepOldVideo: editingRow.isSplitNew ? undefined : editingRow.keepOldVideo,
+                      targetVersion: editingRow.targetVersion,
                     });
                     onSelectAndFocusRows([editingRow.row.id]);
                     message.success(
@@ -6210,6 +6364,27 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                 onChange={(e) => setEditingRow({ ...editingRow, groupName: e.target.value })}
               />
             </div>
+            <PromptVersionBar
+              row={editingRow.row}
+              currentInputPrompt={editingRow.prompt}
+              onSelectVersion={(entry) =>
+                setEditingRow({
+                  ...editingRow,
+                  prompt: entry.prompt,
+                  targetVersion: entry.version,
+                })
+              }
+              keepOldVideo={Boolean(editingRow.keepOldVideo)}
+              onChangeKeepOldVideo={(checked) =>
+                setEditingRow({ ...editingRow, keepOldVideo: checked })
+              }
+              hasExistingVideo={Boolean(
+                editingRow.row.outputPath ||
+                  (editingRow.row.outputPaths && editingRow.row.outputPaths.length > 0) ||
+                  editingRow.row.rejectedOutputPath,
+              )}
+              isSplitNew={editingRow.isSplitNew}
+            />
             <div>
               <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>
                 最终描述词（第 4 列 · 视频生成实际使用）：

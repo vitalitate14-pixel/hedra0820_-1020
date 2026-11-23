@@ -1,9 +1,12 @@
 import { IPCMain } from '@main/IPC/IPCMain';
 import { MainMessage, RenderMessage } from '@main/IPC/messageType';
 import { SystemHandler } from './SystemHandler';
+import { MusePoolHandler } from './MusePoolHandler';
 
 export function InitIPCHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   SystemHandler(IPC);
+  // 界面启动前同步注册 Muse / Firefox 接口，避免异步加载期间出现未知消息。
+  MusePoolHandler(IPC);
   // Keep core IPCs available even if optional feature modules fail to load.
   import('./BatchReplicationHandler')
     .then((mod) => {
@@ -19,13 +22,5 @@ export function InitIPCHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     })
     .catch((error: any) => {
       console.error('[IPC] Failed to load FlowPoolHandler:', error?.message || error);
-    });
-  // Muse 群控：独立模块，加载失败不影响其他功能
-  import('./MusePoolHandler')
-    .then((mod) => {
-      mod.MusePoolHandler?.(IPC);
-    })
-    .catch((error: any) => {
-      console.error('[IPC] Failed to load MusePoolHandler:', error?.message || error);
     });
 }

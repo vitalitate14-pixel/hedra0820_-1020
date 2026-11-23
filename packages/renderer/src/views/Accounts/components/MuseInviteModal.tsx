@@ -56,14 +56,18 @@ export interface MuseAutoCloseConfig {
   signup: boolean;
   redeem: boolean;
   connect: boolean;
+  disconnect: boolean;
   collect: boolean;
+  privacy: boolean;
 }
 
 export const MUSE_AUTO_CLOSE_STORAGE_KEYS: Record<keyof MuseAutoCloseConfig, string> = {
   signup: '__MUSE_SIGNUP_AUTO_CLOSE__',
   redeem: '__MUSE_REDEEM_AUTO_CLOSE_V2__',
   connect: '__MUSE_CONNECT_AUTO_CLOSE__',
+  disconnect: '__MUSE_DISCONNECT_AUTO_CLOSE__',
   collect: '__MUSE_COLLECT_AUTO_CLOSE__',
+  privacy: '__MUSE_PRIVACY_AUTO_CLOSE__',
 };
 
 export function readMuseAutoCloseConfig(): MuseAutoCloseConfig {
@@ -81,7 +85,9 @@ export function readMuseAutoCloseConfig(): MuseAutoCloseConfig {
     signup: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.signup, false),
     redeem: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.redeem, false),
     connect: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.connect, false),
+    disconnect: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.disconnect, true),
     collect: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.collect, true),
+    privacy: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.privacy, true),
   };
 }
 
@@ -586,6 +592,13 @@ export const MuseInviteModal: React.FC<MuseInviteModalProps> = ({
   const handleCopyPureCodes = () => {
     const text = collectedList.map((item) => item.code).join('\n');
     void copyTextToClipboard(text, `已复制 ${collectedList.length} 个纯邀约码`);
+  };
+
+  const handleCopySelectedCodes = () => {
+    const codes = filteredAvailableCodes
+      .filter((item) => selectedKeySet.has(normalizeCodeKey(item.code)))
+      .map((item) => item.code);
+    void copyTextToClipboard(codes.join('\n'), `已复制 ${codes.length} 个选中的邀请码`);
   };
 
   const handleCopyWithEmail = () => {
@@ -1200,6 +1213,15 @@ export const MuseInviteModal: React.FC<MuseInviteModalProps> = ({
                             onClick={handleClearSelectedCodes}
                           >
                             清空
+                          </Button>
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ padding: '0 2px' }}
+                            disabled={activeCheckedCount === 0}
+                            onClick={handleCopySelectedCodes}
+                          >
+                            复制选中
                           </Button>
                         </Space>
                       )}

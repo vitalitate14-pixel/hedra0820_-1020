@@ -5,6 +5,8 @@ import {
 } from 'antd';
 import { ImageThumb, VideoThumb, mediaUrl } from './VideoPreview';
 import { VisualReviewModal } from './VisualReviewModal';
+import { PromptVersionBar, getVersionBadgeColor } from './PromptVersionBar';
+import { getRowPromptVersions } from '../../../../main/src/flowPool/promptVersions';
 import { IPC } from '@renderer/IPC';
 import { useMiniSwitcher } from '@renderer/hooks/useMiniSwitcher';
 import { stripOrdTags, getOrderFromMeta } from '@renderer/utils/tags';
@@ -274,13 +276,21 @@ function isSameFlowRow(a: FlowRow, b: FlowRow): boolean {
     a.flippedPath === b.flippedPath &&
     a.uploadName === b.uploadName &&
     a.imageName === b.imageName &&
+    a.endImageName === b.endImageName &&
+    a.endImagePath === b.endImagePath &&
+    a.endFlippedPath === b.endFlippedPath &&
+    a.endUploadName === b.endUploadName &&
+    a.mode === b.mode &&
     a.groupName === b.groupName &&
     a.prompt === b.prompt &&
     a.spokenScript === b.spokenScript &&
     a.forceRegenerate === b.forceRegenerate &&
     a.pendingRegenAfterRun === b.pendingRegenAfterRun &&
     a.replaceOld === b.replaceOld &&
-    a.regenCount === b.regenCount
+    a.regenCount === b.regenCount &&
+    a.activePromptVersion === b.activePromptVersion &&
+    a.promptVersions === b.promptVersions &&
+    a.videoPromptVersions === b.videoPromptVersions
   );
 }
 
@@ -509,7 +519,6 @@ export default function FlowPool() {
   const [rowGroupMode, setRowGroupMode] = useState<'group' | 'flat'>(() => (localStorage.getItem('flowPool_rowGroupMode') === 'flat' ? 'flat' : 'group'));
   const [activeRowGroup, setActiveRowGroup] = useState<string>('');
   const [rowGroupSearch, setRowGroupSearch] = useState('');
-  const [vkBatchGroups, setVkBatchGroups] = useState<string[]>([]);
   const [vkBatches, setVkBatches] = useState<Array<{ path: string; name: string; groups: string[] }>>([]);
   const [showAllHistoricalVkBatches, setShowAllHistoricalVkBatches] = useState<boolean>(false);
   const [expandedVkBatchPaths, setExpandedVkBatchPaths] = useState<Record<string, boolean>>({});
@@ -517,7 +526,6 @@ export default function FlowPool() {
   const refreshVkBatches = useCallback(() => {
     IPC.send('flowPoolGetVkBatches').then((batches) => {
       setVkBatches(batches);
-      setVkBatchGroups([...new Set(batches.flatMap((batch) => batch.groups))]);
     }).catch(() => {});
   }, []);
   const [rowGroupStatus, setRowGroupStatus] = useState<
@@ -548,6 +556,7 @@ export default function FlowPool() {
   const [pasteScriptFilter, setPasteScriptFilter] = useState<'all' | 'script_changed' | 'script_same' | 'unmatched'>('all');
   const [pasteSuiteFilter, setPasteSuiteFilter] = useState<string>('');
   const [onlyMarkScriptChanged, setOnlyMarkScriptChanged] = useState<boolean>(false);
+  const [keepOldOnPaste, setKeepOldOnPaste] = useState<boolean>(true);
   const [visualReviewOpen, setVisualReviewOpen] = useState<boolean>(false);
   const [detectedReviewDir, setDetectedReviewDir] = useState('');
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
@@ -727,10 +736,26 @@ export default function FlowPool() {
       message.warning('剪贴板里没有识别到表格数据，请在 AI 创作工具包的「图＋词交付表格」里复制后再粘贴');
       return;
     }
+    // 若仅复制了单列描述词且行数与当前任务表完全一致，按行序自动绑定图片名与片段名以便直接版本对比
+    const isSinglePromptColumn =
+      parsed.rows.every((r) => !r.imageName && !r.groupName && Boolean(r.prompt)) &&
+      rows.length > 0 &&
+      parsed.rows.length === rows.length;
+    const normalizedParsed = isSinglePromptColumn
+      ? {
+          format: `${parsed.format}（已按行序自动对应当前 ${rows.length} 条任务）`,
+          rows: parsed.rows.map((r, idx) => ({
+            ...r,
+            imageName: rows[idx].imageName,
+            groupName: rows[idx].groupName,
+          })),
+        }
+      : parsed;
     setPasteScriptFilter('all');
     setPasteSuiteFilter('');
     setOnlyMarkScriptChanged(false);
-    setPastePreview(parsed);
+    setKeepOldOnPaste(true);
+    setPastePreview(normalizedParsed);
   };
 
   const pasteFromClipboard = async () => {
@@ -753,11 +778,54 @@ export default function FlowPool() {
     setPastePreview(null);
     const ipcRows = pRows.map((r) => ({
       imageName: r.imageName,
+      ...(r.endImageName ? { endImageName: r.endImageName } : {}),
       groupName: r.groupName,
       prompt: r.prompt,
       ...(r.spokenScript ? { spokenScript: r.spokenScript } : {}),
     }));
-    await run(() => IPC.send('flowPoolSetRows', ipcRows, mode), (r) => `已导入 ${r.added} 行（共 ${r.total} 行）`);
+    const replaceOpts =
+      mode === 'replace' && rows.length > 0
+        ? {
+            keepOldVideo: keepOldOnPaste,
+            preserveSpokenScript: keepOldOnPaste,
+            promptNote: '整批替换新版',
+          }
+        : undefined;
+    await run(
+      () => IPC.send('flowPoolSetRows', ipcRows, mode, replaceOpts),
+      (r) =>
+        replaceOpts && pasteMatchAnalysis.promptChangedCount > 0
+          ? `🧬 已导入新版描述词（共 ${r.total} 行 · ${keepOldOnPaste ? '已保留历史版本与旧片对比' : '将覆盖旧视频'}）`
+          : `已导入 ${r.added} 行（共 ${r.total} 行）`,
+    );
+  };
+
+  const confirmBatchReplacePromptVersion = async (autoStart: boolean) => {
+    if (!pastePreview) return;
+    const pRows = pastePreview.rows;
+    savePastedSpokenScripts(state?.rows || [], pRows, state?.activeTaskTabId, 'problem');
+    setPastePreview(null);
+    await run(
+      async () => {
+        const res = await IPC.send('flowPoolMarkProblemRows', pRows, {
+          appendUnmatched: false,
+          autoStart,
+          keepOldVideo: keepOldOnPaste,
+          onlyChangedPrompts: true,
+          preserveSpokenScript: true,
+          promptNote: '整批换词版本',
+        });
+        const targetIds = [...(res?.matchedIds || []), ...(res?.addedIds || [])];
+        if (targetIds.length > 0) {
+          setSelectedRowKeys(targetIds);
+        }
+        return res;
+      },
+      (r) =>
+        autoStart
+          ? `🚀 已将 ${r.matchedCount} 条更新为新版描述词（保留历史版本${keepOldOnPaste ? '与旧版视频对比' : ''}）并开始重新生成`
+          : `🧬 已将 ${r.matchedCount} 条更新为新版描述词并标为「待重新生成」（保留历史版本${keepOldOnPaste ? '与旧版视频对比' : ''}）`,
+    );
   };
 
   const confirmMarkProblemRows = async (
@@ -771,7 +839,12 @@ export default function FlowPool() {
     setPastePreview(null);
     await run(
       async () => {
-        const res = await IPC.send('flowPoolMarkProblemRows', pRows, { appendUnmatched, autoStart });
+        const res = await IPC.send('flowPoolMarkProblemRows', pRows, {
+          appendUnmatched,
+          autoStart,
+          keepOldVideo: keepOldOnPaste,
+          preserveSpokenScript: keepOldOnPaste,
+        });
         const targetIds = [...(res?.matchedIds || []), ...(res?.addedIds || [])];
         if (targetIds.length > 0) {
           setSelectedRowKeys(targetIds);
@@ -1279,7 +1352,7 @@ export default function FlowPool() {
     for (const r of rows) {
       if (!selSet.has(r.id)) continue;
       total++;
-      const hasInputs = Boolean(r.imagePath && r.prompt && r.groupName);
+      const hasInputs = Boolean(r.imagePath && (!r.endImageName || r.endImagePath) && r.prompt && r.groupName);
       if (r.status === 'pending' && hasInputs) {
         ready++;
         multiRoundReady++;
@@ -1329,7 +1402,7 @@ export default function FlowPool() {
       vkReturnSynced: 0,
     };
     for (const r of rows) {
-      const hasInputs = Boolean(r.imagePath && r.prompt && r.groupName);
+      const hasInputs = Boolean(r.imagePath && (!r.endImageName || r.endImagePath) && r.prompt && r.groupName);
       if (r.status === 'pending' && hasInputs) {
         c.multiRoundReady++;
       } else if (
@@ -1349,7 +1422,7 @@ export default function FlowPool() {
         c.pending++;
         if (!isMarkedRegen) c.purePending++;
       }
-      if (!r.imagePath && r.status === 'pending') c.missing++;
+      if ((!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending') c.missing++;
 
       if (r.vkReturnState === 'pending_regen') c.vkReturnPending++;
       else if (r.vkReturnState === 'running_regen') c.vkReturnRunning++;
@@ -1462,7 +1535,7 @@ export default function FlowPool() {
         b.pending++;
         if (!isMarkedRegen) b.purePending++;
       }
-      if (!r.imagePath && r.status === 'pending') b.missing++;
+      if ((!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending') b.missing++;
 
       if (r.vkReturnState === 'pending_regen') b.vkReturnPending++;
       else if (r.vkReturnState === 'running_regen') b.vkReturnRunning++;
@@ -1502,6 +1575,130 @@ export default function FlowPool() {
     }
     return Array.from(map.values());
   }, [rows]);
+
+  const rowVkBatchPaths = useMemo(() => {
+    const set = new Set<string>();
+    const marker = '/VK推送批次/';
+    for (const row of rows) {
+      for (const raw of [row.outputPath, ...(row.outputPaths || [])]) {
+        const norm = String(raw || '').replace(/\\/g, '/');
+        const idx = norm.lastIndexOf(marker);
+        if (idx < 0) continue;
+        const rest = norm.slice(idx + marker.length);
+        const batchSeg = rest.split('/')[0];
+        if (batchSeg) set.add(`${norm.slice(0, idx)}${marker}${batchSeg}`);
+      }
+    }
+    return set;
+  }, [rows]);
+
+  const enrichedVkBatches = useMemo(() => {
+    const normTaskDir = String(state?.currentTaskOutputDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const normBaseDir = String(settings?.outputDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const currentGroupKeySet = new Set(rowGroupBuckets.map((g) => g.key));
+    const hasDedicatedTaskDir = Boolean(normTaskDir && normTaskDir !== normBaseDir);
+
+    const parsed = vkBatches.map((batch) => {
+      const normPath = String(batch.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      const marker = '/VK推送批次/';
+      const markerIdx = normPath.lastIndexOf(marker);
+      const parentDirFull = markerIdx >= 0 ? normPath.slice(0, markerIdx) : '';
+      const parentFolder = parentDirFull
+        ? parentDirFull.split('/').pop() || ''
+        : String(batch.name.split('/')[0] || '').trim();
+      const pushDirName =
+        markerIdx >= 0
+          ? normPath.slice(markerIdx + marker.length)
+          : String(batch.name.split('/')[1] || batch.name || '').trim();
+
+      let readableTime = pushDirName;
+      let sortKey = '';
+      let timeInferred = false;
+
+      const fullMatch = pushDirName.match(/^(\d{4}-\d{2}-\d{2})[_T\s](\d{2})-(\d{2})(?:-(\d{2}))?$/);
+      const bareMatch = !fullMatch ? pushDirName.match(/^(\d{2})-(\d{2})(?:-(\d{2}))?$/) : null;
+      const parentDateMatch = parentFolder.match(/(\d{4}-\d{2}-\d{2})/);
+
+      if (fullMatch) {
+        const pushDate = fullMatch[1];
+        const pushClock = `${fullMatch[2]}:${fullMatch[3]}${fullMatch[4] ? `:${fullMatch[4]}` : ''}`;
+        readableTime = `${pushDate} ${pushClock}`;
+        sortKey = `${pushDate} ${fullMatch[2]}:${fullMatch[3]}:${fullMatch[4] || '00'}`;
+      } else if (bareMatch) {
+        const inferredDate = parentDateMatch ? parentDateMatch[1] : '';
+        const pushClock = `${bareMatch[1]}:${bareMatch[2]}${bareMatch[3] ? `:${bareMatch[3]}` : ''}`;
+        readableTime = inferredDate ? `${inferredDate} ${pushClock}` : pushClock;
+        sortKey = `${inferredDate || '1970-01-01'} ${bareMatch[1]}:${bareMatch[2]}:${bareMatch[3] || '00'}`;
+        timeInferred = Boolean(inferredDate);
+      } else {
+        sortKey = `${parentDateMatch ? parentDateMatch[1] : '1970-01-01'} ${pushDirName}`;
+      }
+
+      const dirMatched = Boolean((hasDedicatedTaskDir && parentDirFull === normTaskDir) || rowVkBatchPaths.has(normPath));
+      const matchedCurrentGroups = batch.groups.filter((g) => currentGroupKeySet.has(g));
+      const isCurrentTab = dirMatched;
+      const signature = `${pushDirName}||${[...batch.groups].sort().join('\n')}`;
+      const displayLabel = `${readableTime} 推送（目录：${parentFolder}）`;
+
+      return {
+        ...batch,
+        parentDirFull,
+        parentFolder,
+        pushDirName,
+        readableTime,
+        sortKey,
+        timeInferred,
+        dirMatched,
+        matchedCurrentGroups,
+        isCurrentTab,
+        signature,
+        displayLabel,
+        duplicateOf: '' as string,
+      };
+    });
+
+    // 按实际推送时间从新到旧排序；同时间戳时优先展示目录名更完整的一条（例如 2026-11-09-第一批 优先于 2026-11-09）
+    parsed.sort((a, b) => {
+      if (a.sortKey !== b.sortKey) return b.sortKey.localeCompare(a.sortKey);
+      if (a.dirMatched !== b.dirMatched) return a.dirMatched ? -1 : 1;
+      return b.parentFolder.length - a.parentFolder.length;
+    });
+
+    const seenSig = new Map<string, string>();
+    for (const item of parsed) {
+      if (item.groups.length > 0) {
+        const firstParent = seenSig.get(item.signature);
+        if (firstParent && firstParent !== item.parentFolder) {
+          item.duplicateOf = firstParent;
+        } else if (!firstParent) {
+          seenSig.set(item.signature, item.parentFolder);
+        }
+      }
+    }
+
+    return parsed;
+  }, [vkBatches, state?.currentTaskOutputDir, settings?.outputDir, rowGroupBuckets, rowVkBatchPaths]);
+
+  const currentTabVkBatches = useMemo(
+    () =>
+      enrichedVkBatches
+        .filter((b) => b.isCurrentTab)
+        .sort((a, b) => {
+          if (a.dirMatched !== b.dirMatched) return a.dirMatched ? -1 : 1;
+          return b.sortKey.localeCompare(a.sortKey);
+        }),
+    [enrichedVkBatches],
+  );
+
+  const otherVkBatches = useMemo(
+    () => enrichedVkBatches.filter((b) => !b.isCurrentTab),
+    [enrichedVkBatches],
+  );
+
+  const vkBatchGroups = useMemo(
+    () => [...new Set(currentTabVkBatches.flatMap((batch) => batch.groups))],
+    [currentTabVkBatches],
+  );
 
   const groupStatusMatches = useCallback((g: (typeof rowGroupBuckets)[number], status: typeof rowGroupStatus) => {
     const inVk = vkBatchGroups.includes(g.key) || g.rows.some((row) => Boolean(row.vkDeliveredAt));
@@ -1574,110 +1771,9 @@ export default function FlowPool() {
     if (!rowGroupSearch.trim()) return [] as string[];
     return filteredGroupBuckets.flatMap((g) => groupSearchHitMap.get(g.key)?.matchedRowIds || []);
   }, [rowGroupSearch, filteredGroupBuckets, groupSearchHitMap]);
-  const enrichedVkBatches = useMemo(() => {
-    const normTaskDir = String(state?.currentTaskOutputDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
-    const normBaseDir = String(settings?.outputDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
-    const currentGroupKeySet = new Set(rowGroupBuckets.map((g) => g.key));
-
-    const parsed = vkBatches.map((batch) => {
-      const normPath = String(batch.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
-      const marker = '/VK推送批次/';
-      const markerIdx = normPath.lastIndexOf(marker);
-      const parentDirFull = markerIdx >= 0 ? normPath.slice(0, markerIdx) : '';
-      const parentFolder = parentDirFull
-        ? parentDirFull.split('/').pop() || ''
-        : String(batch.name.split('/')[0] || '').trim();
-      const pushDirName =
-        markerIdx >= 0
-          ? normPath.slice(markerIdx + marker.length)
-          : String(batch.name.split('/')[1] || batch.name || '').trim();
-
-      let readableTime = pushDirName;
-      let sortKey = '';
-      let timeInferred = false;
-
-      const fullMatch = pushDirName.match(/^(\d{4}-\d{2}-\d{2})[_T\s](\d{2})-(\d{2})(?:-(\d{2}))?$/);
-      const bareMatch = !fullMatch ? pushDirName.match(/^(\d{2})-(\d{2})(?:-(\d{2}))?$/) : null;
-      const parentDateMatch = parentFolder.match(/(\d{4}-\d{2}-\d{2})/);
-
-      if (fullMatch) {
-        const pushDate = fullMatch[1];
-        const pushClock = `${fullMatch[2]}:${fullMatch[3]}${fullMatch[4] ? `:${fullMatch[4]}` : ''}`;
-        readableTime = `${pushDate} ${pushClock}`;
-        sortKey = `${pushDate} ${fullMatch[2]}:${fullMatch[3]}:${fullMatch[4] || '00'}`;
-      } else if (bareMatch) {
-        const inferredDate = parentDateMatch ? parentDateMatch[1] : '';
-        const pushClock = `${bareMatch[1]}:${bareMatch[2]}${bareMatch[3] ? `:${bareMatch[3]}` : ''}`;
-        readableTime = inferredDate ? `${inferredDate} ${pushClock}` : pushClock;
-        sortKey = `${inferredDate || '1970-01-01'} ${bareMatch[1]}:${bareMatch[2]}:${bareMatch[3] || '00'}`;
-        timeInferred = Boolean(inferredDate);
-      } else {
-        sortKey = `${parentDateMatch ? parentDateMatch[1] : '1970-01-01'} ${pushDirName}`;
-      }
-
-      const dirMatched = Boolean(normTaskDir && normTaskDir !== normBaseDir && parentDirFull === normTaskDir);
-      const matchedCurrentGroups = batch.groups.filter((g) => currentGroupKeySet.has(g));
-      const isCurrentTab = dirMatched || matchedCurrentGroups.length > 0;
-      const signature = `${pushDirName}||${[...batch.groups].sort().join('\n')}`;
-      const displayLabel = `${readableTime} 推送（目录：${parentFolder}）`;
-
-      return {
-        ...batch,
-        parentDirFull,
-        parentFolder,
-        pushDirName,
-        readableTime,
-        sortKey,
-        timeInferred,
-        dirMatched,
-        matchedCurrentGroups,
-        isCurrentTab,
-        signature,
-        displayLabel,
-        duplicateOf: '' as string,
-      };
-    });
-
-    // 按实际推送时间从新到旧排序；同时间戳时优先展示目录名更完整的一条（例如 2026-11-09-第一批 优先于 2026-11-09）
-    parsed.sort((a, b) => {
-      if (a.sortKey !== b.sortKey) return b.sortKey.localeCompare(a.sortKey);
-      if (a.dirMatched !== b.dirMatched) return a.dirMatched ? -1 : 1;
-      return b.parentFolder.length - a.parentFolder.length;
-    });
-
-    const seenSig = new Map<string, string>();
-    for (const item of parsed) {
-      if (item.groups.length > 0) {
-        const firstParent = seenSig.get(item.signature);
-        if (firstParent && firstParent !== item.parentFolder) {
-          item.duplicateOf = firstParent;
-        } else if (!firstParent) {
-          seenSig.set(item.signature, item.parentFolder);
-        }
-      }
-    }
-
-    return parsed;
-  }, [vkBatches, state?.currentTaskOutputDir, settings?.outputDir, rowGroupBuckets]);
-
-  const currentTabVkBatches = useMemo(
-    () =>
-      enrichedVkBatches
-        .filter((b) => b.isCurrentTab)
-        .sort((a, b) => {
-          if (a.dirMatched !== b.dirMatched) return a.dirMatched ? -1 : 1;
-          return b.sortKey.localeCompare(a.sortKey);
-        }),
-    [enrichedVkBatches],
-  );
-
-  const otherVkBatches = useMemo(
-    () => enrichedVkBatches.filter((b) => !b.isCurrentTab),
-    [enrichedVkBatches],
-  );
 
   const vkGroupSections = useMemo(() => {
-    const sections = enrichedVkBatches
+    const sections = currentTabVkBatches
       .map((batch) => ({
         key: batch.path,
         label: batch.displayLabel,
@@ -1688,7 +1784,7 @@ export default function FlowPool() {
     const unassigned = filteredGroupBuckets.filter((g) => !listed.has(g.key));
     if (unassigned.length) sections.push({ key: 'unassigned', label: '已送入 VK · 未关联批次文件夹', groups: unassigned });
     return sections;
-  }, [enrichedVkBatches, filteredGroupBuckets]);
+  }, [currentTabVkBatches, filteredGroupBuckets]);
 
   const groupCellLayout = useMemo(() => {
     const measure = measureGroupTextWidth;
@@ -1803,7 +1899,7 @@ export default function FlowPool() {
       case 'failed':
         return r.status === 'failed';
       case 'missing':
-        return !r.imagePath && r.status === 'pending';
+        return (!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending';
       case 'review_pending':
         return hasClip && !r.reviewStatus;
       case 'review_pass':
@@ -1840,7 +1936,7 @@ export default function FlowPool() {
       if (isMarkedRegen) return { filterKey: 'regen', filterLabel: '🔁 待重新生成' };
       if (r.status === 'running' || r.status === 'assigned') return { filterKey: 'running', filterLabel: '🔄 生成进行中' };
       if (r.status === 'failed') return { filterKey: 'failed', filterLabel: '❌ 生成失败' };
-      if (!r.imagePath && r.status === 'pending') return { filterKey: 'missing', filterLabel: '🖼️ 缺原图素材' };
+      if ((!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending') return { filterKey: 'missing', filterLabel: '🖼️ 缺原图素材' };
       if (r.status === 'pending') return { filterKey: 'pending', filterLabel: '⏳ 未出片·待生成' };
       if (r.reviewStatus === 'reject') return { filterKey: 'review_reject', filterLabel: '🗑️ 有片段·但不合格' };
       if (r.reviewStatus === 'pass' || r.reviewStatus === 'usable') return { filterKey: 'review_pass', filterLabel: '✓ 有片段·审核合格' };
@@ -2673,6 +2769,9 @@ export default function FlowPool() {
     rowId: string;
     imageName: string;
     imagePath?: string;
+    endImageName?: string;
+    endImagePath?: string;
+    mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
     groupName: string;
     prompt: string;
     spokenScript?: string;
@@ -2681,8 +2780,12 @@ export default function FlowPool() {
     sourceGroupName?: string;
     sourcePrompt?: string;
     editSourcePrompt?: boolean;
+    keepOldVideo?: boolean;
+    targetVersion?: number;
   } | null>(null);
   const [siblingImages, setSiblingImages] = useState<Array<{ path: string; name: string }>>([]);
+  const [siblingPickTarget, setSiblingPickTarget] = useState<'primary' | 'end'>('primary');
+  const [quickEndNameDraft, setQuickEndNameDraft] = useState<Record<string, string>>({});
 
   const loadSiblingImagesFor = useCallback(async (imagePath?: string, groupName?: string) => {
     try {
@@ -2695,14 +2798,24 @@ export default function FlowPool() {
 
   const openRowEditModal = useCallback(
     (r: FlowRow) => {
+      const hasExisting = Boolean(
+        r.outputPath || (r.outputPaths && r.outputPaths.length > 0) || r.rejectedOutputPath || r.replaceOld === false,
+      );
+      const { activeVersion } = getRowPromptVersions(r);
+      setSiblingPickTarget('primary');
       setPromptEdit({
         rowId: r.id,
         imageName: r.imageName || '',
         imagePath: r.imagePath,
+        endImageName: r.endImageName || '',
+        endImagePath: r.endImagePath,
+        mode: r.mode,
         groupName: r.groupName || '',
         prompt: r.prompt || '',
+        keepOldVideo: hasExisting,
+        targetVersion: activeVersion,
       });
-      loadSiblingImagesFor(r.imagePath, r.groupName);
+      loadSiblingImagesFor(r.imagePath || r.endImagePath, r.groupName);
     },
     [loadSiblingImagesFor],
   );
@@ -2714,10 +2827,14 @@ export default function FlowPool() {
           const res = await IPC.send('flowPoolSplitRow', { sourceRowId: r.id });
           const nr: FlowRow = res.newRow;
           setSelectedRowKeys((prev) => Array.from(new Set([...prev, nr.id])));
+          setSiblingPickTarget('primary');
           setPromptEdit({
             rowId: nr.id,
             imageName: nr.imageName || '',
             imagePath: nr.imagePath,
+            endImageName: nr.endImageName || '',
+            endImagePath: nr.endImagePath,
+            mode: nr.mode,
             groupName: nr.groupName || '',
             prompt: nr.prompt || '',
             isSplitNew: true,
@@ -2735,23 +2852,74 @@ export default function FlowPool() {
     [loadSiblingImagesFor],
   );
 
-  const handlePickImageForRow = useCallback((r: FlowRow) => {
+  const handlePickImageForRow = useCallback((r: FlowRow, slot: 'primary' | 'end' = 'primary') => {
     run(
       async () => {
         const res = await IPC.send('flowPoolPickRowImage', {
           rowId: r.id,
-          currentImagePath: r.imagePath,
+          currentImagePath: slot === 'end' ? r.endImagePath || r.imagePath : r.imagePath,
+          slot,
         });
         return res;
       },
       (res) =>
         res?.canceled
           ? ''
-          : `🖼 已更换图片并同步更新图片名字为：${res?.imageName}`,
+          : slot === 'end'
+            ? `🖼 已设置第 2 张图为：${res?.imageName}`
+            : `🖼 已更换图片并同步更新图片名字为：${res?.imageName}`,
     );
   }, []);
 
-  /** 按粘贴时的固定交付 4 列表格格式（图片名字 | 空白列 | 图片组名字 | 最终描述词）一键复制任务数据 */
+  const handleSetEndImageByName = useCallback((r: FlowRow, rawName: string) => {
+    const clean = String(rawName || '').trim();
+    if (!clean) {
+      message.warning('请输入第 2 张图片的名字');
+      return;
+    }
+    run(
+      async () => {
+        const res = await IPC.send('flowPoolSetRowEndImageByName', r.id, clean);
+        setQuickEndNameDraft((prev) => {
+          const next = { ...prev };
+          delete next[r.id];
+          return next;
+        });
+        return res;
+      },
+      (res) =>
+        res?.matched
+          ? `🖼 已添加第 2 张图并自动匹配素材：${res.endImageName}`
+          : `📝 已写入第 2 张图名「${res?.endImageName || clean}」（未在素材目录自动找到，可点「查找素材」或手动选图）`,
+    );
+  }, []);
+
+  const handleClearEndImage = useCallback((r: FlowRow) => {
+    run(
+      () => IPC.send('flowPoolClearRowEndImage', r.id),
+      () => `已移除「${r.groupName}」的第 2 张图`,
+    );
+  }, []);
+
+  const handleSwapRowImages = useCallback((r: FlowRow) => {
+    run(
+      () => IPC.send('flowPoolSwapRowImages', r.id),
+      () => `⇄ 已互换「${r.groupName}」的两张图片顺序`,
+    );
+  }, []);
+
+  const handleSetRowsMode = useCallback((ids: string[], mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES' | null) => {
+    if (!ids.length) return;
+    run(
+      () => IPC.send('flowPoolSetRowsMode', ids, mode || null),
+      (res) => {
+        const label = mode === 'VIDEO_FRAMES' ? '帧模式（首尾帧）' : mode === 'VIDEO_REFERENCES' ? '素材模式（参考图）' : '跟随全局设置';
+        return `已将 ${res?.count ?? ids.length} 条任务设为「${label}」`;
+      },
+    );
+  }, []);
+
+  /** 按粘贴时的固定交付 4 列表格格式（图片名字 | 空白/尾帧列 | 图片组名字 | 最终描述词）一键复制任务数据 */
   const copyRowsAsDeliveryTable = useCallback(async (targetRows: FlowRow[], scopeLabel = '当前表格') => {
     if (!targetRows.length) {
       message.warning(`没有可复制的${scopeLabel}任务数据`);
@@ -2777,8 +2945,8 @@ export default function FlowPool() {
     const tsv = targetRows
       .map((r) =>
         (hasExplicitScript
-          ? [r.imageName || '', '', r.groupName || '', r.prompt || '', getExplicitSpokenScript(r, curTabId)]
-          : [r.imageName || '', '', r.groupName || '', r.prompt || '']
+          ? [r.imageName || '', r.endImageName || '', r.groupName || '', r.prompt || '', getExplicitSpokenScript(r, curTabId)]
+          : [r.imageName || '', r.endImageName || '', r.groupName || '', r.prompt || '']
         )
           .map(escapeTsvCell)
           .join('\t'),
@@ -2788,10 +2956,10 @@ export default function FlowPool() {
     const html = `<table><tbody>${targetRows
       .map((r) =>
         hasExplicitScript
-          ? `<tr><td>${escapeHtml(r.imageName || '')}</td><td></td><td>${escapeHtml(
+          ? `<tr><td>${escapeHtml(r.imageName || '')}</td><td>${escapeHtml(r.endImageName || '')}</td><td>${escapeHtml(
               r.groupName || '',
             )}</td><td>${escapeHtml(r.prompt || '')}</td><td>${escapeHtml(getExplicitSpokenScript(r, curTabId))}</td></tr>`
-          : `<tr><td>${escapeHtml(r.imageName || '')}</td><td></td><td>${escapeHtml(
+          : `<tr><td>${escapeHtml(r.imageName || '')}</td><td>${escapeHtml(r.endImageName || '')}</td><td>${escapeHtml(
               r.groupName || '',
             )}</td><td>${escapeHtml(r.prompt || '')}</td></tr>`,
       )
@@ -3230,47 +3398,250 @@ export default function FlowPool() {
       },
     },
     {
-      title: '图片名字（完整显示）', dataIndex: 'imageName', width: 295,
-      render: (v: string, r: FlowRow) => (
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        {r.imagePath ? <ImageThumb key={`${r.flippedPath || r.imagePath}|${r.uploadName || ''}|${r.updatedAt || 0}`} path={r.flippedPath || r.imagePath} version={`${r.uploadName || ''}_${r.updatedAt || 0}`} /> : <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />}
-        <div style={{ minWidth: 0, flex: 1 }}>
-        <Space size={4} wrap>
-          {r.imagePath
-            ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
-            : <Tooltip title="未找到素材"><Badge status="error" /></Tooltip>}
-          <span style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontWeight: 500 }}>{v || <Text type="secondary">（空）</Text>}</span>
-          {r.flippedPath ? <Tooltip title="上传被拒后已自动水平翻转"><Tag color="orange">翻转</Tag></Tooltip> : null}
-          <Tooltip title="复制本行图片到系统剪贴板（可在浏览器/网页中直接 Cmd+V 粘贴图片）">
-            <Button
-              size="small"
-              disabled={!r.imagePath && !r.flippedPath}
-              style={{ padding: '0 6px', height: 20, fontSize: 11, borderColor: '#38bdf8', color: '#0369a1', background: '#f0f9ff' }}
-              onClick={() => void copyRowImage(r)}
-            >
-              🖼 复制图
-            </Button>
-          </Tooltip>
-          <Tooltip title="更换当前任务的图片文件（图片名字将自动根据所选新图同步更新）">
-            <Button
-              size="small"
-              style={{ padding: '0 6px', height: 20, fontSize: 11 }}
-              onClick={() => handlePickImageForRow(r)}
-            >
-              🖼 换图
-            </Button>
-          </Tooltip>
-        </Space>
-        {r.uploadName ? (
-          <div>
-            <Tooltip title="上传到 Flow 时用的短名字（在 Flow 网页里看到的就是这个名字）">
-              <Text type="secondary" copyable={{ text: r.uploadName }} style={{ fontSize: 12 }}>上传名：{r.uploadName}</Text>
-            </Tooltip>
+      title: '图片名字（支持双图 / 首尾帧）', dataIndex: 'imageName', width: 330,
+      render: (v: string, r: FlowRow) => {
+        const effectiveMode = r.mode || settings?.mode || 'VIDEO_REFERENCES';
+        const isFrames = effectiveMode === 'VIDEO_FRAMES';
+        const hasEnd = Boolean(r.endImageName || r.endImagePath);
+        const busyRow = r.status === 'assigned' || r.status === 'running';
+        const draftVal = quickEndNameDraft[r.id] ?? '';
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {/* 第 1 张图（首帧 / 图1） */}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {r.imagePath ? (
+                <ImageThumb key={`${r.flippedPath || r.imagePath}|${r.uploadName || ''}|${r.updatedAt || 0}`} path={r.flippedPath || r.imagePath} version={`${r.uploadName || ''}_${r.updatedAt || 0}`} />
+              ) : (
+                <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />
+              )}
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <Space size={4} wrap>
+                  {r.imagePath
+                    ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
+                    : <Tooltip title="未找到素材"><Badge status="error" /></Tooltip>}
+                  {hasEnd ? (
+                    <Tag color={isFrames ? 'purple' : 'blue'} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', fontWeight: 700 }}>
+                      {isFrames ? '首帧' : '图1'}
+                    </Tag>
+                  ) : null}
+                  <span style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontWeight: 500 }}>{v || <Text type="secondary">（空）</Text>}</span>
+                  {r.flippedPath ? <Tooltip title="上传被拒后已自动水平翻转"><Tag color="orange" style={{ margin: 0 }}>翻转</Tag></Tooltip> : null}
+                </Space>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
+                  <Tooltip title="点击切换本行生成模式（默认跟随全局设置，可单行切帧模式/素材模式）">
+                    <Popover
+                      trigger="click"
+                      placement="bottomLeft"
+                      content={
+                        <Space direction="vertical" size={4} style={{ minWidth: 165 }}>
+                          <Button
+                            size="small"
+                            block
+                            type={!r.mode ? 'primary' : 'text'}
+                            style={{ textAlign: 'left' }}
+                            onClick={() => handleSetRowsMode([r.id], null)}
+                          >
+                            ↩ 跟随全局（{settings?.mode === 'VIDEO_FRAMES' ? '帧模式' : '素材模式'}）
+                          </Button>
+                          <Button
+                            size="small"
+                            block
+                            type={r.mode === 'VIDEO_FRAMES' ? 'primary' : 'text'}
+                            style={{ textAlign: 'left' }}
+                            onClick={() => handleSetRowsMode([r.id], 'VIDEO_FRAMES')}
+                          >
+                            🎞 帧模式（首尾帧）
+                          </Button>
+                          <Button
+                            size="small"
+                            block
+                            type={r.mode === 'VIDEO_REFERENCES' ? 'primary' : 'text'}
+                            style={{ textAlign: 'left' }}
+                            onClick={() => handleSetRowsMode([r.id], 'VIDEO_REFERENCES')}
+                          >
+                            🧩 素材模式（参考图）
+                          </Button>
+                        </Space>
+                      }
+                    >
+                      <Tag
+                        color={r.mode === 'VIDEO_FRAMES' ? 'purple' : r.mode === 'VIDEO_REFERENCES' ? 'cyan' : 'default'}
+                        style={{ margin: 0, cursor: 'pointer', fontSize: 11, lineHeight: '18px', padding: '0 5px' }}
+                      >
+                        {r.mode ? (r.mode === 'VIDEO_FRAMES' ? '🎞 帧模式' : '🧩 素材模式') : (isFrames ? '帧(全局)' : '素材(全局)')} ▾
+                      </Tag>
+                    </Popover>
+                  </Tooltip>
+                  <Tooltip title="复制本行图片到系统剪贴板（可在浏览器/网页中直接 Cmd+V 粘贴图片）">
+                    <Button
+                      size="small"
+                      disabled={!r.imagePath && !r.flippedPath}
+                      style={{ padding: '0 5px', height: 20, fontSize: 11, borderColor: '#38bdf8', color: '#0369a1', background: '#f0f9ff' }}
+                      onClick={() => void copyRowImage(r)}
+                    >
+                      🖼 复制
+                    </Button>
+                  </Tooltip>
+                  <Tooltip title="更换当前任务的主图文件（图片名字将自动同步更新）">
+                    <Button
+                      size="small"
+                      style={{ padding: '0 5px', height: 20, fontSize: 11 }}
+                      onClick={() => handlePickImageForRow(r, 'primary')}
+                    >
+                      🖼 换图
+                    </Button>
+                  </Tooltip>
+                  {!hasEnd ? (
+                    <Popover
+                      trigger="click"
+                      placement="bottomLeft"
+                      title={isFrames ? '添加尾帧（第 2 张图）' : '添加第 2 张参考图'}
+                      content={
+                        <div style={{ width: 250, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <Button
+                            size="small"
+                            type="primary"
+                            block
+                            onClick={() => handlePickImageForRow(r, 'end')}
+                          >
+                            📂 从文件夹直接选图…
+                          </Button>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <Input
+                              size="small"
+                              placeholder="或输入/粘贴图2文件名…"
+                              value={draftVal}
+                              onChange={(e) => setQuickEndNameDraft((prev) => ({ ...prev, [r.id]: e.target.value }))}
+                              onPressEnter={() => handleSetEndImageByName(r, draftVal)}
+                            />
+                            <Button
+                              size="small"
+                              onClick={() => handleSetEndImageByName(r, draftVal)}
+                            >
+                              确定
+                            </Button>
+                          </div>
+                          <Text type="secondary" style={{ fontSize: 11 }}>
+                            提示：也可在表格「空白列」填尾帧名，或打开「编辑」从同文件夹缩略图快选。
+                          </Text>
+                        </div>
+                      }
+                    >
+                      <Button
+                        size="small"
+                        disabled={busyRow}
+                        style={{ padding: '0 6px', height: 20, fontSize: 11, borderColor: '#c4b5fd', color: '#6d28d9', background: '#f5f3ff' }}
+                      >
+                        {isFrames ? '+ 尾帧' : '+ 图2'}
+                      </Button>
+                    </Popover>
+                  ) : null}
+                </div>
+                {r.uploadName ? (
+                  <div>
+                    <Tooltip title="上传到 Flow 时用的短名字（在 Flow 网页里看到的就是这个名字）">
+                      <Text type="secondary" copyable={{ text: r.uploadName }} style={{ fontSize: 11 }}>上传名：{r.uploadName}</Text>
+                    </Tooltip>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            {/* 第 2 张图（尾帧 / 图2，仅在存在时展示） */}
+            {hasEnd ? (
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 8,
+                  alignItems: 'center',
+                  paddingTop: 6,
+                  borderTop: '1px dashed #e2e8f0',
+                }}
+              >
+                {r.endImagePath ? (
+                  <ImageThumb
+                    key={`${r.endFlippedPath || r.endImagePath}|${r.endUploadName || ''}|${r.updatedAt || 0}`}
+                    path={r.endFlippedPath || r.endImagePath}
+                    version={`${r.endUploadName || ''}_${r.updatedAt || 0}`}
+                    thumbHeight={48}
+                  />
+                ) : (
+                  <div style={{ width: 32, height: 48, borderRadius: 4, background: '#fff7ed', border: '1px dashed #fb923c', flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, color: '#c2410c' }}>
+                    缺图2
+                  </div>
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <Space size={4} wrap>
+                    {r.endImagePath
+                      ? <Tooltip title={r.endImagePath}><Badge status="success" /></Tooltip>
+                      : <Tooltip title="未找到第 2 张素材，请点「查找素材」或手动选图"><Badge status="error" /></Tooltip>}
+                    <Tag color={isFrames ? 'magenta' : 'geekblue'} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', fontWeight: 700 }}>
+                      {isFrames ? '尾帧' : '图2'}
+                    </Tag>
+                    <span style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontSize: 12, fontWeight: 500 }}>
+                      {r.endImageName || <Text type="secondary">（空）</Text>}
+                    </span>
+                    {r.endFlippedPath ? <Tag color="orange" style={{ margin: 0, fontSize: 10 }}>翻转</Tag> : null}
+                  </Space>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', marginTop: 3 }}>
+                    <Button
+                      size="small"
+                      disabled={busyRow}
+                      style={{ padding: '0 5px', height: 19, fontSize: 11 }}
+                      onClick={() => handlePickImageForRow(r, 'end')}
+                    >
+                      换图2
+                    </Button>
+                    <Tooltip title={isFrames ? '互换首帧与尾帧' : '互换图1与图2顺序'}>
+                      <Button
+                        size="small"
+                        disabled={busyRow}
+                        style={{ padding: '0 5px', height: 19, fontSize: 11 }}
+                        onClick={() => handleSwapRowImages(r)}
+                      >
+                        ⇄ 互换
+                      </Button>
+                    </Tooltip>
+                    {r.endImagePath ? (
+                      <Tooltip title={r.endFlippedPath ? '恢复图2原图' : '水平翻转图2'}>
+                        <Button
+                          size="small"
+                          disabled={busyRow}
+                          style={{ padding: '0 5px', height: 19, fontSize: 11 }}
+                          onClick={() =>
+                            run(
+                              () => IPC.send('flowPoolFlipRows', [r.id], !r.endFlippedPath, false, 'end'),
+                              () => (r.endFlippedPath ? '已恢复图2原图' : '已水平翻转图2'),
+                            )
+                          }
+                        >
+                          {r.endFlippedPath ? '还原2' : '翻图2'}
+                        </Button>
+                      </Tooltip>
+                    ) : null}
+                    <Tooltip title="移除第 2 张图（退回单图任务）">
+                      <Button
+                        size="small"
+                        danger
+                        disabled={busyRow}
+                        style={{ padding: '0 5px', height: 19, fontSize: 11 }}
+                        onClick={() => handleClearEndImage(r)}
+                      >
+                        ✕
+                      </Button>
+                    </Tooltip>
+                  </div>
+                  {r.endUploadName ? (
+                    <div>
+                      <Text type="secondary" copyable={{ text: r.endUploadName }} style={{ fontSize: 11 }}>上传名2：{r.endUploadName}</Text>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
           </div>
-        ) : null}
-        </div>
-        </div>
-      ),
+        );
+      },
     },
     {
       title: '图片组名字（导出文件名 · 完整显示）', dataIndex: 'groupName', width: 290,
@@ -3370,6 +3741,20 @@ export default function FlowPool() {
               >
                 {v || <Text type="secondary">（点击输入描述词）</Text>}
               </div>
+              {(() => {
+                const { versions, activeVersion } = getRowPromptVersions(r);
+                if (versions.length < 2) return null;
+                return (
+                  <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                    <Tag
+                      color={getVersionBadgeColor(activeVersion)}
+                      style={{ margin: 0, fontSize: 10, lineHeight: '16px', fontWeight: 700 }}
+                    >
+                      🧬 当前 V{activeVersion} / 共 {versions.length} 版
+                    </Tag>
+                  </div>
+                );
+              })()}
             </div>
           </Tooltip>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flex: 'none' }}>
@@ -3876,6 +4261,11 @@ export default function FlowPool() {
     setState(s);
   };
 
+  const handleMoveTaskTab = async (tabId: string, direction: number) => {
+    const s = await IPC.send('flowPoolMoveTaskTab', tabId, direction);
+    setState(s);
+  };
+
   const handleDeleteTaskTab = async (tabId: string) => {
     await flushSettings();
     try {
@@ -3981,7 +4371,7 @@ export default function FlowPool() {
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
                 <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
                 <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
-                <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首帧）' }]} /></div>
+                <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首尾帧）' }]} /></div>
                 <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
                 <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
               </div>
@@ -4055,7 +4445,7 @@ export default function FlowPool() {
                         <Text strong style={{ color: '#1e3a8a', marginRight: 2 }}>
                           🗂️ 多任务标签：
                         </Text>
-                        {taskTabs.map((t) => {
+                        {taskTabs.map((t, tabIndex) => {
                           const isAct = t.id === activeTaskTabId;
                           const isRenaming = renamingTabId === t.id;
                           const allDone = t.total > 0 && t.done === t.total && !t.running && !t.forceRegen;
@@ -4117,6 +4507,34 @@ export default function FlowPool() {
                                   </span>
                                 </Tooltip>
                               )}
+                              {taskTabs.length > 1 && (() => {
+                                const moveBtnStyle = (disabled: boolean): React.CSSProperties => ({
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  width: 20,
+                                  height: 20,
+                                  padding: 0,
+                                  borderRadius: 5,
+                                  fontSize: 12,
+                                  lineHeight: 1,
+                                  border: isAct ? '1px solid rgba(255, 255, 255, 0.42)' : '1px solid #cbd5e1',
+                                  background: isAct ? 'rgba(255, 255, 255, 0.2)' : '#f8fafc',
+                                  color: isAct ? '#ffffff' : '#334155',
+                                  opacity: disabled ? 0.35 : 1,
+                                  cursor: disabled ? 'not-allowed' : 'pointer',
+                                });
+                                return (
+                                  <span onClick={(e) => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap' }}>
+                                    <Tooltip title="提高优先顺序">
+                                      <button type="button" disabled={tabIndex === 0} style={moveBtnStyle(tabIndex === 0)} onClick={() => void handleMoveTaskTab(t.id, -1)} aria-label="提高优先顺序">←</button>
+                                    </Tooltip>
+                                    <Tooltip title="降低优先顺序">
+                                      <button type="button" disabled={tabIndex === taskTabs.length - 1} style={moveBtnStyle(tabIndex === taskTabs.length - 1)} onClick={() => void handleMoveTaskTab(t.id, 1)} aria-label="降低优先顺序">→</button>
+                                    </Tooltip>
+                                  </span>
+                                );
+                              })()}
                               <span
                                 style={{
                                   fontSize: 11.5,
@@ -6467,6 +6885,43 @@ export default function FlowPool() {
                             >
                               🗑️ 移入「不合格」目录
                             </Button>
+                            <Popover
+                              trigger="click"
+                              placement="bottom"
+                              title={`批量切换已勾选 ${selectedRowKeys.length} 行的生成模式`}
+                              content={
+                                <Space direction="vertical" size={6} style={{ minWidth: 185 }}>
+                                  <Button
+                                    size="small"
+                                    block
+                                    onClick={() => handleSetRowsMode(selectedRowKeys as string[], 'VIDEO_FRAMES')}
+                                  >
+                                    🎞 设为帧模式（首尾帧）
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    block
+                                    onClick={() => handleSetRowsMode(selectedRowKeys as string[], 'VIDEO_REFERENCES')}
+                                  >
+                                    🧩 设为素材模式（参考图）
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    block
+                                    onClick={() => handleSetRowsMode(selectedRowKeys as string[], null)}
+                                  >
+                                    ↩ 恢复跟随全局设置
+                                  </Button>
+                                </Space>
+                              }
+                            >
+                              <Button
+                                size="small"
+                                style={{ borderRadius: 8, borderColor: '#c4b5fd', background: '#ffffff', color: '#6d28d9', fontWeight: 600 }}
+                              >
+                                🎞 切换帧/素材模式
+                              </Button>
+                            </Popover>
                             <Button
                               size="small"
                               style={{ borderRadius: 8 }}
@@ -7058,25 +7513,24 @@ export default function FlowPool() {
               content={
                 <div style={{ maxWidth: 420, fontSize: 12.5, lineHeight: 1.6 }}>
                   <div style={{ color: '#475569', marginBottom: 10 }}>
-                    本次粘贴有 <b style={{ color: '#cf1322' }}>{pasteMatchAnalysis.scriptChangedCount || pasteMatchAnalysis.promptChangedCount}</b> 条修改了文案/描述词，且同名成片文件已存在于输出目录。
+                    本次粘贴有 <b style={{ color: '#cf1322' }}>{pasteMatchAnalysis.scriptChangedCount || pasteMatchAnalysis.promptChangedCount}</b> 条修改了文案/描述词，且当前表格中已有对应任务。
                     <br />
-                    如果直接点「覆盖当前表格」，程序只会替换表格文字，文件夹里的同名旧视频会被直接识别为「已生成」而<b>不会重新生成</b>（审核时会出现<b>画面说旧词、下方显示新词</b>）！
+                    如果只换新版描述词对比，推荐点右侧<b>「🧬 整批换新版」</b>；若需整表覆盖，也会自动为您保留 <b>V1/V2</b> 描述词版本并将改动行标为待重新生成。
                   </div>
                   <Space wrap>
                     <Button
                       size="small"
                       type="primary"
-                      style={{ background: '#fa8c16', borderColor: '#fa8c16' }}
-                      onClick={() => confirmMarkProblemRows(false, effectiveProblemTargetRows)}
+                      style={{ background: '#0891b2', borderColor: '#0891b2' }}
+                      onClick={() => confirmBatchReplacePromptVersion(false)}
                     >
-                      ⚠️ 同步新词并标为「待重新生成」（推荐）
+                      🧬 整批换新版·待重跑（推荐）
                     </Button>
                     <Button
                       size="small"
-                      danger
                       onClick={() => confirmPaste('replace')}
                     >
-                      仍仅覆盖表格（沿用旧视频不重跑）
+                      确认整表覆盖并记录新版本
                     </Button>
                   </Space>
                 </div>
@@ -7096,6 +7550,36 @@ export default function FlowPool() {
               覆盖当前表格
             </Button>
           ),
+          rows.length > 0 && pasteMatchAnalysis.matchedCount > 0 && pasteMatchAnalysis.promptChangedCount > 0 ? (
+            <Tooltip
+              key="batch-ver-mark-tip"
+              title="仅将描述词发生变化的片段自动存为新版（V2/V3…），口播文案和未改词的片段保持不动，并可保留旧版视频在审核界面并排对比"
+            >
+              <Button
+                key="batch-ver-mark"
+                type="primary"
+                style={{ background: '#0891b2', borderColor: '#0891b2' }}
+                onClick={() => confirmBatchReplacePromptVersion(false)}
+              >
+                🧬 整批换新版·待重跑 ({pasteMatchAnalysis.promptChangedCount}条)
+              </Button>
+            </Tooltip>
+          ) : null,
+          rows.length > 0 && pasteMatchAnalysis.matchedCount > 0 && pasteMatchAnalysis.promptChangedCount > 0 ? (
+            <Tooltip
+              key="batch-ver-start-tip"
+              title="仅将描述词发生变化的片段自动存为新版（V2/V3…），保留旧版视频对比并立即开始重新生成"
+            >
+              <Button
+                key="batch-ver-start"
+                type="primary"
+                style={{ background: '#6d28d9', borderColor: '#6d28d9' }}
+                onClick={() => confirmBatchReplacePromptVersion(true)}
+              >
+                🚀 整批换新版并立即重跑 ({pasteMatchAnalysis.promptChangedCount}条)
+              </Button>
+            </Tooltip>
+          ) : null,
           rows.length > 0 ? (
             <Tooltip
               key="prob-mark-tip"
@@ -7205,6 +7689,17 @@ export default function FlowPool() {
               </Space>
 
               <Space wrap size={12}>
+                {pasteMatchAnalysis.matchedCount > 0 && pasteMatchAnalysis.promptChangedCount > 0 ? (
+                  <Tooltip title="勾选后，本次批量替换会将上一版描述词存为 V1、新描述词存为 V2/V3，且重跑时不覆盖 V1 视频，方便在审核界面并排对比挑最佳效果（口播文案保持不变）">
+                    <Checkbox
+                      checked={keepOldOnPaste}
+                      onChange={(e) => setKeepOldOnPaste(e.target.checked)}
+                      style={{ fontWeight: 700, color: '#6d28d9' }}
+                    >
+                      🧬 保留 V1/V2 历史词与旧版视频对比（不覆盖旧片）
+                    </Checkbox>
+                  </Tooltip>
+                ) : null}
                 {pasteMatchAnalysis.scriptChangedCount > 0 &&
                 pasteMatchAnalysis.scriptChangedCount < pasteMatchAnalysis.matchedCount ? (
                   <Checkbox
@@ -7388,6 +7883,19 @@ export default function FlowPool() {
                         }}
                       >
                         🖼️ {item.p.imageName}
+                      </div>
+                    ) : null}
+                    {item.p.endImageName ? (
+                      <div
+                        title={item.p.endImageName}
+                        style={{
+                          fontSize: 11,
+                          color: '#7c3aed',
+                          wordBreak: 'break-all',
+                          marginTop: 1,
+                        }}
+                      >
+                        🖼️ 图2 / 尾帧：{item.p.endImageName}
                       </div>
                     ) : null}
                   </div>
@@ -7613,6 +8121,7 @@ export default function FlowPool() {
                       {
                         id: promptEdit.rowId,
                         imageName: promptEdit.imageName,
+                        endImageName: promptEdit.endImageName,
                         groupName: promptEdit.groupName,
                         prompt: promptEdit.prompt,
                         status: 'pending',
@@ -7638,7 +8147,9 @@ export default function FlowPool() {
                     origRow &&
                       (String(cur.prompt || '').trim() !== String(origRow.prompt || '').trim() ||
                         String(cur.imagePath || '').trim() !== String(origRow.imagePath || '').trim() ||
-                        String(cur.imageName || '').trim() !== String(origRow.imageName || '').trim()),
+                        String(cur.imageName || '').trim() !== String(origRow.imageName || '').trim() ||
+                        String(cur.endImagePath || '').trim() !== String(origRow.endImagePath || '').trim() ||
+                        String(cur.endImageName || '').trim() !== String(origRow.endImageName || '').trim()),
                   );
                   const wasInFlight = origRow?.status === 'assigned' || origRow?.status === 'running';
                   const wasCompletedOrFailed =
@@ -7651,12 +8162,18 @@ export default function FlowPool() {
                         rowId: cur.rowId,
                         imageName: cur.imageName,
                         imagePath: cur.imagePath,
+                        endImageName: cur.endImageName ?? '',
+                        endImagePath: cur.endImagePath,
+                        clearEndImage: !String(cur.endImageName || '').trim() && !cur.endImagePath,
+                        mode: cur.mode || '',
                         groupName: cur.groupName,
                         prompt: cur.prompt,
                         sourceRowId: cur.editSourcePrompt ? cur.sourceRowId : undefined,
                         sourcePrompt: cur.editSourcePrompt ? cur.sourcePrompt : undefined,
                         markRegen: false,
                         autoStart: false,
+                        keepOldVideo: cur.isSplitNew ? undefined : cur.keepOldVideo,
+                        targetVersion: cur.targetVersion,
                       }),
                     () => {
                       if (cur.isSplitNew) {
@@ -7690,10 +8207,16 @@ export default function FlowPool() {
                           rowId: cur.rowId,
                           imageName: cur.imageName,
                           imagePath: cur.imagePath,
+                          endImageName: cur.endImageName ?? '',
+                          endImagePath: cur.endImagePath,
+                          clearEndImage: !String(cur.endImageName || '').trim() && !cur.endImagePath,
+                          mode: cur.mode || '',
                           groupName: cur.groupName,
                           prompt: cur.prompt,
                           markRegen: true,
                           autoStart: false,
+                          keepOldVideo: cur.isSplitNew ? undefined : cur.keepOldVideo,
+                          targetVersion: cur.targetVersion,
                         });
                         setSelectedRowKeys([cur.rowId]);
                         return res;
@@ -7720,12 +8243,18 @@ export default function FlowPool() {
                         rowId: cur.rowId,
                         imageName: cur.imageName,
                         imagePath: cur.imagePath,
+                        endImageName: cur.endImageName ?? '',
+                        endImagePath: cur.endImagePath,
+                        clearEndImage: !String(cur.endImageName || '').trim() && !cur.endImagePath,
+                        mode: cur.mode || '',
                         groupName: cur.groupName,
                         prompt: cur.prompt,
                         sourceRowId: cur.editSourcePrompt ? cur.sourceRowId : undefined,
                         sourcePrompt: cur.editSourcePrompt ? cur.sourcePrompt : undefined,
                         markRegen: true,
                         autoStart: true,
+                        keepOldVideo: cur.isSplitNew ? undefined : cur.keepOldVideo,
+                        targetVersion: cur.targetVersion,
                       });
                       setSelectedRowKeys((prev) => Array.from(new Set([...prev, cur.rowId])));
                       return res;
@@ -7863,12 +8392,180 @@ export default function FlowPool() {
                 </div>
               </div>
 
+              {/* 第 2 张图（尾帧 / 参考图2）+ 单行生成模式 */}
+              <div
+                style={{
+                  borderTop: '1px dashed #cbd5e1',
+                  paddingTop: 8,
+                  display: 'flex',
+                  gap: 12,
+                  alignItems: 'center',
+                }}
+              >
+                {promptEdit.endImagePath ? (
+                  <ImageThumb
+                    key={`${promptEdit.endImagePath}|${promptEdit.endImageName || ''}`}
+                    path={promptEdit.endImagePath}
+                    version={promptEdit.endImageName || ''}
+                    thumbHeight={72}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      width: 46,
+                      height: 72,
+                      borderRadius: 6,
+                      background: '#f1f5f9',
+                      border: '1px dashed #cbd5e1',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: 11,
+                      color: '#64748b',
+                      flex: 'none',
+                    }}
+                  >
+                    单图
+                  </div>
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, flexWrap: 'wrap' }}>
+                    <Text strong style={{ fontSize: 12.5 }}>
+                      {(promptEdit.mode || settings?.mode) === 'VIDEO_FRAMES'
+                        ? '尾帧图片（第 2 张图 · 可选）：'
+                        : '第 2 张参考图（可选）：'}
+                    </Text>
+                    <Button
+                      size="small"
+                      onClick={async () => {
+                        const res = await IPC.send('flowPoolPickRowImage', {
+                          currentImagePath: promptEdit.endImagePath || promptEdit.imagePath,
+                          slot: 'end',
+                        });
+                        if (!res?.canceled && res?.imagePath && res?.imageName) {
+                          setPromptEdit((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  endImagePath: res.imagePath,
+                                  endImageName: res.imageName!,
+                                }
+                              : null,
+                          );
+                          loadSiblingImagesFor(res.imagePath, promptEdit.groupName);
+                          message.success(`🖼 已选择第 2 张图：${res.imageName}`);
+                        }
+                      }}
+                    >
+                      📂 选择第 2 张图…
+                    </Button>
+                    {promptEdit.endImageName || promptEdit.endImagePath ? (
+                      <>
+                        <Button
+                          size="small"
+                          onClick={() =>
+                            setPromptEdit((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    imageName: prev.endImageName || '',
+                                    imagePath: prev.endImagePath,
+                                    endImageName: prev.imageName || '',
+                                    endImagePath: prev.imagePath,
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          ⇄ 互换顺序
+                        </Button>
+                        <Button
+                          size="small"
+                          danger
+                          onClick={() =>
+                            setPromptEdit((prev) =>
+                              prev ? { ...prev, endImageName: '', endImagePath: undefined } : null,
+                            )
+                          }
+                        >
+                          ✕ 移除图2
+                        </Button>
+                      </>
+                    ) : null}
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                    <div>
+                      <Text type="secondary" style={{ display: 'block', marginBottom: 3, fontSize: 12 }}>
+                        第 2 张图名字（空白/尾帧列 · 留空则单图生成）：
+                      </Text>
+                      <Input
+                        placeholder="留空为单图，可输入尾帧文件名自动匹配"
+                        value={promptEdit.endImageName || ''}
+                        onChange={(e) => {
+                          const nextName = e.target.value;
+                          const matchedSibling = siblingImages.find(
+                            (img) => img.name.toLowerCase() === nextName.trim().toLowerCase(),
+                          );
+                          setPromptEdit({
+                            ...promptEdit,
+                            endImageName: nextName,
+                            endImagePath: !nextName.trim()
+                              ? undefined
+                              : matchedSibling
+                                ? matchedSibling.path
+                                : undefined,
+                          });
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <Text type="secondary" style={{ display: 'block', marginBottom: 3, fontSize: 12 }}>
+                        本行生成模式（默认跟随全局 · 可单行覆盖）：
+                      </Text>
+                      <Segmented
+                        size="small"
+                        block
+                        value={promptEdit.mode || 'GLOBAL'}
+                        options={[
+                          { label: `跟随全局(${settings?.mode === 'VIDEO_FRAMES' ? '帧' : '素材'})`, value: 'GLOBAL' },
+                          { label: '🎞 帧(首尾)', value: 'VIDEO_FRAMES' },
+                          { label: '🧩 素材', value: 'VIDEO_REFERENCES' },
+                        ]}
+                        onChange={(v) =>
+                          setPromptEdit({
+                            ...promptEdit,
+                            mode: v === 'GLOBAL' ? undefined : (v as 'VIDEO_FRAMES' | 'VIDEO_REFERENCES'),
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* 同文件夹图片缩略图一键切换条（保持原图比例展示 + 悬浮看大图） */}
               {siblingImages.length > 0 ? (
                 <div style={{ borderTop: '1px dashed #cbd5e1', paddingTop: 8 }}>
-                  <Text type="secondary" style={{ display: 'block', marginBottom: 6, fontSize: 12 }}>
-                    📸 同文件夹图片快速点选（共 {siblingImages.length} 张 · 原图比例展示 · 悬停可看大图 · 点击直接切换并自动更新「图片名字」）：
-                  </Text>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      📸 同文件夹图片快速点选（共 {siblingImages.length} 张 · 悬停看大图 · 点击填入所选槽位）：
+                    </Text>
+                    <Segmented
+                      size="small"
+                      value={siblingPickTarget}
+                      options={[
+                        {
+                          label: (promptEdit.mode || settings?.mode) === 'VIDEO_FRAMES' ? '点击填入：首帧(图1)' : '点击填入：图1',
+                          value: 'primary',
+                        },
+                        {
+                          label: (promptEdit.mode || settings?.mode) === 'VIDEO_FRAMES' ? '点击填入：尾帧(图2)' : '点击填入：图2',
+                          value: 'end',
+                        },
+                      ]}
+                      onChange={(v) => setSiblingPickTarget(v as 'primary' | 'end')}
+                    />
+                  </div>
                   <div
                     style={{
                       display: 'flex',
@@ -7879,9 +8576,14 @@ export default function FlowPool() {
                     }}
                   >
                     {siblingImages.map((img) => {
-                      const isCurrent =
+                      const isPrimary =
                         img.path === promptEdit.imagePath ||
                         img.name.toLowerCase() === (promptEdit.imageName || '').trim().toLowerCase();
+                      const isEnd =
+                        Boolean(promptEdit.endImagePath || promptEdit.endImageName) &&
+                        (img.path === promptEdit.endImagePath ||
+                          img.name.toLowerCase() === (promptEdit.endImageName || '').trim().toLowerCase());
+                      const isCurrent = isPrimary || isEnd;
                       const src = mediaUrl(img.path, (img as any).mtimeMs || img.name);
                       return (
                         <Popover
@@ -7916,11 +8618,19 @@ export default function FlowPool() {
                         >
                           <div
                             onClick={() => {
-                              setPromptEdit({
-                                ...promptEdit,
-                                imagePath: img.path,
-                                imageName: img.name,
-                              });
+                              if (siblingPickTarget === 'end') {
+                                setPromptEdit({
+                                  ...promptEdit,
+                                  endImagePath: img.path,
+                                  endImageName: img.name,
+                                });
+                              } else {
+                                setPromptEdit({
+                                  ...promptEdit,
+                                  imagePath: img.path,
+                                  imageName: img.name,
+                                });
+                              }
                             }}
                             style={{
                               flex: 'none',
@@ -7929,8 +8639,12 @@ export default function FlowPool() {
                               padding: 5,
                               borderRadius: 8,
                               cursor: 'pointer',
-                              border: isCurrent ? '2px solid #7c3aed' : '1px solid #cbd5e1',
-                              background: isCurrent ? '#ede9fe' : '#ffffff',
+                              border: isPrimary
+                                ? '2px solid #7c3aed'
+                                : isEnd
+                                  ? '2px solid #db2777'
+                                  : '1px solid #cbd5e1',
+                              background: isPrimary ? '#ede9fe' : isEnd ? '#fce7f3' : '#ffffff',
                               boxShadow: isCurrent ? '0 2px 6px rgba(124, 58, 237, 0.22)' : 'none',
                               textAlign: 'center',
                               transition: 'all .15s',
@@ -8023,6 +8737,33 @@ export default function FlowPool() {
                 ) : null}
               </div>
             ) : null}
+
+            {(() => {
+              const editTargetRow = rows.find((r) => r.id === promptEdit.rowId);
+              return (
+                <PromptVersionBar
+                  row={editTargetRow}
+                  currentInputPrompt={promptEdit.prompt}
+                  onSelectVersion={(entry) =>
+                    setPromptEdit({
+                      ...promptEdit,
+                      prompt: entry.prompt,
+                      targetVersion: entry.version,
+                    })
+                  }
+                  keepOldVideo={Boolean(promptEdit.keepOldVideo)}
+                  onChangeKeepOldVideo={(checked) =>
+                    setPromptEdit({ ...promptEdit, keepOldVideo: checked })
+                  }
+                  hasExistingVideo={Boolean(
+                    editTargetRow?.outputPath ||
+                      (editTargetRow?.outputPaths && editTargetRow.outputPaths.length > 0) ||
+                      editTargetRow?.rejectedOutputPath,
+                  )}
+                  isSplitNew={promptEdit.isSplitNew}
+                />
+              );
+            })()}
 
             <div>
               <Text type="secondary" style={{ display: 'block', marginBottom: 4, fontSize: 12 }}>

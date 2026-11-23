@@ -218,6 +218,7 @@ export async function performGoogleAccountLogin(
   let passwordInteractionFailures = 0;
   let identifierSubmits = 0;
   let chooserAttempts = 0;
+  let unknownErrorRetries = 0;
   const noNeedCountUrlMatch = [
     'challenge/kpe',
     'challenge/ipe/verify',
@@ -255,6 +256,64 @@ export async function performGoogleAccountLogin(
       continue;
     }
     if (await dismissGoogleOptionalPrompt(page)) continue;
+
+    // Google 偶发「出了点问题 / Something went wrong — 请重试 [下一步]」临时报错页：自动点「下一步/重试」（兼容多语言 + 单按钮兜底，最多自动重试 3 次）
+    const isGoogleTransientError =
+      /\/(?:unknownerror|rejected|error)(?:\/|$)/i.test(url) ||
+      (url.includes('accounts.google.com') &&
+        (await page
+          .evaluate(() => {
+            const hasAuthInput = Boolean(
+              document.querySelector(
+                'input[type="email"], input#identifierId, input[type="password"], input[name="Passwd"], input#totpPin, input[name="totpPin"]',
+              ),
+            );
+            if (hasAuthInput) return false;
+            const txt = (document.body?.innerText || '').replace(/\s+/g, ' ');
+            return /(出了点问题|出了點問題|发生错误|發生錯誤|Something went wrong|Sorry,\s*something went wrong|Une erreur s.?est produite|Se ha producido un error|Ein Fehler ist aufgetreten|Si è verificato un errore|Er is iets misgegaan|Coś poszło nie tak|Bir sorun oluştu|Terjadi kesalahan|เกิดข้อผิดพลาด|問題が発生しました|문제가 발생했습니다|Произошла ошибка|Đã xảy ra lỗi)/i.test(
+              txt,
+            );
+          })
+          .catch(() => false)));
+
+    if (isGoogleTransientError) {
+      if (++unknownErrorRetries <= 3) {
+        const clickedNext = await page
+          .evaluate(() => {
+            const isVis = (el: Element | null): el is HTMLElement => {
+              if (!el || !(el instanceof HTMLElement)) return false;
+              const st = window.getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+              const r = el.getBoundingClientRect();
+              return r.width >= 36 && r.height >= 24;
+            };
+            const nextRe =
+              /^(下一步|继续|繼續|重试|重試|再试一次|再試一次|Next|Try again|Retry|Continue|Suivant|Réessayer|Siguiente|Reintentar|Weiter|Erneut versuchen|Avanti|Riprova|Volgende|Dalej|İleri|Berikutnya|ถัดไป|次へ|再試行|다음|다시 시도|Далее|Повторить|Tiếp theo|Thử lại|التالي)$/i;
+            const btns = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"]')).filter(
+              (el): el is HTMLElement => {
+                if (!isVis(el)) return false;
+                if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                return t.length > 0 && t.length < 40;
+              },
+            );
+            const hit =
+              btns.find((b) => nextRe.test((b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim())) ||
+              btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0];
+            if (!hit) return false;
+            hit.click();
+            return true;
+          })
+          .catch(() => false);
+        await sleep(2);
+        if (!clickedNext || /\/(?:unknownerror|rejected|error)(?:\/|$)/i.test(page.url())) {
+          await page.goto(GOOGLE_ACCOUNT_CHOOSER_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+          await sleep(1.5);
+        }
+        retryCount = 0;
+        continue;
+      }
+    }
 
     if (url === lastUrl && retryCount !== -1 && !isIdentifierPage) {
       if (retryCount > 15) {
@@ -406,8 +465,13 @@ export async function performGoogleAccountLogin(
         await telInput.waitFor({ state: 'visible', timeout: 10000 });
 
         let ok = false;
+        const cleanSecret = loginTwoStepCode.replace(/[\s-]+/g, '').toUpperCase();
         for (let i = 0; i < 3; i++) {
-          const code = totp(loginTwoStepCode.replaceAll(' ', ''));
+          const remaining = 30 - (Math.floor(Date.now() / 1000) % 30);
+          if (remaining <= 2) {
+            await sleep(remaining + 0.5);
+          }
+          const code = String(totp(cleanSecret) || '').replace(/\D/g, '').padStart(6, '0');
           await telInput.fill('');
           await telInput.type(code, { delay: 50 });
           await sleep(0.5);
@@ -534,6 +598,53 @@ export async function performGoogleAccountLogin(
     // 辅助邮箱、住址等补充资料页：快速识别跳过按钮，没有再交给人工。
     if (await dismissGoogleOptionalPrompt(page) || await waitAndClickSkip()) {
       continue;
+    }
+
+    // 尝试点击“试试其他方式”绕开二维码/Passkey；若确实没有其他方式且页面显示手机扫码二维码验证，则直接失败并记录，不阻塞批量队列
+    if (url.includes('challenge/')) {
+      const qrCheck = await page.evaluate(() => {
+        const txt = (document.body?.innerText || '').slice(0, 1500);
+        const isQr =
+          /扫描.*二维码|扫.*二维码|使用.*手机.*扫描|Scan.*QR\s*code/i.test(txt) ||
+          location.href.includes('challenge/qr');
+        const hasInput = Array.from(
+          document.querySelectorAll('input[type="password"], input[type="email"], input#totpPin, input[name="totpPin"]'),
+        ).some((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        return { isQr: isQr && !hasInput };
+      }).catch(() => ({ isQr: false }));
+      if (qrCheck.isQr) {
+        const tryOtherRe =
+          /试试其他|尝试其他|其他登录方式|其他登入方式|改用其他|嘗試其他|使用其他方式|Try another way|More ways to verify/i;
+        const tryOtherBtn = page.getByRole('button', { name: tryOtherRe }).first();
+        const tryOtherLink = page
+          .locator('button, [role="button"], [role="link"], a')
+          .filter({ hasText: tryOtherRe })
+          .first();
+        if (await tryOtherBtn.isVisible().catch(() => false)) {
+          await tryOtherBtn.click().catch(() => {});
+          await sleep(1.2);
+          lastUrl = '';
+          continue;
+        }
+        if (await tryOtherLink.isVisible().catch(() => false)) {
+          await tryOtherLink.click().catch(() => {});
+          await sleep(1.2);
+          lastUrl = '';
+          continue;
+        }
+        if (await isElementExist('try-other-login-methods')) {
+          await clickBySelector('try-other-login-methods').catch(() => {});
+          await sleep(1.2);
+          lastUrl = '';
+          continue;
+        }
+        const error = new Error('需要二维码验证：Google 登录需要手机扫描二维码');
+        callbacks?.onError?.(error);
+        throw error;
+      }
     }
 
     await waitForManualVerification(url);

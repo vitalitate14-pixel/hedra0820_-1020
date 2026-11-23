@@ -1,0 +1,923 @@
+/* eslint-disable no-undef */
+(() => {
+  const DEFAULT_COLORS = ['blue', 'turquoise', 'green', 'yellow', 'orange', 'red', 'pink', 'purple'];
+  const DEFAULT_ICONS = ['circle', 'briefcase', 'dollar', 'cart', 'vacation', 'gift', 'food', 'fruit'];
+
+  let ffInstanceId = 'ff-1';
+  let wsPort = 18198;
+  let ws = null;
+  let reconnectTimer = null;
+  let statePushTimer = null;
+  let epIdx = 0;
+  let outReqSeq = 1;
+
+  const containerByStoreId = new Map();
+  const containerByName = new Map();
+  /** storeId -> { accountId, email, containerName, autoSubmitUntil } */
+  const accountByStoreId = new Map();
+  /** storeId -> { accountId, email, password, hasTotp, containerName, autoRedirectMuse, expiresAt } */
+  const pendingLoginByStoreId = new Map();
+  /** reqId -> { resolve, timer } 用于向主进程发起反向查询（如实时计算 2FA TOTP） */
+  const pendingServerCalls = new Map();
+
+  async function loadMeta() {
+    try {
+      const resp = await fetch(browser.runtime.getURL('ff-meta.json'));
+      if (resp.ok) {
+        const meta = await resp.json();
+        if (meta && meta.ffInstanceId) ffInstanceId = String(meta.ffInstanceId);
+        if (meta && Number(meta.wsPort) > 0) wsPort = Number(meta.wsPort);
+      }
+    } catch (_) {}
+  }
+
+  async function refreshContainers() {
+    try {
+      const list = await browser.contextualIdentities.query({});
+      containerByStoreId.clear();
+      containerByName.clear();
+      for (const c of list) {
+        containerByStoreId.set(c.cookieStoreId, c);
+        if (c.name) containerByName.set(c.name, c);
+      }
+      return list;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function ensureContainer(name, colorHint, iconHint) {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) throw new Error('Container name cannot be empty');
+    await refreshContainers();
+    const existing = containerByName.get(cleanName);
+    if (existing) return existing;
+
+    const idx = containerByStoreId.size;
+    const color = DEFAULT_COLORS.includes(colorHint) ? colorHint : DEFAULT_COLORS[idx % DEFAULT_COLORS.length];
+    const icon = DEFAULT_ICONS.includes(iconHint) ? iconHint : DEFAULT_ICONS[idx % DEFAULT_ICONS.length];
+    const created = await browser.contextualIdentities.create({
+      name: cleanName,
+      color,
+      icon,
+    });
+    containerByStoreId.set(created.cookieStoreId, created);
+    containerByName.set(created.name, created);
+    return created;
+  }
+
+  // 批量注册时为每个注册容器单独弹出的窗口 id（主窗口选取时排除，避免邮箱页塞进注册小窗）
+  const signupWindowIds = new Set();
+  let signupWindowSeq = 0;
+  try {
+    browser.windows.onRemoved.addListener((wid) => signupWindowIds.delete(wid));
+  } catch (_) {}
+
+  async function ensureNormalWindow(focusWindow = false) {
+    const wins = await browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
+    const normal = wins.find((w) => !w.incognito && !signupWindowIds.has(w.id)) || wins.find((w) => !w.incognito);
+    if (normal) return normal;
+    return browser.windows.create({ url: 'about:blank', focused: Boolean(focusWindow) });
+  }
+
+  async function resolveStoreIdsFromParams(params) {
+    await refreshContainers();
+    const storeIdSet = new Set(
+      Array.isArray(params?.cookieStoreIds) ? params.cookieStoreIds.map(String).filter(Boolean) : [],
+    );
+    if (params?.cookieStoreId) {
+      storeIdSet.add(String(params.cookieStoreId).trim());
+    }
+    const resolvedStoreMap = {};
+    const names = Array.isArray(params?.containerNames) ? params.containerNames.map(String).filter(Boolean) : [];
+    if (params?.containerName) {
+      names.push(String(params.containerName).trim());
+    }
+    for (const name of names) {
+      const c = containerByName.get(name);
+      if (c && c.cookieStoreId) {
+        storeIdSet.add(c.cookieStoreId);
+        resolvedStoreMap[name] = c.cookieStoreId;
+      }
+    }
+    return { storeIdSet, resolvedStoreMap };
+  }
+
+  async function collectState() {
+    const containers = await refreshContainers();
+    const tabs = await browser.tabs.query({});
+    const containerInfos = await Promise.all(
+      containers.map(async (c) => {
+        let hasMuseSession = false;
+        try {
+          const cks = await browser.cookies.getAll({ storeId: c.cookieStoreId, name: 'hatch_sess' });
+          hasMuseSession =
+            Array.isArray(cks) &&
+            cks.some((ck) => ck && ck.value && /muse\.ai/i.test(String(ck.domain || '')));
+        } catch (_) {}
+        return {
+          cookieStoreId: c.cookieStoreId,
+          name: c.name,
+          color: c.color,
+          icon: c.icon,
+          hasMuseSession,
+        };
+      }),
+    );
+    return {
+      ffInstanceId,
+      containers: containerInfos,
+      tabs: tabs.map((t) => {
+        const c = containerByStoreId.get(t.cookieStoreId);
+        return {
+          tabId: t.id,
+          windowId: t.windowId,
+          cookieStoreId: t.cookieStoreId,
+          containerName: c ? c.name : '',
+          url: t.url || '',
+          title: t.title || '',
+          active: Boolean(t.active),
+          discarded: Boolean(t.discarded),
+        };
+      }),
+    };
+  }
+
+  function sendWs(payload) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function callServer(type, payload, timeoutMs = 6000) {
+    return new Promise((resolve) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        resolve({ ok: false, error: '未连接主控服务' });
+        return;
+      }
+      const reqId = `ff_srv_${Date.now()}_${outReqSeq++}`;
+      const timer = setTimeout(() => {
+        pendingServerCalls.delete(reqId);
+        resolve({ ok: false, error: '请求主控服务超时' });
+      }, timeoutMs);
+      pendingServerCalls.set(reqId, { resolve, timer });
+      const ok = sendWs({
+        type,
+        ffInstanceId,
+        ff_req_id: reqId,
+        ...payload,
+      });
+      if (!ok) {
+        clearTimeout(timer);
+        pendingServerCalls.delete(reqId);
+        resolve({ ok: false, error: '发送请求失败' });
+      }
+    });
+  }
+
+  function scheduleStatePush(delayMs = 250) {
+    if (statePushTimer) clearTimeout(statePushTimer);
+    statePushTimer = setTimeout(async () => {
+      statePushTimer = null;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const state = await collectState();
+      sendWs({
+        type: 'ff_controller_state',
+        ffInstanceId,
+        data: state,
+      });
+    }, delayMs);
+  }
+
+  async function openContainerTab(params) {
+    const targetUrl = String(params?.url || 'https://muse.ai/').trim() || 'https://muse.ai/';
+    const active = params?.active !== false;
+    const focusWindow = Boolean(params?.focusWindow);
+    const reuseExisting = params?.reuseExisting !== false;
+    const reuseOnlySameHost = Boolean(params?.reuseOnlySameHost);
+
+    let storeId = String(params?.cookieStoreId || '').trim();
+    let containerName = String(params?.containerName || '').trim();
+
+    await refreshContainers();
+    if (storeId && !containerByStoreId.has(storeId) && containerName) {
+      const created = await ensureContainer(containerName, params?.color, params?.icon);
+      storeId = created.cookieStoreId;
+    } else if (!storeId && containerName) {
+      const created = await ensureContainer(containerName, params?.color, params?.icon);
+      storeId = created.cookieStoreId;
+    } else if (storeId && containerByStoreId.has(storeId)) {
+      containerName = containerByStoreId.get(storeId).name;
+    }
+
+    if (!storeId) {
+      return { ok: false, error: '未指定有效的 Firefox 容器身份' };
+    }
+
+    if (params?.email || params?.accountId) {
+      const prevAcc = accountByStoreId.get(storeId) || {};
+      accountByStoreId.set(storeId, {
+        accountId: Number(params.accountId) || prevAcc.accountId || 0,
+        email: String(params.email || prevAcc.email || '').trim(),
+        containerName: containerName || prevAcc.containerName || '',
+        autoSubmitUntil: params.autoSubmitMuseEmail ? Date.now() + 20 * 1000 : prevAcc.autoSubmitUntil || 0,
+      });
+    }
+
+    // 单独窗口模式：该容器标签独占一个小窗口，始终是本窗口的可见标签，不会被其它任务切到后台
+    if (params?.newWindow) {
+      const slot = signupWindowSeq++ % 6;
+      const geo = { width: 980, height: 820, left: 60 + slot * 50, top: 50 + slot * 36 };
+      let created = null;
+      try {
+        created = await browser.windows.create({ url: targetUrl, cookieStoreId: storeId, focused: Boolean(focusWindow), ...geo });
+      } catch (_) {
+        try {
+          created = await browser.windows.create({ url: targetUrl, cookieStoreId: storeId, ...geo });
+        } catch (_) {
+          created = null;
+        }
+      }
+      const newTab = created && Array.isArray(created.tabs) ? created.tabs[0] : null;
+      if (created && newTab) {
+        signupWindowIds.add(created.id);
+        scheduleStatePush(300);
+        return {
+          ok: true,
+          reused: false,
+          tabId: newTab.id,
+          windowId: created.id,
+          cookieStoreId: storeId,
+          containerName,
+          separateWindow: true,
+        };
+      }
+      // 创建失败则回退为主窗口内标签页
+    }
+
+    const win = await ensureNormalWindow(focusWindow);
+    const existingTabs = await browser.tabs.query({ cookieStoreId: storeId });
+
+    if (reuseExisting && existingTabs.length > 0) {
+      const targetHost = (() => {
+        try {
+          return new URL(targetUrl).hostname.toLowerCase();
+        } catch {
+          return '';
+        }
+      })();
+      const matching = existingTabs.find((t) => {
+        try {
+          const u = new URL(t.url || '');
+          if (!targetHost) return true;
+          return u.hostname.toLowerCase() === targetHost || u.hostname.toLowerCase().endsWith('.' + targetHost);
+        } catch {
+          return false;
+        }
+      });
+      const chosen = matching || (reuseOnlySameHost ? null : existingTabs[0]);
+      if (chosen) {
+        if (!matching) {
+          await browser.tabs.update(chosen.id, { url: targetUrl, active });
+        } else if (active) {
+          await browser.tabs.update(chosen.id, { active: true });
+        } else if (chosen.discarded) {
+          await browser.tabs.reload(chosen.id).catch(() => {});
+        }
+        if (active && focusWindow) {
+          await browser.windows.update(chosen.windowId, { focused: true }).catch(() => {});
+        }
+        scheduleStatePush(300);
+        return {
+          ok: true,
+          reused: true,
+          tabId: chosen.id,
+          windowId: chosen.windowId,
+          cookieStoreId: storeId,
+          containerName,
+        };
+      }
+    }
+
+    const tab = await browser.tabs.create({
+      windowId: win.id,
+      url: targetUrl,
+      cookieStoreId: storeId,
+      active,
+    });
+
+    // 关闭默认新建窗口自带的空白 about:blank 标签页（保留新容器标签即可）
+    try {
+      const allInWin = await browser.tabs.query({ windowId: win.id });
+      const blanks = allInWin.filter(
+        (t) =>
+          t.id !== tab.id &&
+          t.cookieStoreId === 'firefox-default' &&
+          (t.url === 'about:blank' || t.url === 'about:newtab'),
+      );
+      if (blanks.length > 0 && allInWin.length > blanks.length) {
+        await browser.tabs.remove(blanks.map((b) => b.id)).catch(() => {});
+      }
+    } catch (_) {}
+
+    if (active && focusWindow) {
+      await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    }
+    scheduleStatePush(300);
+    return {
+      ok: true,
+      reused: false,
+      tabId: tab.id,
+      windowId: tab.windowId,
+      cookieStoreId: storeId,
+      containerName,
+    };
+  }
+
+  async function closeContainerTabs(params) {
+    const tabIdSet = new Set(Array.isArray(params?.tabIds) ? params.tabIds.map(Number).filter(Number.isFinite) : []);
+    const { storeIdSet, resolvedStoreMap } = await resolveStoreIdsFromParams(params);
+    const allTabs = await browser.tabs.query({});
+    const targets = allTabs.filter((t) => tabIdSet.has(t.id) || storeIdSet.has(t.cookieStoreId));
+    if (!targets.length) return { ok: true, closedCount: 0, resolvedStoreMap };
+
+    // 防止关掉最后一个标签导致整个 Firefox 浏览器窗口退出，关前按窗口保底一个 about:blank 锚点页
+    const targetsByWin = new Map();
+    for (const t of targets) {
+      if (!targetsByWin.has(t.windowId)) targetsByWin.set(t.windowId, []);
+      targetsByWin.get(t.windowId).push(t.id);
+    }
+
+    let closedCount = 0;
+    for (const [winId, ids] of targetsByWin.entries()) {
+      const winTabs = allTabs.filter((t) => t.windowId === winId);
+      const remaining = winTabs.filter((t) => !ids.includes(t.id));
+      if (remaining.length === 0) {
+        await browser.tabs.create({ windowId: winId, url: 'about:blank', active: false }).catch(() => {});
+      }
+      await browser.tabs.remove(ids).catch(() => {});
+      closedCount += ids.length;
+    }
+
+    scheduleStatePush(250);
+    return { ok: true, closedCount, resolvedStoreMap };
+  }
+
+  async function handleCommand(msg) {
+    if (msg && msg.ff_resp_id && pendingServerCalls.has(msg.ff_resp_id)) {
+      const item = pendingServerCalls.get(msg.ff_resp_id);
+      clearTimeout(item.timer);
+      pendingServerCalls.delete(msg.ff_resp_id);
+      item.resolve(msg);
+      return;
+    }
+
+    const action = msg && (msg.action || msg.type);
+    const reqId = (msg && msg.request_id) || '';
+    const params = (msg && msg.params) || {};
+
+    if (action === 'ping') {
+      sendWs({ type: 'pong', ffInstanceId });
+      return;
+    }
+
+    if (action === 'server_hello') {
+      const state = await collectState();
+      sendWs({
+        type: 'ff_controller_online',
+        ffInstanceId,
+        data: state,
+      });
+      return;
+    }
+
+    try {
+      if (action === 'ff_sync_containers') {
+        const reqList = Array.isArray(params?.containers) ? params.containers : [];
+        const containerMap = {};
+        for (const item of reqList) {
+          const name = typeof item === 'string' ? item : item?.name;
+          if (!name) continue;
+          const c = await ensureContainer(name, item?.color, item?.icon);
+          containerMap[name] = c.cookieStoreId;
+          if (item && typeof item === 'object' && (item.email || item.accountId)) {
+            const prevAcc = accountByStoreId.get(c.cookieStoreId) || {};
+            accountByStoreId.set(c.cookieStoreId, {
+              accountId: Number(item.accountId) || prevAcc.accountId || 0,
+              email: String(item.email || prevAcc.email || '').trim(),
+              containerName: name,
+              autoSubmitUntil: prevAcc.autoSubmitUntil || 0,
+            });
+          }
+        }
+        const state = await collectState();
+        if (reqId) sendWs({ request_id: reqId, ok: true, containerMap, data: state });
+        return;
+      }
+
+      if (action === 'ff_list_state') {
+        const state = await collectState();
+        if (reqId) sendWs({ request_id: reqId, ok: true, data: state });
+        return;
+      }
+
+      if (action === 'ff_open_tab') {
+        const res = await openContainerTab(params);
+        if (reqId) sendWs({ request_id: reqId, ...res });
+        return;
+      }
+
+      if (action === 'ff_arm_login_helper') {
+        let openRes = {
+          ok: true,
+          cookieStoreId: String(params?.cookieStoreId || ''),
+          containerName: String(params?.containerName || ''),
+          tabId: 0,
+        };
+        if (params?.noOpenTab) {
+          await refreshContainers();
+          if (!openRes.cookieStoreId && openRes.containerName) {
+            const c = await ensureContainer(openRes.containerName);
+            openRes.cookieStoreId = c.cookieStoreId;
+          }
+        } else {
+          openRes = await openContainerTab({
+            containerName: params?.containerName,
+            cookieStoreId: params?.cookieStoreId,
+            url: params?.url || 'https://accounts.google.com/ServiceLogin?hl=zh-CN',
+            active: params?.active !== false,
+            focusWindow: params?.focusWindow !== false,
+            reuseExisting: params?.reuseExisting !== false,
+            reuseOnlySameHost: Boolean(params?.reuseOnlySameHost),
+          });
+        }
+        if (openRes.ok && openRes.cookieStoreId) {
+          pendingLoginByStoreId.set(openRes.cookieStoreId, {
+            accountId: Number(params?.accountId) || 0,
+            email: String(params?.email || ''),
+            password: String(params?.password || ''),
+            hasTotp: Boolean(params?.hasTotp),
+            containerName: openRes.containerName || String(params?.containerName || ''),
+            autoRedirectMuse: params?.autoRedirectMuse !== false,
+            expiresAt: Date.now() + 15 * 60 * 1000,
+          });
+        }
+        if (reqId) sendWs({ request_id: reqId, ...openRes });
+        return;
+      }
+
+      if (action === 'ff_navigate_tab') {
+        const tabId = Number(params?.tabId);
+        const url = String(params?.url || '');
+        if (!Number.isFinite(tabId) || tabId <= 0 || !url) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '缺少 tabId 或 url' });
+          return;
+        }
+        const updateProps = { url };
+        if (typeof params?.active === 'boolean') updateProps.active = params.active;
+        const tab = await browser.tabs.update(tabId, updateProps);
+        scheduleStatePush(250);
+        if (reqId) sendWs({ request_id: reqId, ok: true, tabId: tab.id, url: tab.url || url });
+        return;
+      }
+
+      if (action === 'ff_close_tab_id') {
+        const tabId = Number(params?.tabId);
+        if (!Number.isFinite(tabId) || tabId <= 0) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '缺少 tabId' });
+          return;
+        }
+        const tInfo = await browser.tabs.get(tabId).catch(() => null);
+        if (!tInfo) {
+          if (reqId) sendWs({ request_id: reqId, ok: true, closedCount: 0 });
+          return;
+        }
+        const winTabs = await browser.tabs.query({ windowId: tInfo.windowId });
+        if (winTabs.length <= 1) {
+          await browser.tabs.create({ windowId: tInfo.windowId, url: 'about:blank', active: false }).catch(() => {});
+        }
+        await browser.tabs.remove(tabId).catch(() => {});
+        scheduleStatePush(250);
+        if (reqId) sendWs({ request_id: reqId, ok: true, closedCount: 1 });
+        return;
+      }
+
+      if (action === 'ff_list_container_tabs') {
+        const { storeIdSet, resolvedStoreMap } = await resolveStoreIdsFromParams(params);
+        const allTabs = await browser.tabs.query({});
+        const tabs = allTabs
+          .filter((t) => storeIdSet.has(t.cookieStoreId))
+          .map((t) => ({
+            tabId: t.id,
+            windowId: t.windowId,
+            cookieStoreId: t.cookieStoreId,
+            containerName: (containerByStoreId.get(t.cookieStoreId) || {}).name || '',
+            url: t.url || '',
+            title: t.title || '',
+            active: Boolean(t.active),
+            discarded: Boolean(t.discarded),
+          }));
+        if (reqId) sendWs({ request_id: reqId, ok: true, tabs, resolvedStoreMap });
+        return;
+      }
+
+      if (action === 'ff_close_tabs') {
+        const res = await closeContainerTabs(params);
+        if (reqId) sendWs({ request_id: reqId, ...res });
+        return;
+      }
+
+      if (action === 'ff_discard_tabs') {
+        const { storeIdSet, resolvedStoreMap } = await resolveStoreIdsFromParams(params);
+        const allTabs = await browser.tabs.query({});
+        const targets = allTabs.filter((t) => !t.active && !t.discarded && storeIdSet.has(t.cookieStoreId));
+        if (targets.length > 0 && typeof browser.tabs.discard === 'function') {
+          await browser.tabs.discard(targets.map((t) => t.id)).catch(() => {});
+        }
+        scheduleStatePush(250);
+        if (reqId) sendWs({ request_id: reqId, ok: true, discardedCount: targets.length, resolvedStoreMap });
+        return;
+      }
+
+      if (action === 'ff_reload_tab') {
+        const tabIds = Array.isArray(params?.tabIds) ? params.tabIds.map(Number).filter(Number.isFinite) : [];
+        const { storeIdSet, resolvedStoreMap } = await resolveStoreIdsFromParams(params);
+        const allTabs = await browser.tabs.query({});
+        const targets =
+          tabIds.length > 0
+            ? allTabs.filter((t) => tabIds.includes(t.id))
+            : allTabs.filter((t) => storeIdSet.has(t.cookieStoreId));
+        for (const t of targets) {
+          const isMuse = /muse\.ai/i.test(t.url || '');
+          if (!isMuse && params?.fallbackUrl) {
+            await browser.tabs.update(t.id, { url: params.fallbackUrl });
+          } else {
+            await browser.tabs.reload(t.id);
+          }
+        }
+        if (reqId) {
+          sendWs({
+            request_id: reqId,
+            ok: targets.length > 0,
+            reloadedCount: targets.length,
+            resolvedStoreMap,
+          });
+        }
+        return;
+      }
+
+      if (action === 'ff_set_cookies') {
+        const containerName = String(params?.containerName || '').trim();
+        const rawCookies = Array.isArray(params?.cookies) ? params.cookies : [];
+        if (!containerName) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '缺少 containerName' });
+          return;
+        }
+        const c = await ensureContainer(containerName, params?.color, params?.icon);
+        let setCount = 0;
+        for (const ck of rawCookies) {
+          if (!ck || !ck.name) continue;
+          const rawHost = String(ck.host || '.muse.ai');
+          const cleanHost = rawHost.replace(/^\.+/, '');
+          const isSec = ck.isSecure !== false;
+          const url = `${isSec ? 'https' : 'http'}://${cleanHost}${ck.path || '/'}`;
+          const sameSiteMap = { 0: 'no_restriction', 1: 'lax', 2: 'strict' };
+          const setDetails = {
+            url,
+            name: String(ck.name),
+            value: String(ck.value || ''),
+            path: String(ck.path || '/'),
+            secure: isSec,
+            httpOnly: Boolean(ck.isHttpOnly),
+            storeId: c.cookieStoreId,
+            sameSite: sameSiteMap[ck.sameSite] || (isSec ? 'no_restriction' : 'lax'),
+          };
+          if (!String(ck.name).startsWith('__Host-') && rawHost.startsWith('.')) {
+            setDetails.domain = rawHost;
+          }
+          const exp = Number(ck.expiry);
+          if (Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000)) {
+            setDetails.expirationDate = exp;
+          }
+          const ok = await browser.cookies.set(setDetails).then((r) => Boolean(r)).catch(() => false);
+          if (ok) setCount += 1;
+        }
+        scheduleStatePush(200);
+        if (reqId) sendWs({ request_id: reqId, ok: true, cookieStoreId: c.cookieStoreId, setCount });
+        return;
+      }
+
+      if (action === 'ff_pulse_tab') {
+        const tabId = Number(params?.tabId);
+        if (!Number.isFinite(tabId) || tabId <= 0) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '无效 tabId' });
+          return;
+        }
+        // 仅在火狐窗口内部切换当前可见标签页以完成渲染；若窗口被最小化则静默恢复 normal（绝不抢系统焦点）
+        const updatedTab = await browser.tabs.update(tabId, { active: true }).catch(() => null);
+        if (updatedTab && updatedTab.windowId) {
+          const win = await browser.windows.get(updatedTab.windowId).catch(() => null);
+          if (win && win.state === 'minimized') {
+            await browser.windows.update(updatedTab.windowId, { state: 'normal', focused: false }).catch(() => {});
+          }
+        }
+        if (reqId) sendWs({ request_id: reqId, ok: true, tabId });
+        return;
+      }
+
+      if (action === 'ff_focus_tab') {
+        const tabId = Number(params?.tabId);
+        const { storeIdSet, resolvedStoreMap } = await resolveStoreIdsFromParams(params);
+        let targetTab = null;
+        if (Number.isFinite(tabId) && tabId > 0) {
+          targetTab = await browser.tabs.get(tabId).catch(() => null);
+        }
+        if (!targetTab && storeIdSet.size > 0) {
+          const allTabs = await browser.tabs.query({});
+          const list = allTabs.filter((t) => storeIdSet.has(t.cookieStoreId));
+          targetTab = list.find((t) => /muse\.ai/i.test(t.url || '')) || list[0] || null;
+        }
+        if (!targetTab) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '未找到对应容器标签页', resolvedStoreMap });
+          return;
+        }
+        await browser.tabs.update(targetTab.id, { active: true });
+        await browser.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
+        if (reqId) {
+          sendWs({
+            request_id: reqId,
+            ok: true,
+            tabId: targetTab.id,
+            windowId: targetTab.windowId,
+            resolvedStoreMap,
+          });
+        }
+        return;
+      }
+
+      if (action === 'ff_capture_tab') {
+        let tabId = Number(params?.tabId);
+        if (!Number.isFinite(tabId) || tabId <= 0) {
+          const { storeIdSet } = await resolveStoreIdsFromParams(params);
+          if (storeIdSet.size > 0) {
+            const allTabs = await browser.tabs.query({});
+            const hit = allTabs.find((t) => storeIdSet.has(t.cookieStoreId));
+            if (hit) tabId = hit.id;
+          }
+        }
+        if (!Number.isFinite(tabId) || tabId <= 0 || typeof browser.tabs.captureTab !== 'function') {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '无法定位可截图的容器标签页' });
+          return;
+        }
+        const tabInfo = await browser.tabs.get(tabId).catch(() => null);
+        if (!tabInfo || tabInfo.discarded) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '标签页已休眠或关闭' });
+          return;
+        }
+        const quality = Math.max(25, Math.min(92, Math.round(Number(params?.quality) || 60)));
+        const reqWidth = Math.max(120, Math.min(1920, Number(params?.width) || 360));
+        const tabWidth = Number(tabInfo.width) || 1280;
+        const tabHeight = Number(tabInfo.height) || 800;
+        const scale = Math.max(0.15, Math.min(1, reqWidth / Math.max(320, tabWidth)));
+        const dataUrl = await browser.tabs.captureTab(tabId, {
+          format: 'jpeg',
+          quality,
+          scale,
+        });
+        const rawBase64 = String(dataUrl || '').replace(/^data:image\/[a-z+]+;base64,/i, '');
+        if (reqId) {
+          sendWs({
+            request_id: reqId,
+            ok: Boolean(rawBase64),
+            data: rawBase64,
+            deviceWidth: tabWidth,
+            deviceHeight: tabHeight,
+            url: tabInfo.url || '',
+            title: tabInfo.title || '',
+          });
+        }
+        return;
+      }
+
+      if (action === 'ff_prune_containers') {
+        const keepStoreIds = new Set(Array.isArray(params?.keepCookieStoreIds) ? params.keepCookieStoreIds.map(String) : []);
+        const keepNames = new Set(Array.isArray(params?.keepContainerNames) ? params.keepContainerNames.map(String) : []);
+        const allContainers = await refreshContainers();
+        const allTabs = await browser.tabs.query({});
+        let removedContainers = 0;
+        let closedTabs = 0;
+
+        for (const c of allContainers) {
+          if (keepStoreIds.has(c.cookieStoreId) || keepNames.has(c.name)) continue;
+          // 额外安全保护：若容器内本身含有 muse.ai 正式登录态 hatch_sess Cookie，也予以保留
+          const ck = await browser.cookies.getAll({ storeId: c.cookieStoreId, domain: 'muse.ai' }).catch(() => []);
+          if (Array.isArray(ck) && ck.some((item) => item && item.name === 'hatch_sess')) {
+            continue;
+          }
+          const cTabs = allTabs.filter((t) => t.cookieStoreId === c.cookieStoreId);
+          if (cTabs.length > 0) {
+            await browser.tabs.remove(cTabs.map((t) => t.id)).catch(() => {});
+            closedTabs += cTabs.length;
+          }
+          const ok = await browser.contextualIdentities.remove(c.cookieStoreId).then(() => true).catch(() => false);
+          if (ok) removedContainers += 1;
+        }
+        scheduleStatePush(150);
+        if (reqId) sendWs({ request_id: reqId, ok: true, removedContainers, closedTabs });
+        return;
+      }
+
+      if (action === 'ff_exec_in_tab') {
+        const tabId = Number(params?.tabId);
+        const code = String(params?.code || '');
+        if (!Number.isFinite(tabId) || !code) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '缺少 tabId 或执行脚本' });
+          return;
+        }
+        const runAt = String(params?.runAt || 'document_start');
+        const results = await browser.tabs.executeScript(tabId, { code, runAt });
+        if (reqId) sendWs({ request_id: reqId, ok: true, result: results && results[0] });
+        return;
+      }
+    } catch (err) {
+      if (reqId) sendWs({ request_id: reqId, ok: false, error: String(err && err.message ? err.message : err) });
+    }
+  }
+
+  function scheduleReconnect(delayMs = 2500) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connectWs, delayMs);
+  }
+
+  function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    const hosts = ['127.0.0.1', 'localhost', '[::1]'];
+    const host = hosts[epIdx % hosts.length];
+    epIdx = (epIdx + 1) % hosts.length;
+    const url = `ws://${host}:${wsPort}`;
+
+    try {
+      const sock = new WebSocket(url);
+      ws = sock;
+
+      sock.addEventListener('open', async () => {
+        if (ws !== sock) return;
+        const state = await collectState();
+        sendWs({
+          type: 'ff_controller_online',
+          ffInstanceId,
+          data: state,
+        });
+      });
+
+      sock.addEventListener('message', (ev) => {
+        if (ws !== sock) return;
+        try {
+          const msg = JSON.parse(String(ev.data || '{}'));
+          handleCommand(msg);
+        } catch (_) {}
+      });
+
+      sock.addEventListener('close', () => {
+        if (ws !== sock) return;
+        ws = null;
+        scheduleReconnect(2500);
+      });
+
+      sock.addEventListener('error', () => {
+        try {
+          sock.close();
+        } catch (_) {}
+      });
+    } catch (_) {
+      scheduleReconnect(3000);
+    }
+  }
+
+  // 每个 Muse 标签独立连接群控，由扩展后台访问本机，避免页面上下文的网络限制。
+  browser.runtime.onConnect.addListener((port) => {
+    if (port.name !== 'muse-page-bridge' || !port.sender?.tab?.id) return;
+    let socket = null;
+    let closed = false;
+    const post = (msg) => { try { port.postMessage(msg); } catch (_) {} };
+    port.onMessage.addListener((msg) => {
+      if (msg?.type === 'connect' && !socket && !closed) {
+        try {
+          socket = new WebSocket(`ws://127.0.0.1:${wsPort}`);
+          socket.addEventListener('open', () => post({ type: 'open' }));
+          socket.addEventListener('message', (event) => post({ type: 'message', data: event.data }));
+          socket.addEventListener('close', () => { socket = null; post({ type: 'close' }); });
+          socket.addEventListener('error', () => { try { socket?.close(); } catch (_) {} });
+        } catch (_) { socket = null; post({ type: 'close' }); }
+      } else if (msg?.type === 'send' && socket?.readyState === WebSocket.OPEN && typeof msg.data === 'string') {
+        socket.send(msg.data);
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      closed = true;
+      if (socket) { try { socket.close(); } catch (_) {} }
+      socket = null;
+    });
+  });
+
+  browser.runtime.onMessage.addListener((msg, sender) => {
+    const tab = sender && sender.tab;
+    const storeId = (tab && tab.cookieStoreId) || 'firefox-default';
+
+    if (msg && msg.type === 'get_tab_context') {
+      return (async () => {
+        await refreshContainers();
+        const c = containerByStoreId.get(storeId);
+        const containerName = c ? c.name : '';
+        let accInfo = accountByStoreId.get(storeId) || null;
+        if ((!accInfo || !accInfo.email) && storeId && storeId !== 'firefox-default') {
+          const resolved = await callServer(
+            'ff_resolve_container_account',
+            { cookieStoreId: storeId, containerName },
+            2500,
+          ).catch(() => null);
+          if (resolved && resolved.ok && resolved.email) {
+            accInfo = {
+              accountId: Number(resolved.accountId) || 0,
+              email: String(resolved.email || '').trim(),
+              containerName: containerName || String(resolved.containerName || ''),
+              autoSubmitUntil: accInfo ? accInfo.autoSubmitUntil || 0 : 0,
+            };
+            accountByStoreId.set(storeId, accInfo);
+          }
+        }
+        const autoSubmitEmail = Boolean(accInfo && accInfo.autoSubmitUntil && Date.now() < accInfo.autoSubmitUntil);
+        if (autoSubmitEmail && accInfo) {
+          accInfo.autoSubmitUntil = 0;
+        }
+        return {
+          ffInstanceId,
+          wsPort,
+          tabId: tab ? tab.id : 0,
+          windowId: tab ? tab.windowId : 0,
+          cookieStoreId: storeId,
+          containerName,
+          accountId: accInfo ? accInfo.accountId || 0 : 0,
+          email: accInfo ? accInfo.email || '' : '',
+          autoSubmitEmail,
+        };
+      })();
+    }
+
+    if (msg && msg.type === 'get_login_helper_context') {
+      const entry = pendingLoginByStoreId.get(storeId);
+      if (!entry || Date.now() > entry.expiresAt) {
+        if (entry) pendingLoginByStoreId.delete(storeId);
+        return Promise.resolve({ active: false });
+      }
+      return Promise.resolve({
+        active: true,
+        accountId: entry.accountId,
+        email: entry.email,
+        password: entry.password,
+        hasTotp: entry.hasTotp,
+        containerName: entry.containerName,
+        autoRedirectMuse: entry.autoRedirectMuse,
+      });
+    }
+
+    if (msg && msg.type === 'dismiss_login_helper') {
+      pendingLoginByStoreId.delete(storeId);
+      return Promise.resolve({ ok: true });
+    }
+
+    if (msg && msg.type === 'request_live_totp') {
+      return callServer('ff_request_totp', { accountId: Number(msg.accountId) || 0 });
+    }
+
+    return undefined;
+  });
+
+  browser.tabs.onCreated.addListener(() => scheduleStatePush(200));
+  browser.tabs.onRemoved.addListener(() => scheduleStatePush(200));
+  browser.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+    if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete' || 'discarded' in changeInfo) {
+      scheduleStatePush(350);
+    }
+  });
+  browser.contextualIdentities.onCreated.addListener(() => scheduleStatePush(200));
+  browser.contextualIdentities.onRemoved.addListener(() => scheduleStatePush(200));
+  browser.contextualIdentities.onUpdated.addListener(() => scheduleStatePush(200));
+
+  (async () => {
+    await loadMeta();
+    await refreshContainers();
+    connectWs();
+    setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        scheduleStatePush(50);
+      } else {
+        connectWs();
+      }
+    }, 10000);
+  })();
+})();

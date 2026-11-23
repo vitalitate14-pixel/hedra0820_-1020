@@ -61,3 +61,6 @@ thumbs.db
 scratch/
 *.log
 .gemini/
+
+# 超大原始设计素材（1GB+，不提交；成品资源在 packages/renderer/src/assets/desktop-pet）
+design/star-pet-*

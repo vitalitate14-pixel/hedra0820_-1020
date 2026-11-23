@@ -40,13 +40,16 @@ export class IPCMain<
     // 获取所有打开的窗口
     const windows = BrowserWindow.getAllWindows();
 
-    // 向每个窗口发送消息
+    // 向每个窗口发送消息（过滤已销毁窗口，保障多开副窗口关闭瞬间不抛异常）
     windows.forEach((window) => {
-      // @ts-ignore
-      window.webContents.send(this.channel, {
-        name: name,
-        payload: payload,
-      });
+      if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
+      try {
+        // @ts-ignore
+        window.webContents.send(this.channel, {
+          name: name,
+          payload: payload,
+        });
+      } catch {}
     });
   }
 

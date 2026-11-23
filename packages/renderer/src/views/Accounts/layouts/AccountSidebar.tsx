@@ -3,6 +3,7 @@ import { App, Button, Dropdown, Input, Tooltip, Select } from 'antd';
 import { Icon } from '@iconify/react';
 import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd';
 import { stripOrdTags } from '@renderer/utils/tags';
+import { getGroupUrlMap, setGroupUrlMap, removeLegacyGroupUrlKeys, parseActivePresetLinkIds, serializeActivePresetLinkIds } from '@renderer/utils/storage';
 import { findDuplicateGroups } from '../utils/duplicates';
 
 interface AccountSidebarProps {
@@ -48,13 +49,12 @@ export default function AccountSidebar({
 }: AccountSidebarProps) {
     const { modal, message } = App.useApp();
     const handleGroupAction = (action: string, group: string) => {
-        let detail: Record<string, string> = {};
-        try { detail = JSON.parse(localStorage.getItem('__GROUP_TAGS_DETAIL__') || '{}'); } catch {}
-        let value = action === 'rename' ? group : (detail[group] || localStorage.getItem(`group_default_url_${group} `) || '');
+        const currentDetail = getGroupUrlMap();
+        let value = action === 'rename' ? group : (currentDetail[group] || '');
         modal.confirm({
             title: action === 'rename' ? '重命名分组' : action === 'defaultUrl' ? '设置默认链接' : '删除分组',
             content: action === 'delete'
-                ? `确定删除分组“${group}”？账号会保留，并移出该分组。`
+                ? `确定删除分组“${group}”？账号会保留（不影响账号所在的其他分组），并移出该分组。`
                 : <Input defaultValue={value} autoFocus placeholder={action === 'rename' ? '分组名称' : '默认链接地址（留空可清除）'} onChange={e => { value = e.target.value; }} />,
             okText: '确定', cancelText: '取消', okButtonProps: { danger: action === 'delete' },
             onOk: async () => {
@@ -63,27 +63,18 @@ export default function AccountSidebar({
                     message.warning('请输入不重复的有效分组名称');
                     throw new Error('Invalid group name');
                 }
-                if (action !== 'defaultUrl') await onUpdateGroup?.(group, action === 'rename' ? next : undefined);
-                // 读取最新链接映射，避免覆盖弹窗打开期间的其他修改。
-                try { detail = JSON.parse(localStorage.getItem('__GROUP_TAGS_DETAIL__') || '{}'); } catch { detail = {}; }
                 if (action === 'defaultUrl') {
-                    if (next) detail[group] = next;
-                    else delete detail[group];
-                    if (next) localStorage.setItem(`group_default_url_${group} `, next);
-                    else localStorage.removeItem(`group_default_url_${group} `);
-                } else if (action === 'delete' || next !== group) {
-                    if (action === 'rename') {
-                        const url = detail[group] || localStorage.getItem(`group_default_url_${group} `);
-                        if (url) {
-                            detail[next] = url;
-                            localStorage.setItem(`group_default_url_${next} `, url);
-                        }
+                    const latestDetail = getGroupUrlMap();
+                    if (next) latestDetail[group] = next;
+                    else delete latestDetail[group];
+                    removeLegacyGroupUrlKeys(group);
+                    setGroupUrlMap(latestDetail, { replace: true, sync: true });
+                } else {
+                    await onUpdateGroup?.(group, action === 'rename' ? next : undefined);
+                    if (selectedGroup === `group:${group}`) {
+                        onSelectGroup(action === 'rename' ? `group:${next}` : '全部');
                     }
-                    delete detail[group];
-                    localStorage.removeItem(`group_default_url_${group} `);
-                    if (selectedGroup === `group:${group}`) onSelectGroup(action === 'rename' ? `group:${next}` : '全部');
                 }
-                localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
                 message.success(action === 'rename' ? '分组已重命名' : action === 'delete' ? '分组已删除' : '默认链接已保存');
             },
         });
@@ -222,11 +213,32 @@ export default function AccountSidebar({
                 )}
             </div>
 
-            {/* 预设打开链接 */}
-            {presetLinks && onActivePresetIdChange && setPresetModalOpen && (
+            {/* 预设打开链接（支持直接多选同时打开多个标签页） */}
+            {presetLinks && onActivePresetIdChange && setPresetModalOpen && (() => {
+                const validIdSet = new Set(presetLinks.map((p: any) => p.id));
+                const selectedPresetIds = parseActivePresetLinkIds(activePresetId).filter((id) => validIdSet.has(id));
+                const totalSelectedUrls = new Set(
+                    selectedPresetIds.flatMap((id) => {
+                        const found = presetLinks.find((p: any) => p.id === id);
+                        return String(found?.url || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+                    }),
+                ).size;
+                const commitIds = (nextIds: string[]) => {
+                    const serialized = serializeActivePresetLinkIds(nextIds);
+                    onActivePresetIdChange(serialized);
+                    window.dispatchEvent(new CustomEvent('ACTIVE_PRESET_LINK_CHANGED', { detail: { id: serialized } }));
+                };
+                return (
                 <div className="nv-sidebar-section" style={{ padding: '0 16px', marginBottom: 16 }}>
                     <div className="nv-sidebar-title" style={{ paddingLeft: 0, paddingRight: 0, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <span>打开链接</span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <span>打开链接</span>
+                            {selectedPresetIds.length > 0 && (
+                                <span style={{ fontSize: 10.5, fontWeight: 600, padding: '0 5px', borderRadius: 999, background: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe' }}>
+                                    已选{selectedPresetIds.length}
+                                </span>
+                            )}
+                        </span>
                         <Tooltip title="配置预设链接">
                             <button
                                 className="nv-sidebar-title-btn"
@@ -237,21 +249,64 @@ export default function AccountSidebar({
                         </Tooltip>
                     </div>
                     <Select
-                        placeholder="快速选择打开链接"
+                        mode="multiple"
+                        allowClear
+                        showSearch
+                        optionFilterProp="label"
+                        maxTagCount="responsive"
+                        placeholder="🔗 跟随分组（默认）"
                         style={{ width: '100%' }}
                         size="small"
-                        value={activePresetId}
-                        onChange={(val) => {
-                            onActivePresetIdChange(val);
-                            window.dispatchEvent(new CustomEvent('ACTIVE_PRESET_LINK_CHANGED', { detail: { id: val } }));
-                        }}
-                        options={[
-                            { label: '🔗 跟随分组（默认）', value: '__FOLLOW_GROUP__' },
-                            ...presetLinks.map(p => ({ label: `🔗 ${p.name}`, value: p.id }))
-                        ]}
+                        value={selectedPresetIds}
+                        onChange={(vals) => commitIds(Array.isArray(vals) ? vals : [])}
+                        dropdownRender={(menu) => (
+                            <>
+                                {menu}
+                                <div
+                                    style={{
+                                        borderTop: '1px solid #f1f5f9',
+                                        marginTop: 4,
+                                        padding: '6px 8px 4px',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        fontSize: 11.5,
+                                        color: '#64748b',
+                                    }}
+                                >
+                                    <span>
+                                        {selectedPresetIds.length > 0
+                                            ? `共 ${totalSelectedUrls} 个网址（同时打开）`
+                                            : '未选时默认跟随分组链接'}
+                                    </span>
+                                    {selectedPresetIds.length > 0 && (
+                                        <button
+                                            type="button"
+                                            onMouseDown={(e) => e.preventDefault()}
+                                            onClick={() => commitIds([])}
+                                            style={{
+                                                border: 'none',
+                                                background: 'transparent',
+                                                color: '#2563eb',
+                                                cursor: 'pointer',
+                                                padding: 0,
+                                                fontSize: 11.5,
+                                            }}
+                                        >
+                                            恢复默认
+                                        </button>
+                                    )}
+                                </div>
+                            </>
+                        )}
+                        options={presetLinks.map((p: any) => {
+                            const cnt = String(p.url || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean).length;
+                            return { label: `${p.name}${cnt > 1 ? ` (${cnt}个)` : ''}`, value: p.id };
+                        })}
                     />
                 </div>
-            )}
+                );
+            })()}
 
             {/* 标签分组 */}
             <div className="nv-sidebar-section">

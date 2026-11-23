@@ -54,69 +54,133 @@ function evaluateExtensionAction(webSocketDebuggerUrl: string, expression: strin
   });
 }
 
-export const clickLoadUnpackedExpression = `(() => {
-  const toolbar = document.querySelector('extensions-manager')?.shadowRoot?.querySelector('extensions-toolbar');
-  const button = toolbar?.shadowRoot?.querySelector('#loadUnpacked');
-  if (!button || button.disabled) throw new Error('加载未打包的扩展按钮不可用');
-  button.click();
-  return true;
+export const clickLoadUnpackedExpression = `(async () => {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const toolbar = document.querySelector('extensions-manager')?.shadowRoot?.querySelector('extensions-toolbar');
+    const button = toolbar?.shadowRoot?.querySelector('#loadUnpacked');
+    if (button && !button.disabled && button.offsetParent !== null) {
+      button.click();
+      return true;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error('加载未打包的扩展按钮不可用');
 })()`;
+
+let extensionDialogQueue: Promise<void> = Promise.resolve();
+
+function enqueueExtensionDialog<T>(task: () => Promise<T>): Promise<T> {
+  const run = extensionDialogQueue.then(task, task);
+  extensionDialogQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 export function confirmCurrentExtensionDirectory(pid: number): Promise<void> {
   const script = `tell application "System Events"
-    repeat 90 times
-      set candidateProcesses to every process whose unix id is ${pid}
-      -- Chrome 复用已有进程时，启动命令的 PID 不一定是弹窗所属 PID。
-      set candidateProcesses to candidateProcesses & (every process whose name contains "Google Chrome")
-      -- macOS 的文件选择器还可能由独立的系统进程承载。
-      set candidateProcesses to candidateProcesses & (every process whose name contains "openAndSavePanelService")
-      repeat with proc in candidateProcesses
+    set targetProc to missing value
+    repeat with p in (every process whose unix id is ${pid})
+      set targetProc to p
+    end repeat
+    if targetProc is not missing value then
+      try
+        set frontmost of targetProc to true
+      end try
+    end if
+    delay 0.25
+
+    set foundPanel to false
+    repeat 80 times
+      if targetProc is not missing value then
         try
-          tell proc
-            repeat with w in windows
-              set controls to entire contents of w
-              set isExtensionPanel to false
-              set panelText to ""
-              try
-                set panelText to name of w as text
-              end try
-              repeat with c in controls
-                try
-                  if role of c is "AXStaticText" then set panelText to panelText & " " & (value of c as text)
-                end try
-              end repeat
-              if panelText contains "扩展程序目录" or panelText contains "擴充功能目錄" or panelText contains "Select extension directory" or panelText contains "Select Extension Directory" then set isExtensionPanel to true
-              if isExtensionPanel then
-                repeat with c in controls
-                  try
-                    if role of c is "AXButton" and enabled of c is true then
-                      set labels to {}
-                      try
-                        set end of labels to name of c as text
-                      end try
-                      try
-                        set end of labels to description of c as text
-                      end try
-                      try
-                        set end of labels to value of attribute "AXTitle" of c as text
-                      end try
-                      repeat with labelText in labels
-                        if (labelText as text) is in {"选择", "選擇", "Select", "Choose", "打开", "Open"} then
-                          perform action "AXPress" of c
-                          return "selected"
-                        end if
-                      end repeat
-                    end if
-                  end try
-                end repeat
+          set frontmost of targetProc to true
+        end try
+        try
+          tell targetProc
+            if (count of windows) > 0 then
+              if (count of sheets of front window) > 0 then
+                set foundPanel to true
+                exit repeat
               end if
-            end repeat
+            end if
           end tell
         end try
-      end repeat
-      delay 0.2
+      end if
+      try
+        repeat with proc in (every process whose name contains "openAndSavePanelService")
+          if (count of windows of proc) > 0 then
+            set foundPanel to true
+            exit repeat
+          end if
+        end repeat
+        if foundPanel then exit repeat
+      end try
+      delay 0.15
     end repeat
-    error "未找到扩展目录窗口的选择按钮"
+
+    if not foundPanel then error "未检测到扩展目录选择弹窗"
+    delay 0.25
+
+    -- 优先点击弹窗内的确认按钮（选择/Select/Open），若受 macOS 沙盒面板限制未暴露按钮则直接按 Return 确认默认目录
+    set clickedButton to false
+    if targetProc is not missing value then
+      try
+        tell targetProc
+          if (count of windows) > 0 and (count of sheets of front window) > 0 then
+            set s to sheet 1 of front window
+            try
+              repeat with b in (every button of s)
+                set bTitle to ""
+                try
+                  set bTitle to (name of b as text)
+                end try
+                if bTitle is "" then
+                  try
+                    set bTitle to (value of attribute "AXTitle" of b as text)
+                  end try
+                end if
+                if bTitle is in {"选择", "選擇", "Select", "Choose", "打开", "Open"} and enabled of b is true then
+                  perform action "AXPress" of b
+                  set clickedButton to true
+                  exit repeat
+                end if
+              end repeat
+            end try
+          end if
+        end tell
+      end try
+    end if
+
+    if not clickedButton then
+      if targetProc is not missing value then
+        try
+          set frontmost of targetProc to true
+        end try
+      end if
+      delay 0.1
+      key code 36
+    end if
+
+    -- 等待弹窗关闭，避免批量打开时抢占下一个窗口的焦点
+    repeat 25 times
+      set stillOpen to false
+      if targetProc is not missing value then
+        try
+          tell targetProc
+            if (count of windows) > 0 and (count of sheets of front window) > 0 then
+              set stillOpen to true
+            end if
+          end tell
+        end try
+      end if
+      if not stillOpen then exit repeat
+      delay 0.15
+    end repeat
+    delay 0.2
+    return "selected"
   end tell`;
   return new Promise((resolve, reject) => {
     execFile('/usr/bin/osascript', ['-e', script], { timeout: 30000 }, (error, stdout) => {
@@ -145,8 +209,10 @@ export function openChromeInternalPage(port: number, url: string, chromePid?: nu
               if (!target.webSocketDebuggerUrl) throw new Error('扩展管理页调试连接不可用');
               await enableExtensionsDeveloperMode(target.webSocketDebuggerUrl);
               if (process.platform === 'darwin' && chromePid) {
-                await evaluateExtensionAction(target.webSocketDebuggerUrl, clickLoadUnpackedExpression);
-                await confirmCurrentExtensionDirectory(chromePid);
+                await enqueueExtensionDialog(async () => {
+                  await evaluateExtensionAction(target.webSocketDebuggerUrl, clickLoadUnpackedExpression);
+                  await confirmCurrentExtensionDirectory(chromePid);
+                });
               }
             } catch (error) {
               throw new ChromeExtensionActionError(error instanceof Error ? error.message : String(error));

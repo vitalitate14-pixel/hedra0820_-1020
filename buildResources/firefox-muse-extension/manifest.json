@@ -1,0 +1,54 @@
+{
+  "manifest_version": 2,
+  "name": "MusePool Firefox Multi-Container Bridge",
+  "version": "1.4.1",
+  "description": "Isolate multiple Muse / Google accounts per Firefox container tab and bridge to Hedra MusePool.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "muse-pool-bridge@flowcue.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "contextualIdentities",
+    "cookies",
+    "storage",
+    "unlimitedStorage",
+    "webNavigation",
+    "<all_urls>",
+    "https://muse.ai/*",
+    "https://*.muse.ai/*",
+    "https://accounts.google.com/*",
+    "https://myaccount.google.com/*",
+    "https://mail.google.com/*",
+    "https://*.meta.ai/*",
+    "https://*.facebook.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://muse.ai/*", "https://*.muse.ai/*"],
+      "js": ["page-shim.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://muse.ai/*", "https://*.muse.ai/*"],
+      "js": ["content-muse.js"],
+      "run_at": "document_end",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://accounts.google.com/*", "https://myaccount.google.com/*"],
+      "js": ["content-login.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

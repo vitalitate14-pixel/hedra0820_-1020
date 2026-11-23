@@ -38,7 +38,11 @@ export async function spawnFallbackOpen(
     if (!email) return;
     const userDataDir = getStableProfilePath(email);
     const url = urlMap[id] || 'https://www.hedra.com/';
-    const isMuseTarget = /^https?:\/\/([a-z0-9-]+\.)*muse\.ai(\/|$)/i.test(url);
+    const urlList = String(url)
+      .split(/\r?\n/)
+      .map((u) => u.trim())
+      .filter(Boolean);
+    const isMuseTarget = urlList.some((u) => /^https?:\/\/([a-z0-9-]+\.)*muse\.ai(\/|$)/i.test(u));
     const mergedExtraArgs = [
       ...(isMuseTarget
         ? [
@@ -106,8 +110,16 @@ export async function launchChromeWithExtensions(
 ): Promise<number | null> {
   try {
     mkdirSync(userDataDir, { recursive: true });
-    const targetUrl = (url && typeof url === 'string' && url.trim()) ? url.trim() : 'about:blank';
-    const isInternalPage = /^chrome:\/\//i.test(targetUrl);
+    const parsedUrls = (url && typeof url === 'string'
+      ? url
+          .split(/\r?\n/)
+          .map((u) => u.trim())
+          .filter(Boolean)
+      : []);
+    const targetUrls = parsedUrls.length > 0 ? parsedUrls : ['about:blank'];
+    const internalUrl = targetUrls.find((u) => /^chrome:\/\//i.test(u));
+    const normalUrls = targetUrls.filter((u) => !/^chrome:\/\//i.test(u));
+    const isInternalPage = Boolean(internalUrl);
     // previewPort：「打开选中」也开启调试端口（Chrome 默认只监听 127.0.0.1），mini 悬浮栏才能显示实时画面
     const debugPort = port || (isInternalPage || options?.previewPort ? await getPort() : undefined);
     const args = [
@@ -123,8 +135,8 @@ export async function launchChromeWithExtensions(
       ...(options?.previewPort ? ['--disable-backgrounding-occluded-windows'] : []),
       // 调用方额外指定的参数（例如 Flow 批量轮换池的 --lang=zh-CN），默认没有
       ...(options?.extraArgs || []),
-      // 让 Chrome 复用同一配置目录的已有窗口，在其中打开新标签页。
-      isInternalPage ? 'about:blank' : targetUrl,
+      // 让 Chrome 复用同一配置目录的已有窗口，支持一次传入多个 URL 同时新开多个标签页。
+      ...(normalUrls.length > 0 ? normalUrls : ['about:blank']),
     ];
     if (debugPort) {
       args.push(`--remote-debugging-port=${debugPort}`);
@@ -171,13 +183,13 @@ export async function launchChromeWithExtensions(
       chromePid = readLockPid() || child.pid;
     }
     if (chromePid) recordNewHedraBrowserWindows(beforeWindows, chromePid, userDataDir, profileDirectory === 'Default' ? pathLabel(userDataDir) : `系统 Chrome · ${profileDirectory}`);
-    if (isInternalPage && debugPort) {
+    if (isInternalPage && internalUrl && debugPort) {
       // 先返回并登记打开状态，扩展按钮和目录确认在后台执行。
       void (async () => {
         const deadline = Date.now() + 15_000;
         while (Date.now() < deadline) {
           try {
-            await openChromeInternalPage(debugPort, targetUrl, chromePid);
+            await openChromeInternalPage(debugPort, internalUrl, chromePid);
             return;
           } catch (error) {
             if (error instanceof ChromeExtensionActionError) throw error;

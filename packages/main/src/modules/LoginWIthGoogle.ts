@@ -452,6 +452,52 @@ async function performGoogleLogin(
       continue;
     }
 
+    if (url.includes('challenge/')) {
+      const qrCheck = await page.evaluate(() => {
+        const txt = (document.body?.innerText || '').slice(0, 1500);
+        const isQr =
+          /扫描.*二维码|扫.*二维码|使用.*手机.*扫描|Scan.*QR\s*code/i.test(txt) ||
+          location.href.includes('challenge/qr');
+        const hasInput = Array.from(
+          document.querySelectorAll('input[type="password"], input[type="email"], input#totpPin, input[name="totpPin"]'),
+        ).some((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        return { isQr: isQr && !hasInput };
+      }).catch(() => ({ isQr: false }));
+      if (qrCheck.isQr) {
+        const tryOtherRe =
+          /试试其他|尝试其他|其他登录方式|其他登入方式|改用其他|嘗試其他|使用其他方式|Try another way|More ways to verify/i;
+        const tryOtherBtn = page.getByRole('button', { name: tryOtherRe }).first();
+        const tryOtherLink = page
+          .locator('button, [role="button"], [role="link"], a')
+          .filter({ hasText: tryOtherRe })
+          .first();
+        if (await tryOtherBtn.isVisible().catch(() => false)) {
+          await tryOtherBtn.click().catch(() => {});
+          await sleep(1.2);
+          lastUrl = '';
+          continue;
+        }
+        if (await tryOtherLink.isVisible().catch(() => false)) {
+          await tryOtherLink.click().catch(() => {});
+          await sleep(1.2);
+          lastUrl = '';
+          continue;
+        }
+        if (await isElementExist('try-other-login-methods')) {
+          await clickBySelector('try-other-login-methods').catch(() => {});
+          await sleep(1.2);
+          lastUrl = '';
+          continue;
+        }
+        const error = new Error('需要二维码验证：Google 登录需要手机扫描二维码');
+        callbacks?.onError?.(error);
+        throw error;
+      }
+    }
+
     // 最终兜底：高亮等待人工处理（不再直接崩溃）
     await waitForManualVerification(url);
     continue;

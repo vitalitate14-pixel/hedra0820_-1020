@@ -168,7 +168,9 @@ body.browser-switcher-body { margin: 0; overflow: hidden; background: transparen
 
 /* 竖向自动换列：先向下排列，空间不足时向右增加列。 */
 .vertical.wrap-columns .dock-rail { width: auto; min-width: 72px; flex: 1; }
-.vertical.wrap-columns .switcher-windows { width: 100%; flex-flow: column wrap; align-items: flex-start; align-content: flex-start; overflow-x: auto; overflow-y: hidden; }
+.vertical.wrap-columns .switcher-windows { width: 100%; max-height: calc(var(--rows-per-column, 6) * 72px + 8px); flex-flow: column wrap; align-items: flex-start; align-content: flex-start; overflow-x: auto; overflow-y: hidden; }
+.vertical.wrap-columns.with-copy-buttons:not(.with-previews) .switcher-windows { max-height: calc(var(--rows-per-column, 6) * 96px + 8px); }
+.vertical.wrap-columns.with-previews .switcher-windows { max-height: calc(var(--rows-per-column, 6) * (var(--ph) + 18px) + 8px); }
 .vertical.wrap-columns .switcher-windows::-webkit-scrollbar { width: auto; height: 3px; }
 .vertical.wrap-columns .switcher-row { flex: 0 0 66px; }
 .vertical.wrap-columns.with-copy-buttons:not(.with-previews) .switcher-row { flex-basis: 90px; }

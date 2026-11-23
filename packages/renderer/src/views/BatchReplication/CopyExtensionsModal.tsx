@@ -26,6 +26,7 @@ interface CopyExtensionsModalProps {
     onCancel: () => void;
     data: AccountData[];
     targetIds: number[];
+    onCopied?: (targetEmails: string[]) => void;
 }
 
 export default function CopyExtensionsModal({
@@ -33,9 +34,11 @@ export default function CopyExtensionsModal({
     onCancel,
     data,
     targetIds,
+    onCopied,
 }: CopyExtensionsModalProps) {
     const [form] = Form.useForm();
     const [extensions, setExtensions] = useState<ExtensionItem[]>([]);
+    const [copying, setCopying] = useState(false);
 
     useEffect(() => {
         const profile = form.getFieldValue('profile');
@@ -56,7 +59,7 @@ export default function CopyExtensionsModal({
         form.submit();
     }
 
-    function handleFinish(values: {
+    async function handleFinish(values: {
         profile: string;
         needCopyExtData?: boolean;
         extensions: string[];
@@ -70,14 +73,25 @@ export default function CopyExtensionsModal({
             return;
         }
 
-        message.info('正在复制，请稍候...');
-        IPC.send(
-            'copyExtensionsToProfile',
-            values.extensions,
-            values.profile,
-            targetEmails,
-            values.needCopyExtData,
-        );
+        setCopying(true);
+        const key = 'copy-ext-toast';
+        message.loading({ content: `正在向 ${targetEmails.length} 个账号复制插件...`, key, duration: 0 });
+        try {
+            await IPC.send(
+                'copyExtensionsToProfile',
+                values.extensions,
+                values.profile,
+                targetEmails,
+                values.needCopyExtData,
+            );
+            message.success({ content: `已向 ${targetEmails.length} 个账号完成插件复制，正在刷新列表`, key });
+            onCopied?.(targetEmails);
+            onCancel();
+        } catch (err: any) {
+            message.error({ content: `复制插件失败：${err?.message || String(err)}`, key });
+        } finally {
+            setCopying(false);
+        }
     }
 
     return (
@@ -85,6 +99,7 @@ export default function CopyExtensionsModal({
             open={open}
             forceRender
             onOk={handleOk}
+            confirmLoading={copying}
             onCancel={onCancel}
             title="批量复制插件"
             okText="复制插件"

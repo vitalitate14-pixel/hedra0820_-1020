@@ -60,11 +60,14 @@ function splitAccountRows(raw: string): Array<{ line: number; cells: string[]; h
     // 如果整行只有引号或空白（典型：单元格末尾空换行被拆出的残留 `"` 行），直接忽略
     if (!rawLine.replace(/["\s\u200B-\u200D\uFEFF\u00A0]+/g, '')) return;
 
+    const hasFourDash = rawLine.includes('----');
     const hasTab = rawLine.includes('\t');
     const hasComma = rawLine.includes(',');
     let rawParts: string[];
-    let hadSeparator = hasTab || hasComma;
-    if (hasTab) {
+    let hadSeparator = hasFourDash || hasTab || hasComma;
+    if (hasFourDash) {
+      rawParts = rawLine.split('----').slice(0, 3);
+    } else if (hasTab) {
       rawParts = rawLine.split('\t');
     } else if (hasComma) {
       rawParts = rawLine.split(',');

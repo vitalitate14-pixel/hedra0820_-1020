@@ -9,6 +9,9 @@ import { useVirtualScroll } from './useVirtualScroll';
 import { duplicateKey, findDuplicateGroups } from '../utils/duplicates';
 import { stripOrdTags } from '@renderer/utils/tags';
 import { BadgeStrip, useBadgePresets } from '../components/AccountBadges';
+import type { FirefoxAccountBinding } from '@mainTypes';
+import type { MuseWorkerCard } from '@main/musePool/types';
+import { formatQuotaDisplay } from '@renderer/utils/museQuota';
 
 const LIST_ROW_HEIGHT = 80;
 
@@ -22,6 +25,7 @@ interface AccountDetailViewProps {
     metaMap: Record<string, any>;
     setMetaMap: (fn: (prev: any) => any) => void;
     openMap: Record<string, boolean>;
+    engineOpenMap?: Record<string, { chrome: boolean; firefox: boolean }>;
     selectedRowKeys: React.Key[];
     setSelectedRowKeys: (fn: React.Key[] | ((prev: React.Key[]) => React.Key[])) => void;
     groupList: string[];
@@ -29,11 +33,13 @@ interface AccountDetailViewProps {
     tagFilter: string[];
     setTagFilter: (tags: string[]) => void;
     onCopy: (text: string, label: string) => void;
-    onOpenBrowser: (ids: React.Key[]) => void;
+    onOpenBrowser: (ids: React.Key[], forceEngine?: 'chrome' | 'firefox') => void;
     onCloseBrowser: (ids: React.Key[]) => void;
     onRun: (type: string, ids?: number[]) => void;
     onDelete: () => void;
     onBatchTag: () => void;
+    onBatchPassword?: () => void;
+    onOpenPasswordBackups?: () => void;
     onSaveNote: (id: React.Key, note: string) => void;
     onEditTags: (id: React.Key) => void;
     runConfig: Record<string, { shortLabel: string; tooltip: string; icon: any; label?: string }>;
@@ -61,12 +67,16 @@ interface AccountDetailViewProps {
     IPC: any;
     msg: any;
     onCopyExtensions?: () => void;
+    onBatchInstallExt?: () => void;
+    onEnableDevMode?: () => void;
+    enablingDevMode?: boolean;
     onUsageHistory?: () => void;
     onCopySelectedTSV?: () => void;
     onClearAllNotes?: () => void;
     onExportConfig?: () => void;
     onImportConfig?: () => void;
     onCheckLoginStatus?: () => void;
+    onCheckFbBan?: () => void;
     loginStatusMap?: Record<number, { status: string; label: string }>;
     onSaveBadges?: (id: any, badges: string[]) => void;
     onSaveThumbnails?: (id: any, thumbnails: Array<{ id: string; data: string; label?: string }>) => void;
@@ -82,21 +92,29 @@ interface AccountDetailViewProps {
     onVisibleAccountsChange?: (rows: any[]) => void;
     onOpenMuseInvites?: () => void;
     museAutoCloseControl?: React.ReactNode;
+    onOpenFirefoxPool?: () => void;
+    onOpenOutlookSignup?: () => void;
+    onCheckMuseQuota?: () => void;
+    checkingMuseQuota?: boolean;
+    firefoxBindings?: Record<string, FirefoxAccountBinding>;
+    museWorkerByAccount?: Record<string, MuseWorkerCard>;
 }
 
 const ListRow = React.memo(({
     rec, isSelected, isFocused, isOpen, status, meta, presetsMap, historyLastVisit,
-    onFocus, onToggle, onOpenBrowser, onCloseBrowser, loginStatus, onToggleNoteWidget,
+    onFocus, onToggle, onOpenBrowser, onCloseBrowser, loginStatus, onToggleNoteWidget, firefoxBinding, museQuota,
 }: {
     rec: any; isSelected: boolean; isFocused: boolean; isOpen: boolean; status: string;
     meta: any;
     presetsMap: Record<string, any>;
     historyLastVisit?: number;
     onFocus: (id: React.Key) => void; onToggle: (id: React.Key, checked: boolean) => void;
-    onOpenBrowser: (ids: React.Key[]) => void;
+    onOpenBrowser: (ids: React.Key[], forceEngine?: 'chrome' | 'firefox') => void;
     onCloseBrowser: (ids: React.Key[]) => void;
     loginStatus?: { status: string; label: string };
     onToggleNoteWidget: (rec: any) => void;
+    firefoxBinding?: FirefoxAccountBinding;
+    museQuota?: MuseWorkerCard['quota'];
 }) => {
     const latestTime = Math.max(historyLastVisit || 0, rec.lastOpenedTimestamp || 0);
     return (
@@ -129,6 +147,24 @@ const ListRow = React.memo(({
                         </Tooltip>
                     )}
                     {rec.email}
+                    {firefoxBinding && (
+                        <Tooltip title={`Firefox 多容器：${firefoxBinding.ffInstanceId} / ${firefoxBinding.containerName}`}>
+                            <Tag color="orange" style={{ marginLeft: 6, marginRight: 0, fontSize: 10, lineHeight: '15px', padding: '0 4px' }}>
+                                🦊 {firefoxBinding.ffInstanceId}
+                            </Tag>
+                        </Tooltip>
+                    )}
+                    {(() => {
+                        const qd = formatQuotaDisplay(museQuota);
+                        if (!qd) return null;
+                        return (
+                            <Tooltip title={qd.tip}>
+                                <Tag color={qd.color} style={{ marginLeft: 6, marginRight: 0, fontSize: 10, lineHeight: '15px', padding: '0 4px' }}>
+                                    📊 {qd.shortText}
+                                </Tag>
+                            </Tooltip>
+                        );
+                    })()}
                 </span>
                 <div style={{ marginTop: 2, marginBottom: 2 }}>
                     <BadgeStrip
@@ -141,7 +177,7 @@ const ListRow = React.memo(({
                 <span className="nv-list-row-time">{latestTime ? dayjs(latestTime).format('YYYY-MM-DD HH:mm:ss') : ''}</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0, marginLeft: 4 }} onClick={e => e.stopPropagation()}>
-                <Tooltip title="打开浏览器">
+                <Tooltip title="打开谷歌浏览器">
                     <Button type="text" size="small" style={{ width: 22, height: 22, padding: 0, minWidth: 22 }}
                         icon={<Icon icon="mdi:open-in-new" width={14} />} onClick={() => onOpenBrowser([rec.id])} />
                 </Tooltip>
@@ -164,19 +200,25 @@ export default function AccountDetailView({
     allData, sortedData, metaMap, setMetaMap, openMap,
     selectedRowKeys, setSelectedRowKeys, groupList, bookmarkTags,
     tagFilter, setTagFilter, onCopy, onOpenBrowser, onCloseBrowser,
-    onRun, onDelete, onBatchTag, onSaveNote, onEditTags,
+    onRun, onDelete, onBatchTag, onBatchPassword, onOpenPasswordBackups, onSaveNote, onEditTags,
     runConfig, runOrder, runFlag, onRunFlagChange,
     searchText, onSearchTextChange, onSearch,
     layoutMode, onLayoutModeChange, accountType, onAccountTypeChange, addAccountModal, onManageGroups, onReorderGroups, onUpdateGroup,
     quickGroupTarget, onQuickGroupTargetChange, onQuickAssignGroup, onRemoveFromCurrentGroup, historyMap, tagColors, onSetColorTag, IPC, msg,
-    onCopyExtensions, onUsageHistory, onCopySelectedTSV, onClearAllNotes, onExportConfig, onImportConfig,
-    onCheckLoginStatus, loginStatusMap,
+    onCopyExtensions, onBatchInstallExt, onEnableDevMode, enablingDevMode, onUsageHistory, onCopySelectedTSV, onClearAllNotes, onExportConfig, onImportConfig,
+    onCheckLoginStatus, onCheckFbBan, loginStatusMap,
     onSaveBadges, onSaveThumbnails,
     activePresetId, onActivePresetIdChange, presetLinks, setPresetModalOpen,
     extensionMap, extensionsCollapsed, extensionLoading, historyLoading, onShowHistory,
     onVisibleAccountsChange,
     onOpenMuseInvites,
     museAutoCloseControl,
+    onOpenFirefoxPool,
+    onOpenOutlookSignup,
+    onCheckMuseQuota,
+    checkingMuseQuota,
+    firefoxBindings,
+    museWorkerByAccount,
 }: AccountDetailViewProps) {
     const [sidebarGroup, setSidebarGroup] = useState(() => {
         try { return localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部'; } catch { return '全部'; }
@@ -300,6 +342,39 @@ export default function AccountDetailView({
                                         onClick={onOpenMuseInvites}
                                     >
                                         邀约码库
+                                    </Button>
+                                </Tooltip>
+                            )}
+                            {onOpenFirefoxPool && (
+                                <Tooltip title="管理 Muse 的 Firefox 多容器；账号列表普通打开使用 Chrome">
+                                    <Button
+                                        size="small"
+                                        onClick={onOpenFirefoxPool}
+                                        style={{ borderColor: '#fa8c16', color: '#d46b08' }}
+                                    >
+                                        🦊 火狐容器{firefoxBindings && Object.keys(firefoxBindings).length > 0 ? ` (${Object.keys(firefoxBindings).length})` : ''}
+                                    </Button>
+                                </Tooltip>
+                            )}
+                            {onOpenOutlookSignup && (
+                                <Tooltip title="火狐多容器 Outlook 账密+2FA 批量注册 Muse（先登 Outlook 再注 Muse 并自动收码入库）">
+                                    <Button
+                                        size="small"
+                                        onClick={onOpenOutlookSignup}
+                                        style={{ borderColor: '#0284c7', color: '#0369a1' }}
+                                    >
+                                        📧 Outlook 注册
+                                    </Button>
+                                </Tooltip>
+                            )}
+                            {onCheckMuseQuota && (
+                                <Tooltip title="批量查询 Muse 使用额度并显示在列表中：勾选账号会自动分批打开未开窗口、查完自动关闭（已开着的保留）；未勾选则查全部在线账号（单次最多 30 个）">
+                                    <Button
+                                        size="small"
+                                        loading={checkingMuseQuota}
+                                        onClick={onCheckMuseQuota}
+                                    >
+                                        📊 查Muse额度
                                     </Button>
                                 </Tooltip>
                             )}
@@ -433,6 +508,8 @@ export default function AccountDetailView({
                                                 onToggle={handleToggleRow}
                                                 loginStatus={loginStatusMap?.[rec.id]}
                                                 onToggleNoteWidget={(r) => IPC.send('toggleNoteWidget', { email: r.email, systemDir: r.directory })}
+                                                firefoxBinding={firefoxBindings?.[String(rec.id)]}
+                                                museQuota={museWorkerByAccount?.[String(rec.id)]?.quota}
                                             />
                                         ))}
                                     </div>
@@ -447,6 +524,8 @@ export default function AccountDetailView({
 
                                     <Tooltip title="关闭"><Button size="small" type="text" icon={<Icon icon="mdi:close-circle-outline" width={14} />} onClick={() => onCloseBrowser(selectedRowKeys)} /></Tooltip>
                                     <Tooltip title="标签"><Button size="small" type="text" icon={<Icon icon="mdi:tag" width={14} />} onClick={onBatchTag} /></Tooltip>
+                                    {onBatchPassword && <Tooltip title="批量改密码（自动备份老密码）"><Button size="small" type="text" icon={<Icon icon="mdi:key-change" width={14} />} onClick={onBatchPassword} /></Tooltip>}
+                                    {onOpenPasswordBackups && <Tooltip title="老密码备份与回滚"><Button size="small" type="text" icon={<Icon icon="mdi:history" width={14} />} onClick={onOpenPasswordBackups} /></Tooltip>}
                                     <Tooltip title="从当前分组移除">
                                         <Button
                                             size="small"
@@ -465,10 +544,23 @@ export default function AccountDetailView({
                                             onClick={() => onQuickAssignGroup()}
                                         />
                                     </Tooltip>
+                                    {onBatchInstallExt && (
+                                        <Tooltip title="批量永久安装 Chrome 插件">
+                                            <Button
+                                                size="small"
+                                                type="text"
+                                                icon={<Icon icon="mdi:puzzle-plus-outline" width={14} style={{ color: '#7c3aed' }} />}
+                                                onClick={onBatchInstallExt}
+                                            />
+                                        </Tooltip>
+                                    )}
                                     <Tooltip title="删除"><Button size="small" type="text" danger icon={<Icon icon="mdi:delete" width={14} />} onClick={onDelete} /></Tooltip>
                                     <Dropdown menu={{
                                         items: [
+                                            { key: 'checkFbBan', label: '检测账号情况', icon: <Icon icon="mdi:email-alert-outline" width={14} />, onClick: onCheckFbBan },
+                                            ...(onCheckMuseQuota ? [{ key: 'checkMuseQuota', label: checkingMuseQuota ? '正在查 Muse 额度…' : '📊 查Muse额度', onClick: onCheckMuseQuota }] : []),
                                             { key: 'checkLogin', label: '检测会话有效性(离线)', icon: <Icon icon="mdi:login" width={14} />, onClick: onCheckLoginStatus },
+                                            ...(onEnableDevMode ? [{ key: 'enableDevMode', label: enablingDevMode ? '正在开启开发者模式…' : '开启扩展开发者模式', icon: <Icon icon="mdi:developer-board" width={14} />, onClick: onEnableDevMode }] : []),
                                             { type: 'divider' as const },
                                             { key: 'copyExt', label: '批量复制插件', icon: <Icon icon="mdi:puzzle-outline" width={14} />, onClick: onCopyExtensions },
                                             { key: 'copyTSV', label: '复制选中邮箱数据', icon: <Icon icon="mdi:content-copy" width={14} />, onClick: onCopySelectedTSV },

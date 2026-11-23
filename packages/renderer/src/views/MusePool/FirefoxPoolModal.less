@@ -1,0 +1,54 @@
+.firefox-pool-modal {
+  max-width: 1800px;
+  margin: 16px auto;
+
+  .ant-modal-title { padding-right: 28px; }
+  .ant-card-head-title { white-space: normal; padding-block: 10px; }
+
+  .ff-instance-grid {
+    display: grid !important;
+    grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+    max-height: 190px;
+    overflow-y: auto;
+    align-items: stretch;
+  }
+  .ff-instance-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ff-account-row {
+    display: grid;
+    grid-template-columns: minmax(700px, 1fr) 460px;
+    min-width: 1180px;
+    min-height: 46px;
+    flex-shrink: 0;
+  }
+  .ff-account-details {
+    display: grid;
+    grid-template-columns: 22px 106px minmax(170px, 1fr) 190px 170px;
+    gap: 8px;
+    align-items: center;
+    min-width: 0;
+    > * { min-width: 0; }
+    .ant-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  }
+  .ff-account-actions { justify-self: end; white-space: nowrap; }
+  .ff-account-header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: #f5f7fa;
+    color: #64748b;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 8px;
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    min-height: 34px;
+    align-items: center;
+  }
+}
+@media (max-width: 760px) {
+  .firefox-pool-modal {
+    width: calc(100vw - 16px) !important;
+    .ant-modal-content { padding: 14px; }
+    .ff-instance-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+  }
+}

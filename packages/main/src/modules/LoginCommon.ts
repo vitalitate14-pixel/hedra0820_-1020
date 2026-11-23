@@ -46,8 +46,9 @@ export interface BrowserSession {
 
 // 回调函数接口
 export interface LoginCallbacks {
-  onSuccess?: () => void;
-  onWaitingForActions?: () => void;
+  onSuccess?: (logMessage?: string) => void | Promise<void>;
+  onWaitingForActions?: (reason?: string) => void | Promise<void>;
+  onResumed?: (logMessage?: string) => void | Promise<void>;
   onError?: (error: Error) => void | Promise<void>;
   onFileDownloaded?: (filePath: string) => void;
   targetUrl?: string;

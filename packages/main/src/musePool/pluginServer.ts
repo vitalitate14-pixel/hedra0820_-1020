@@ -9,6 +9,7 @@ const WS_OPEN = 1;
 export const MUSE_PLUGIN_PORT = 18198;
 
 export interface MusePluginSnapshot {
+  loginRequired?: boolean;
   url: string;
   title: string;
   instanceId: string;
@@ -17,15 +18,34 @@ export interface MusePluginSnapshot {
   working: boolean;
   typingBubble?: boolean;
   approvalHint?: string;
+  composerLocked?: boolean;
+  hasRetryButton?: boolean;
+  retryHint?: string;
   hasComposer: boolean;
   visible?: boolean;
+  /** Muse 右侧状态文字（已连接 / 正在预热 / 正在连接… / 各种工作中文字） */
+  museStatus?: string;
+  /** 状态分类：loading / warming / connecting / ready / unknown / approval / disconnected / error / out_of_credits */
+  museStage?: string;
   messages: MuseChatMessage[];
+  ffInstanceId?: string;
+  ffCookieStoreId?: string;
+  ffContainerName?: string;
+  ffTabId?: number;
+  ffWindowId?: number;
 }
 
 export interface MusePluginClient {
+  loginRequired?: boolean;
   id: string;
   socket: any;
   remotePort: number;
+  clientRole?: 'muse_tab' | 'firefox_controller';
+  ffInstanceId?: string;
+  ffCookieStoreId?: string;
+  ffContainerName?: string;
+  ffTabId?: number;
+  ffWindowId?: number;
   instanceId: string;
   url: string;
   title: string;
@@ -34,8 +54,13 @@ export interface MusePluginClient {
   working: boolean;
   typingBubble: boolean;
   approvalHint: string;
+  composerLocked?: boolean;
+  hasRetryButton?: boolean;
+  retryHint?: string;
   hasComposer: boolean;
   visible: boolean;
+  museStatus?: string;
+  museStage?: string;
   messages: MuseChatMessage[];
   connectedAt: number;
   lastSeen: number;
@@ -50,7 +75,7 @@ type Pending = {
 
 function isAllowedMuseOrigin(origin?: string): boolean {
   if (!origin) return true;
-  if (origin.startsWith('chrome-extension://')) return true;
+  if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) return true;
   try {
     const host = new URL(origin).hostname.toLowerCase();
     return (
@@ -224,12 +249,59 @@ export class MusePluginServer extends EventEmitter {
         changed = true;
       }
     }
+    if (typeof snap.composerLocked === 'boolean' && snap.composerLocked !== Boolean(client.composerLocked)) {
+      client.composerLocked = snap.composerLocked;
+      changed = true;
+    }
+    if (typeof snap.hasRetryButton === 'boolean' && snap.hasRetryButton !== Boolean(client.hasRetryButton)) {
+      client.hasRetryButton = snap.hasRetryButton;
+      changed = true;
+    }
+    if (snap.retryHint !== undefined) {
+      const next = String(snap.retryHint || '');
+      if (next !== (client.retryHint || '')) {
+        client.retryHint = next;
+        changed = true;
+      }
+    }
     if (typeof snap.hasComposer === 'boolean' && snap.hasComposer !== client.hasComposer) {
       client.hasComposer = snap.hasComposer;
       changed = true;
     }
+    if (typeof snap.loginRequired === 'boolean' && snap.loginRequired !== client.loginRequired) {
+      client.loginRequired = snap.loginRequired;
+      changed = true;
+    }
     if (typeof snap.visible === 'boolean' && snap.visible !== client.visible) {
       client.visible = snap.visible;
+      changed = true;
+    }
+    if (typeof snap.museStage === 'string' && snap.museStage !== client.museStage) {
+      client.museStage = snap.museStage;
+      changed = true;
+    }
+    if (typeof snap.museStatus === 'string' && snap.museStatus !== (client.museStatus || '')) {
+      client.museStatus = snap.museStatus;
+      changed = true;
+    }
+    if (snap.ffInstanceId && String(snap.ffInstanceId) !== (client.ffInstanceId || '')) {
+      client.ffInstanceId = String(snap.ffInstanceId);
+      changed = true;
+    }
+    if (snap.ffCookieStoreId && String(snap.ffCookieStoreId) !== (client.ffCookieStoreId || '')) {
+      client.ffCookieStoreId = String(snap.ffCookieStoreId);
+      changed = true;
+    }
+    if (snap.ffContainerName !== undefined && String(snap.ffContainerName || '') !== (client.ffContainerName || '')) {
+      client.ffContainerName = String(snap.ffContainerName || '');
+      changed = true;
+    }
+    if (typeof snap.ffTabId === 'number' && snap.ffTabId !== client.ffTabId) {
+      client.ffTabId = snap.ffTabId;
+      changed = true;
+    }
+    if (typeof snap.ffWindowId === 'number' && snap.ffWindowId !== client.ffWindowId) {
+      client.ffWindowId = snap.ffWindowId;
       changed = true;
     }
     if (Array.isArray(snap.messages)) {
@@ -287,7 +359,25 @@ export class MusePluginServer extends EventEmitter {
       return;
     }
 
+    if (type === 'ff_controller_online' || type === 'ff_controller_state') {
+      client.clientRole = 'firefox_controller';
+      if (msg?.ffInstanceId) {
+        client.ffInstanceId = String(msg.ffInstanceId);
+      }
+      client.lastActiveAt = Date.now();
+      this.emit(type, client, msg?.data);
+      return;
+    }
+
+    if (type === 'ff_request_totp' || type === 'ff_resolve_container_account') {
+      client.clientRole = 'firefox_controller';
+      client.lastActiveAt = Date.now();
+      this.emit(type, client, msg);
+      return;
+    }
+
     if (type === 'muse_online' || type === 'muse_snapshot') {
+      client.clientRole = 'muse_tab';
       let headerChanged = false;
       if (msg?.instance_id && String(msg.instance_id) !== client.instanceId) {
         client.instanceId = String(msg.instance_id);
@@ -303,7 +393,7 @@ export class MusePluginServer extends EventEmitter {
       }
       const snapChanged = this.applySnapshot(client, msg?.data);
       if (type === 'muse_online' || headerChanged || snapChanged) {
-        this.emit('update', client);
+        this.emit('update', client, type);
       }
     }
   }

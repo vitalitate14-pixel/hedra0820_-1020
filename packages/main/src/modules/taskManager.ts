@@ -4,7 +4,13 @@ import { AccountStatusEnum } from '@main/db/types';
 import { Account } from '@main/db/entity';
 import { sample, uniqBy } from 'lodash';
 import { loginWithGoogle } from './LoginWIthGoogle';
+import { loginWithChangeGoogle2FA } from './ChangeGoogle2FA';
+import {
+  loginWithChangeGooglePassword,
+  type ChangePasswordRunOptions,
+} from './ChangeGooglePassword';
 import { loginWithGmail } from './LoginWithGmail';
+import { loginWithOutlook } from './LoginWithOutlook';
 import { loginWithFlow } from './LoginWithFlow';
 import { loginWithHeygen } from './LoginWithHeygen';
 import { loginWithDreamina } from './LoginWithDreamina';
@@ -13,6 +19,8 @@ import {
   loginWithMuse,
   loginWithMuseCollect,
   loginWithMuseConnect,
+  loginWithMuseDisableAiImprove,
+  loginWithMuseDisconnect,
   loginWithMuseInvite,
   type MuseBrowserSession,
   type MuseRunOptions,
@@ -24,8 +32,11 @@ import { BrowserSession } from '@main/modules/LoginCommon';
 import { loginWithEmail } from './LoginWithEmail';
 import { spawnFallbackOpen, isPidAlive, closeChromeProcess } from '@main/helpers/chromeOperator';
 import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
+import type { FirefoxVirtualBrowserSession } from '@main/firefoxPool/taskRunner';
 
 const DELETED_ACCOUNT_NOTE = '账号已注销';
+const QR_VERIFY_MARKER = '需要二维码验证';
+const QR_VERIFY_REGEX = /需要二维码验证|二维码验证|扫描二维码|扫码验证|scan.*qr/i;
 
 /** 登录检测到账号已被 Google 删除时，在备注里追加标记（保留原备注，不重复追加） */
 function markAccountDeletedInNote(accountId: number, message: string) {
@@ -40,10 +51,54 @@ function markAccountDeletedInNote(accountId: number, message: string) {
   }
 }
 
+/** 检测到“需要手机扫描二维码验证”时，自动加上标签与备注；后续扫码登录成功后再自动清除该标记 */
+function syncAccountQrVerifyMeta(accountId: number, mode: 'mark' | 'clear') {
+  try {
+    const meta = getAccountMeta([accountId])[accountId] || { tags: [], note: '' };
+    const prevTags = Array.isArray(meta.tags) ? meta.tags : [];
+    const prevNote = typeof meta.note === 'string' ? meta.note : '';
+
+    if (mode === 'mark') {
+      const stamp = new Date().toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const line = `${QR_VERIFY_MARKER} (${stamp})`;
+      const nextTags = prevTags.includes(QR_VERIFY_MARKER) ? prevTags : [...prevTags, QR_VERIFY_MARKER];
+      const nextNote = prevNote.includes(QR_VERIFY_MARKER)
+        ? prevNote
+        : prevNote.trim()
+          ? `${prevNote}<p>${line}</p>`
+          : line;
+      setAccountMeta(accountId, { tags: nextTags, note: nextNote });
+      IPC.send('accountMetaChange', accountId);
+      return;
+    }
+
+    const hasQrTag = prevTags.includes(QR_VERIFY_MARKER);
+    const hasQrNote = prevNote.includes(QR_VERIFY_MARKER);
+    if (!hasQrTag && !hasQrNote) return;
+    const nextTags = prevTags.filter((t) => t !== QR_VERIFY_MARKER);
+    const cleanedNote = prevNote
+      .replace(new RegExp(`(?:<p>)?\\s*${QR_VERIFY_MARKER}(?:\\s*\\([^)]*\\))?\\s*(?:</p>)?`, 'g'), '')
+      .trim();
+    setAccountMeta(accountId, { tags: nextTags, note: cleanedNote });
+    IPC.send('accountMetaChange', accountId);
+  } catch (e) {
+    renderLog(`同步“需要二维码验证”标记失败: ${e}`, 'error');
+  }
+}
+
 export type TaskRunType =
   | 'google'
+  | 'google_2fa'
+  | 'google_pwd'
   | 'email'
   | 'gmail'
+  | 'outlook'
   | 'flow'
   | 'heygen'
   | 'dreamina'
@@ -52,14 +107,18 @@ export type TaskRunType =
   | 'muse'
   | 'muse_invite'
   | 'muse_connect'
-  | 'muse_collect';
+  | 'muse_disconnect'
+  | 'muse_collect'
+  | 'muse_privacy';
 
 function isMuseTaskType(type?: TaskRunType): boolean {
   return (
     type === 'muse' ||
     type === 'muse_invite' ||
     type === 'muse_connect' ||
-    type === 'muse_collect'
+    type === 'muse_disconnect' ||
+    type === 'muse_collect' ||
+    type === 'muse_privacy'
   );
 }
 
@@ -74,11 +133,12 @@ export class TaskManager {
       order: number;
       type: TaskRunType;
       targetUrl?: string;
-      runOptions?: MuseRunOptions;
+      runOptions?: MuseRunOptions & ChangePasswordRunOptions;
     }
   > = new Map();
 
   private lastSyncedStatuses: Map<Account['id'], AccountStatusEnum> = new Map();
+  private tempBusyEmails: Set<string> = new Set();
 
   private disposingIds: Set<Account['id']> = new Set();
 
@@ -102,7 +162,7 @@ export class TaskManager {
     ids: number[],
     type: TaskRunType,
     targetUrl?: string,
-    runOptions?: MuseRunOptions,
+    runOptions?: MuseRunOptions & ChangePasswordRunOptions,
   ) {
     try {
       const accounts = await db.Account.getAccountsByIds(ids);
@@ -299,11 +359,17 @@ export class TaskManager {
         .filter((account) => account.status === AccountStatusEnum.WAITING)
         .sort((a, b) => a.order - b.order);
 
-      const runningAccountsInfo = accountsInfo.filter(
-        (account) => account.status === AccountStatusEnum.RUNNING,
+      const activeAccountsInfo = accountsInfo.filter(
+        (account) =>
+          account.status === AccountStatusEnum.RUNNING ||
+          account.status === AccountStatusEnum.WAITING_FOR_ACTION,
       );
-      // 检查是否已达到最大并发数
-      if (runningAccountsInfo.length >= 2) {
+      const maxConcurrent = Math.max(
+        1,
+        Math.min(20, Math.floor(Number((settings as any).maxConcurrentTasks) || 2)),
+      );
+      // 运行中与等待人工验证共同占用并发名额：既不会无限堆开超过并发上限的窗口，也不会因 1 个号卡验证把其余空闲槽位冻住
+      if (activeAccountsInfo.length >= maxConcurrent) {
         return;
       }
 
@@ -381,11 +447,18 @@ export class TaskManager {
     try {
       console.log(type);
 
+      // 建号与配置类任务（GM / G / MU 注册 / MU-码 / MU-连 / MU-刮 等）始终固定走原版谷歌 Chrome，与 Firefox 日常容器彻底解耦互不干扰
       let loginExecutor: (account: any, callbacks: any) => Promise<BrowserSession>;
       if (type === 'google') {
         loginExecutor = loginWithGoogle;
+      } else if (type === 'google_2fa') {
+        loginExecutor = loginWithChangeGoogle2FA;
+      } else if (type === 'google_pwd') {
+        loginExecutor = (acc, cb) => loginWithChangeGooglePassword(acc, cb, runOptions);
       } else if (type === 'gmail') {
         loginExecutor = loginWithGmail;
+      } else if (type === 'outlook') {
+        loginExecutor = loginWithOutlook;
       } else if (type === 'flow') {
         loginExecutor = loginWithFlow;
       } else if (type === 'heygen') {
@@ -402,8 +475,12 @@ export class TaskManager {
         loginExecutor = (acc, cb) => loginWithMuseInvite(acc, cb, runOptions);
       } else if (type === 'muse_connect') {
         loginExecutor = (acc, cb) => loginWithMuseConnect(acc, cb, runOptions);
+      } else if (type === 'muse_disconnect') {
+        loginExecutor = (acc, cb) => loginWithMuseDisconnect(acc, cb, runOptions);
       } else if (type === 'muse_collect') {
         loginExecutor = (acc, cb) => loginWithMuseCollect(acc, cb, runOptions);
+      } else if (type === 'muse_privacy') {
+        loginExecutor = (acc, cb) => loginWithMuseDisableAiImprove(acc, cb, runOptions);
       } else {
         loginExecutor = loginWithEmail;
       }
@@ -454,20 +531,24 @@ export class TaskManager {
             lastVerifiedTimestamp: Date.now(),
             ...(logMessage !== undefined
               ? { logs: logMessage }
-              : type === 'gmail'
+              : type === 'gmail' || type === 'outlook'
                 ? { logs: '' }
                 : {}),
           });
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.SUCCESS);
+          syncAccountQrVerifyMeta(account.id, 'clear');
 
           // Muse 四步均可独立设置完成后是否自动关窗：注册（muse）、兑现邀请码（muse_invite）、关联连接器（muse_connect）默认保留窗口；领取邀请码（muse_collect）默认自动关窗
           const shouldCloseAfterMuseStep =
             (type === 'muse' && runOptions?.autoCloseAfterSignup === true) ||
             (type === 'muse_invite' && runOptions?.autoCloseAfterRedeem === true) ||
             (type === 'muse_connect' && runOptions?.autoCloseAfterConnect === true) ||
-            (type === 'muse_collect' && runOptions?.autoCloseAfterCollect !== false);
+            (type === 'muse_disconnect' && runOptions?.autoCloseAfterDisconnect === true) ||
+            (type === 'muse_collect' && runOptions?.autoCloseAfterCollect !== false) ||
+            (type === 'muse_privacy' && runOptions?.autoCloseAfterPrivacy !== false);
 
           if ((settings.autoCloseBrowserOnSuccess && !isMuseTask) || shouldCloseAfterMuseStep) {
+            renderLog(`[TaskManager] ${account.email} (${type}) 触发完成后自动关窗`, 'info');
             const delaySec = shouldCloseAfterMuseStep
               ? 1.2
               : Number(settings.autoCloseBrowserOnSuccessDelaySec) === 10
@@ -486,6 +567,7 @@ export class TaskManager {
               this.simpleAccountMap.delete(account.id);
             }
           }
+          void this.checkAndRunNextTask();
         },
         onError: async (error) => {
           const accountInfo = this.accountMap.get(account.id);
@@ -496,11 +578,15 @@ export class TaskManager {
             ...accountInfo,
             status: AccountStatusEnum.ERROR,
           });
+          const errText = error instanceof Error ? error.message : String(error);
           await db.Account.updateAccount(account.id, {
             status: AccountStatusEnum.ERROR,
-            logs: error instanceof Error ? error.message : String(error),
+            logs: errText,
           });
-          markAccountDeletedInNote(account.id, error instanceof Error ? error.message : String(error));
+          markAccountDeletedInNote(account.id, errText);
+          if (QR_VERIFY_REGEX.test(errText)) {
+            syncAccountQrVerifyMeta(account.id, 'mark');
+          }
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.ERROR);
         },
         onFileDownloaded: (_filePath) => {
@@ -546,6 +632,9 @@ export class TaskManager {
             logs: errorMessage,
           });
           markAccountDeletedInNote(account.id, errorMessage);
+          if (QR_VERIFY_REGEX.test(errorMessage)) {
+            syncAccountQrVerifyMeta(account.id, 'mark');
+          }
           this.lastSyncedStatuses.set(account.id, AccountStatusEnum.ERROR);
         } catch (dbError) {
           renderLog(`更新账号错误状态失败: ${dbError}`, 'error');
@@ -573,6 +662,21 @@ export class TaskManager {
 
         const session = accountInfo.browserSession;
         if (!session) {
+          continue;
+        }
+
+        const ffSession = session as FirefoxVirtualBrowserSession;
+        if (ffSession.isFirefoxVirtualSession) {
+          if (ffSession.isAlive()) {
+            continue;
+          }
+          accountInfo.browserSession = undefined;
+          accountInfo.status = AccountStatusEnum.ERROR;
+          await db.Account.updateAccount(id, {
+            status: AccountStatusEnum.ERROR,
+            logs: 'Firefox 容器连接已断开，任务已中断',
+          });
+          this.lastSyncedStatuses.set(id, AccountStatusEnum.ERROR);
           continue;
         }
 
@@ -853,13 +957,16 @@ export class TaskManager {
         return acc;
       }
 
-      const pids = this.simpleAccountMap.get(id)?.pids;
-      if (pids) {
-        for (let i = 0; i < pids.length; i++) {
-          if (isPidAlive(pids[i])) {
-            acc[id] = true;
-            break;
+      const simpleEntry = this.simpleAccountMap.get(id);
+      if (simpleEntry?.pids?.length) {
+        const alivePids = simpleEntry.pids.filter((pid) => isPidAlive(pid));
+        if (alivePids.length > 0) {
+          if (alivePids.length !== simpleEntry.pids.length) {
+            simpleEntry.pids = alivePids;
           }
+          acc[id] = true;
+        } else {
+          this.simpleAccountMap.delete(id);
         }
       }
       return acc;
@@ -872,6 +979,55 @@ export class TaskManager {
    */
   public getTaskStatus(id: number): AccountStatusEnum | undefined {
     return this.accountMap.get(id)?.status;
+  }
+
+  public setTempBusyEmail(email: string, busy: boolean): void {
+    const key = String(email || '').trim().toLowerCase();
+    if (!key) return;
+    if (busy) {
+      this.tempBusyEmails.add(key);
+    } else {
+      this.tempBusyEmails.delete(key);
+    }
+  }
+
+  /**
+   * 判断指定账号或浏览器进程是否正在执行自动化登录/注册任务（供 Muse 群控后台扫描避让，防止与 Playwright 争抢页面或误点弹窗）
+   */
+  public isBrowserBusyInTask(opts: { accountId?: number; pid?: number; email?: string }): boolean {
+    if (opts.accountId != null) {
+      const info = this.accountMap.get(opts.accountId);
+      const st = info?.status;
+      if (st === AccountStatusEnum.RUNNING || st === AccountStatusEnum.WAITING_FOR_ACTION) {
+        return true;
+      }
+      const accEmail = String(info?.account?.email || '').trim().toLowerCase();
+      if (accEmail && this.tempBusyEmails.has(accEmail)) {
+        return true;
+      }
+    }
+    const targetPid = opts.pid && opts.pid > 0 ? opts.pid : 0;
+    const targetEmail = opts.email ? opts.email.trim().toLowerCase() : '';
+    if (targetEmail && this.tempBusyEmails.has(targetEmail)) {
+      return true;
+    }
+    if (!targetPid && !targetEmail) return false;
+
+    for (const info of this.accountMap.values()) {
+      if (
+        info.status !== AccountStatusEnum.RUNNING &&
+        info.status !== AccountStatusEnum.WAITING_FOR_ACTION
+      ) {
+        continue;
+      }
+      if (targetPid && info.browserSession?.process?.pid === targetPid) {
+        return true;
+      }
+      if (targetEmail && String(info.account?.email || '').trim().toLowerCase() === targetEmail) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 

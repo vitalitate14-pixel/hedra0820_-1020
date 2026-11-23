@@ -6,19 +6,52 @@ import { getAccountMeta, setAccountMeta } from './metaStore';
 import { lowDb } from '../lowdb';
 import { IPC } from '../IPC';
 import { getStableProfilePath, candidateProfileDirs } from './bookmarksTemplate';
-import { emailToPidMap, sysDirToPidMap } from './chromeOperator';
+import { emailToPidMap, sysDirToPidMap, isPidAlive } from './chromeOperator';
+import { findRunningPidForAccountEmail } from './runningAccountBrowsers';
 import { exec } from 'node:child_process';
 import { platform } from 'node:process';
+
+function resolveNoteWidgetPid(identifier: { email?: string; systemDir?: string }): number {
+  if (identifier.email) {
+    const cached = emailToPidMap.get(identifier.email) || 0;
+    if (cached && isPidAlive(cached)) return cached;
+    const discovered = findRunningPidForAccountEmail(identifier.email) || 0;
+    if (discovered) {
+      emailToPidMap.set(identifier.email, discovered);
+      return discovered;
+    }
+    return 0;
+  }
+  if (identifier.systemDir) {
+    const cached = sysDirToPidMap.get(identifier.systemDir) || 0;
+    return cached && isPidAlive(cached) ? cached : 0;
+  }
+  return 0;
+}
 
 function isOrderTag(tag: unknown): boolean {
   return typeof tag === 'string' && (tag.startsWith('__ord_') || /^[\s\u200B]*ord:/i.test(tag));
 }
 
 function getAllGroups(): string[] {
-  const grps = (lowDb.get('groups').value() as string[]) || [];
-  // 旧标签统一作为分组保留，不丢弃账号已有分类。
+  if (lowDb.has('groups').value()) {
+    const grps = (lowDb.get('groups').value() as string[]) || [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const t of grps) {
+      if (typeof t !== 'string') continue;
+      const clean = t.trim();
+      if (!clean || ['全部', '未分组'].includes(clean) || isOrderTag(clean)) continue;
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }
+  // 仅当 lowDb.groups 从未初始化过时才从 accountMeta 兜底提取一次，绝不把普通标签或残留旧标签反向塞回分组列表
   const metaMap = (lowDb.get('accountMeta').value() as Record<string, any>) || {};
-  const found = new Set<string>(Array.isArray(grps) ? grps.filter(t => t && !isOrderTag(t)).map(String) : []);
+  const found = new Set<string>();
   for (const meta of Object.values(metaMap)) {
     if (Array.isArray(meta?.tags)) {
       meta.tags.forEach((t: string) => {
@@ -26,7 +59,7 @@ function getAllGroups(): string[] {
       });
     }
   }
-  return Array.from(found);
+  return Array.from(found).filter(Boolean);
 }
 
 function getAllGroupUrls(): Record<string, string> {
@@ -1512,12 +1545,7 @@ export function toggleNoteWidget(identifier: { email?: string; systemDir?: strin
     if (isCurrent) {
       return;
     }
-    let pid = 0;
-    if (identifier.email) {
-      pid = emailToPidMap.get(identifier.email) || 0;
-    } else if (identifier.systemDir) {
-      pid = sysDirToPidMap.get(identifier.systemDir) || 0;
-    }
+    const pid = resolveNoteWidgetPid(identifier);
     createNoteWidget(pid, identifier);
     return;
   }
@@ -1529,12 +1557,7 @@ export function toggleNoteWidget(identifier: { email?: string; systemDir?: strin
     return;
   }
 
-  let pid = 0;
-  if (identifier.email) {
-    pid = emailToPidMap.get(identifier.email) || 0;
-  } else if (identifier.systemDir) {
-    pid = sysDirToPidMap.get(identifier.systemDir) || 0;
-  }
+  const pid = resolveNoteWidgetPid(identifier);
 
   createNoteWidget(pid, identifier);
 }
@@ -1548,11 +1571,6 @@ export function initNoteWidgetIPCHandlers() {
       const allGroups = getAllGroups();
       const allGroupUrls = getAllGroupUrls();
       const presetLinks = (lowDb.get('presetOpenLinks').value() as Array<{ id: string; name: string; url: string }>) || [];
-      const storedGroups = (lowDb.get('groups').value() as string[]) || [];
-      if (allGroups.length !== storedGroups.length || allGroups.some(group => !storedGroups.includes(group))) {
-        lowDb.set('groups', allGroups).write();
-        IPC.send('groupsChange', allGroups);
-      }
 
       if (email) {
         const accounts = await db.Account.getAllAccounts();

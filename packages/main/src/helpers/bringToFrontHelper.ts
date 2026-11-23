@@ -87,6 +87,19 @@ function notifyManualAction(email: string) {
         const now = Date.now();
         if (now - (lastNotifyAt.get(email) ?? 0) < 60_000) return;
         lastNotifyAt.set(email, now);
+        try {
+            void import('./petWindowManager')
+                .then((mod) => {
+                    mod.pushExternalPetAlert({
+                        source: 'manual_verify',
+                        severity: 'urgent',
+                        title: '账号需人工验证',
+                        detail: `${email} 需要人工验证，已切到前台`,
+                        email,
+                    });
+                })
+                .catch(() => { });
+        } catch { }
         if (!Notification.isSupported()) return;
         new Notification({ title: '需要手动处理', body: `${email} 需要人工验证，已切到前台` }).show();
     } catch { /* 通知失败不影响登录 */ }

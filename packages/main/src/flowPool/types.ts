@@ -11,6 +11,25 @@ export type FlowRowStatus =
   | 'generated' // 输出目录里已存在同名视频（检测到已生成）
   | 'failed';   // 多次重试后仍失败
 
+/** 单行任务的描述词版本记录（用于 V1 / V2 / V3 迭代改词对比） */
+export interface PromptVersionEntry {
+  /** 版本号（从 1 开始递增：1 = V1, 2 = V2, ...） */
+  version: number;
+  /** 该版本的完整描述词 */
+  prompt: string;
+  /** 创建/记录时间戳 */
+  createdAt: number;
+  /** 备注（如 "初始版本"、"改词重跑"） */
+  note?: string;
+}
+
+/** 成片视频文件与所用描述词版本的对应关系 */
+export interface VideoPromptRecord {
+  version: number;
+  prompt: string;
+  createdAt?: number;
+}
+
 export interface FlowRow {
   id: string;
   /** 图片名字（素材文件名） */
@@ -25,11 +44,23 @@ export interface FlowRow {
   imagePath?: string;
   /** 上传被拒后自动水平翻转生成的副本 */
   flippedPath?: string;
+  /** 第二张图片名字（帧模式下作为尾帧；素材模式下作为第 2 张参考图） */
+  endImageName?: string;
+  /** 「查找素材」匹配到的第二张本地图片绝对路径 */
+  endImagePath?: string;
+  /** 第二张图片水平翻转后的副本 */
+  endFlippedPath?: string;
+  /** 第二张图片上传到 Flow 时用的短名字副本 */
+  endUploadName?: string;
+  /** 单行生成模式覆盖（未设置时跟随全局 settings.mode；不会自动切换） */
+  mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
   status: FlowRowStatus;
   /** 已尝试次数（生成失败一次 +1） */
   attempts: number;
   /** 图片上传已尝试失败的次数 */
   uploadAttempts?: number;
+  /** 图片上传因弱网/未知超时连续失败的次数（满 5 次同样停止，防止死循环） */
+  uploadTimeoutAttempts?: number;
   /** 图片上传测试失败过的不同账号 ID 列表（满 5 个不同账号失败才标记为 failed） */
   uploadFailedAccountIds?: number[];
   /** 生成失败过的不同账号 ID 列表（自动重试时换不同账号测试，避免同一账号重复失败） */
@@ -83,6 +114,14 @@ export interface FlowRow {
   pendingRegenAfterRun?: boolean;
   /** 本次提交生成前已存在的旧成片路径列表（落盘查找新下载视频时严格排除，严防误命中旧文件） */
   preSubmitOutputPaths?: string[];
+  /** 描述词历史版本列表（V1 / V2 / V3...），口播文案 spokenScript 保持不变 */
+  promptVersions?: PromptVersionEntry[];
+  /** 当前激活的描述词版本号（1 = V1, 2 = V2...） */
+  activePromptVersion?: number;
+  /** 当前正在执行的批次实际发送给插件的描述词版本号 */
+  dispatchedPromptVersion?: number;
+  /** 每个生成的视频文件路径对应的描述词版本记录（key 为视频绝对路径） */
+  videoPromptVersions?: Record<string, VideoPromptRecord>;
 }
 
 export type FlowMultiRoundMode = 'by_round' | 'by_clip';

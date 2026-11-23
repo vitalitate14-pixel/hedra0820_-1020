@@ -23,18 +23,59 @@
 
     /* ---------- New Toolbar ---------- */
     .new-toolbar {
-        padding: 10px 16px;
-        border-bottom: 1px solid rgba(0, 0, 0, 0.06);
-        background: var(--color-bg-container, #fff);
+        padding: 8px 14px;
+        border-bottom: 1px solid #e2e8f0;
+        background: var(--color-bg-container, #ffffff);
         flex-shrink: 0;
         overflow-x: auto;
         overflow-y: hidden;
+
+        .ant-btn:not(.add-account-btn):not(.ant-btn-primary):not(.ant-btn-dangerous):not(.nv-filter-chip) {
+            height: 28px !important;
+            padding: 0 10px !important;
+            border-radius: 7px !important;
+            background-color: #ffffff !important;
+            border: 1px solid #e2e8f0 !important;
+            color: #334155 !important;
+            font-size: 12px !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+            box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04) !important;
+            gap: 5px;
+        }
+
+        .ant-btn:not(.add-account-btn):not(.ant-btn-primary):not(.ant-btn-dangerous):not(.nv-filter-chip):hover {
+            background-color: #f1f5f9 !important;
+            border-color: #cbd5e1 !important;
+            color: #0f172a !important;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06) !important;
+        }
+
+        .ant-btn.nv-filter-chip {
+            height: 26px !important;
+            padding: 0 9px !important;
+            border-radius: 6px !important;
+            background-color: #eff6ff !important;
+            border: 1px solid #93c5fd !important;
+            color: #1d4ed8 !important;
+            font-size: 11.5px !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+            box-shadow: none !important;
+        }
+
+        .ant-btn.nv-filter-chip:hover {
+            background-color: #dbeafe !important;
+            border-color: #60a5fa !important;
+            color: #1e40af !important;
+            box-shadow: none !important;
+        }
     }
 
     .new-toolbar-row {
         display: flex;
         align-items: center;
-        gap: 16px;
+        gap: 12px;
         flex-wrap: nowrap;
         min-width: max-content;
     }
@@ -44,12 +85,12 @@
         align-items: center;
         gap: 8px;
         flex: 1 1 auto;
-        min-width: 420px;
+        min-width: 340px;
     }
 
     .new-toolbar-search {
-        width: clamp(80px, 11vw, 140px);
-        min-width: 80px;
+        width: clamp(150px, 16vw, 220px);
+        min-width: 150px;
         flex: 0 0 auto;
     }
 
@@ -407,8 +448,16 @@
             justify-content: center;
         }
 
-        /* 列标题 hover 时显示折叠按钮 */
+        /* 列标题 hover 时展开折叠按钮，平时不占用标题宽度 */
+        .nv-col .nv-col-toggle-btn {
+            width: 0 !important;
+            padding: 0 !important;
+            overflow: hidden;
+            opacity: 0;
+            transition: opacity 0.15s, width 0.15s;
+        }
         .nv-col:hover .nv-col-toggle-btn {
+            width: 15px !important;
             opacity: 0.6;
         }
         .nv-col .nv-col-toggle-btn:hover {
@@ -449,11 +498,33 @@
 
     .nv-col--email {
         flex: 1;
-        min-width: 180px;
+        min-width: 210px;
+        gap: 6px;
+    }
+
+    .nv-email-provider-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        flex: 0 0 auto;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+        letter-spacing: 0.1px;
+        user-select: none;
+    }
+
+    .nv-email-provider-tag--outlook {
+        background: #e0f2fe;
+        color: #0369a1;
+        border: 1px solid #bae6fd;
     }
 
     .nv-col--ext {
-        width: 132px;
+        width: 148px;
         justify-content: flex-start;
         gap: 2px;
         overflow-x: auto;
@@ -462,15 +533,17 @@
     }
 
     .nv-col--pwd {
-        width: 66px;
+        width: 118px;
+        gap: 2px;
     }
 
     .nv-col--2fa {
-        width: 72px;
+        width: 118px;
+        gap: 2px;
     }
 
     .nv-col--status {
-        width: 104px;
+        width: 156px;
     }
 
     .nv-col--tags {
@@ -479,16 +552,16 @@
     }
 
     .nv-col--note {
-        width: 140px;
+        width: 156px;
         overflow: hidden;
     }
 
     .nv-col--time {
-        width: 152px;
+        width: 168px;
     }
 
     .nv-col--actions {
-        width: 120px;
+        width: 192px;
         justify-content: flex-start;
         gap: 2px;
     }
@@ -672,17 +745,349 @@
         white-space: nowrap;
     }
 
-    /* Batch bar (shared) */
+    /* Top quick-group bar (方案 B 轻彩分组：淡紫托盘，独立类名不受 global.less 影响) */
+    .nv-top-quick-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 2px;
+        border-radius: 8px;
+        background: #f5f3ff;
+        border: 1px solid #ddd6fe;
+        box-sizing: border-box;
+
+        .ant-select {
+            background: #ffffff;
+            border-radius: 6px;
+            box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04);
+
+            .ant-select-selector {
+                height: 24px !important;
+                padding: 0 8px !important;
+                border-radius: 6px !important;
+                font-size: 12px !important;
+                font-weight: 500;
+                color: #0f172a;
+            }
+
+            .ant-select-selection-item {
+                line-height: 24px !important;
+            }
+        }
+
+        .nv-tqg-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 3px;
+            height: 24px;
+            padding: 0 8.5px;
+            border-radius: 6px;
+            border: 1px solid transparent;
+            background: #ffffff;
+            color: #334155;
+            font-size: 12px;
+            font-weight: 500;
+            line-height: 1;
+            white-space: nowrap;
+            cursor: pointer;
+            box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04);
+            transition: all 0.15s ease;
+
+            &:hover:not(:disabled) {
+                background: #f1f5f9;
+                border-color: #cbd5e1;
+                color: #0f172a;
+            }
+
+            &:active:not(:disabled) {
+                transform: scale(0.97);
+            }
+
+            &:disabled {
+                opacity: 0.45;
+                cursor: not-allowed;
+            }
+        }
+
+        .nv-tqg-btn--primary {
+            background: #eff6ff;
+            border-color: #93c5fd;
+            color: #1d4ed8;
+
+            &:hover:not(:disabled) {
+                background: #dbeafe;
+                border-color: #60a5fa;
+                color: #1e40af;
+            }
+        }
+
+        .nv-tqg-btn--danger {
+            background: #fff1f2;
+            border-color: #fecdd3;
+            color: #be123c;
+
+            &:hover:not(:disabled) {
+                background: #ffe4e6;
+                border-color: #fda4af;
+                color: #9f1239;
+            }
+        }
+
+        .nv-tqg-btn--icon {
+            width: 24px;
+            padding: 0;
+            color: #64748b;
+        }
+    }
+
+    /* Batch bar (方案 B 轻彩分组：完美还原预览样式) */
     .nv-batch-bar {
         display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 8px 12px;
-        padding: 8px 16px;
-        border-top: 1px solid rgba(0, 0, 0, 0.06);
-        background: var(--color-bg-layout, #f8fafc);
+        flex-direction: column;
+        gap: 7px;
+        padding: 8px 14px;
+        border-top: 1px solid #e2e8f0;
+        background: #ffffff;
+        box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.05);
         flex-shrink: 0;
-        animation: nv-slide-up 0.2s ease;
+        animation: nv-slide-up 0.18s ease;
+
+        .nv-batch-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 6px 8px;
+        }
+
+        .nv-batch-row-left,
+        .nv-batch-row-right {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
+        .nv-batch-divider-h {
+            height: 1px;
+            background: #f1f5f9;
+            margin: 0 -14px;
+        }
+
+        /* 选中计数徽章 */
+        .nv-sel-pill {
+            display: inline-flex;
+            align-items: center;
+            border-radius: 8px;
+            overflow: hidden;
+            border: 1px solid #c7d2fe;
+            background: #eef2ff;
+            flex-shrink: 0;
+        }
+
+        .nv-sel-count {
+            padding: 0 9px;
+            height: 26px;
+            display: inline-flex;
+            align-items: center;
+            font-weight: 600;
+            color: #3730a3;
+            font-size: 12px;
+            white-space: nowrap;
+        }
+
+        .nv-sel-icon-btn {
+            height: 26px;
+            width: 26px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            border: none;
+            border-left: 1px solid #c7d2fe;
+            color: #4f46e5;
+            background: transparent;
+            cursor: pointer;
+            transition: background 0.15s ease;
+
+            &:hover {
+                background: #e0e7ff;
+            }
+        }
+
+        /* 微胶囊分组托盘（方案 B 轻彩语义色） */
+        .nv-batch-grp {
+            display: inline-flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 3px;
+            padding: 2px;
+            border-radius: 8px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+        }
+
+        .nv-grp-label {
+            font-size: 11px;
+            font-weight: 600;
+            color: #64748b;
+            padding: 0 5px 0 6px;
+            user-select: none;
+            white-space: nowrap;
+        }
+
+        .nv-grp-vsep {
+            width: 1px;
+            height: 15px;
+            background: #cbd5e1;
+            margin: 0 2px;
+            opacity: 0.7;
+            flex-shrink: 0;
+        }
+
+        .nv-grp-browser {
+            background: #f0f9ff;
+            border-color: #bae6fd;
+
+            .nv-grp-label {
+                color: #0369a1;
+            }
+        }
+
+        .nv-grp-task {
+            background: #f8fafc;
+            border-color: #e2e8f0;
+
+            .nv-grp-label {
+                color: #64748b;
+            }
+        }
+
+        .nv-grp-tools {
+            background: #ecfeff;
+            border-color: #a5f3fc;
+
+            .nv-grp-label {
+                color: #0e7490;
+            }
+        }
+
+        .nv-grp-muse {
+            background: #eef2ff;
+            border-color: #c7d2fe;
+
+            .nv-grp-label {
+                color: #4338ca;
+            }
+        }
+
+        .nv-grp-sec {
+            background: #fffbeb;
+            border-color: #fde68a;
+
+            .nv-grp-label {
+                color: #b45309;
+            }
+        }
+
+        .nv-grp-ai {
+            background: #f0fdf4;
+            border-color: #bbf7d0;
+
+            .nv-grp-label {
+                color: #15803d;
+            }
+        }
+
+        /* 彻底覆盖 global.less 的全绿按钮与绿框悬浮光晕 */
+        .ant-btn {
+            height: 26px !important;
+            padding: 0 8.5px !important;
+            border-radius: 6px !important;
+            font-size: 12px !important;
+            font-weight: 500 !important;
+            line-height: 1 !important;
+            background-color: #ffffff !important;
+            border: 1px solid transparent !important;
+            color: #334155 !important;
+            box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04) !important;
+            gap: 4px;
+            transition: all 0.15s ease !important;
+
+            &:hover:not(:disabled) {
+                background-color: #f1f5f9 !important;
+                border-color: #cbd5e1 !important;
+                color: #0f172a !important;
+                box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06) !important;
+            }
+
+            &:disabled {
+                opacity: 0.45 !important;
+            }
+        }
+
+        .ant-btn.nv-solo-btn {
+            border-color: #e2e8f0 !important;
+        }
+
+        .ant-btn.ant-btn-dangerous {
+            background-color: #fff1f2 !important;
+            border-color: #fecdd3 !important;
+            color: #be123c !important;
+            box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04) !important;
+
+            &:hover:not(:disabled) {
+                background-color: #ffe4e6 !important;
+                border-color: #fda4af !important;
+                color: #9f1239 !important;
+                box-shadow: 0 1px 2px rgba(225, 29, 72, 0.1) !important;
+            }
+        }
+
+        .ant-btn.nv-btn-sec-neutral {
+            background-color: #ffffff !important;
+            border-color: #e2e8f0 !important;
+            color: #334155 !important;
+
+            &:hover:not(:disabled) {
+                background-color: #f1f5f9 !important;
+                border-color: #cbd5e1 !important;
+                color: #0f172a !important;
+                box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06) !important;
+            }
+        }
+
+        .ant-btn.nv-btn-sec-warn {
+            background-color: #ffffff !important;
+            border-color: #fde68a !important;
+            color: #92400e !important;
+
+            &:hover:not(:disabled) {
+                background-color: #fef3c7 !important;
+                border-color: #f59e0b !important;
+                color: #78350f !important;
+                box-shadow: 0 1px 2px rgba(245, 158, 11, 0.14) !important;
+            }
+        }
+
+        .ant-btn.nv-muse-cfg-btn {
+            height: 24px !important;
+            padding: 0 9px !important;
+            border-radius: 999px !important;
+            font-size: 11.5px !important;
+            font-weight: 500 !important;
+            background-color: #ffffff !important;
+            border: 1px dashed #94a3b8 !important;
+            color: #475569 !important;
+            box-shadow: none !important;
+
+            &:hover:not(:disabled) {
+                background-color: #f1f5f9 !important;
+                border-color: #475569 !important;
+                color: #0f172a !important;
+                box-shadow: none !important;
+            }
+        }
     }
 
     @keyframes nv-slide-up {

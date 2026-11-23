@@ -10,14 +10,15 @@ import { emailToPidMap, isPidAlive } from './chromeOperator';
 import { IPC } from '../IPC';
 import { scopedBrowserWindowList, closeDedicatedHedraBrowsers } from './browserWindowOwnership';
 import { runBrowserWindowNative } from './browserWindowNative';
-import { pullPreviews, sendPreviewInput, releasePreviewRequester, requestScreenCapturePermission, screenCaptureStatus, currentBrowserUrl, type PreviewInput, type PreviewRequest } from './screencastHub';
+import { pullPreviews, sendPreviewInput, releasePreviewRequester, requestScreenCapturePermission, screenCaptureStatus, currentBrowserUrl, type PreviewInput, type PreviewRequest, type PreviewResult } from './screencastHub';
+import { firefoxPoolManager } from '../firefoxPool/manager';
 
 type Orientation = 'horizontal' | 'vertical';
 type Rect = { x: number; y: number; width: number; height: number };
 export type PreviewQuality = 'low' | 'std' | 'high';
 export type PreviewPrefs = { enabled: boolean; width: number; quality: PreviewQuality; hoverOnly: boolean };
 type DockPlacement = { x?: number; y?: number; orientation?: Orientation; preview?: Partial<PreviewPrefs> };
-type MiniSettings = { autoOpen: boolean; split: { enabled: boolean; groups: string[] }; systemCapture: boolean; addGroup: boolean; showCopyButtons: boolean; wrapColumns: boolean; docks: Record<string, DockPlacement> };
+type MiniSettings = { autoOpen: boolean; split: { enabled: boolean; groups: string[] }; systemCapture: boolean; addGroup: boolean; showCopyButtons: boolean; wrapColumns: boolean; rowsPerColumn: number; showFirefoxContainers: boolean; docks: Record<string, DockPlacement> };
 
 /** 主 mini（原来的悬浮栏）。开启分组拆分后，它显示“未拆分出去”的窗口。 */
 const MAIN = 'main';
@@ -74,6 +75,8 @@ function readSettings(): MiniSettings {
         addGroup: Boolean(raw.addGroup),
         showCopyButtons: typeof raw.showCopyButtons === 'boolean' ? raw.showCopyButtons : true,
         wrapColumns: Boolean(raw.wrapColumns),
+        rowsPerColumn: Math.max(1, Math.min(30, Math.floor(Number(raw.rowsPerColumn) || 6))),
+        showFirefoxContainers: raw.showFirefoxContainers === true,
         docks: raw.docks && typeof raw.docks === 'object' ? raw.docks : {},
     };
 }
@@ -127,7 +130,27 @@ let pending: Promise<any> | undefined;
 let lastList: { at: number; result: any } | undefined;
 // 与悬浮栏轮询共用同一次原生枚举，避免并发启动多个 browser-windows / ps。
 function refreshList(): Promise<any> {
-    if (!pending) pending = scopedBrowserWindowList().then(result => { if (!result.error) lastList = { at: Date.now(), result }; return result; }).finally(() => { pending = undefined; });
+    if (!pending) {
+        pending = scopedBrowserWindowList()
+            .then(result => {
+                const containers = firefoxPoolManager.listOpenContainerWindowsForMini();
+                const byInstance = new Map<string, typeof containers>();
+                for (const row of containers) {
+                    const list = byInstance.get(row.ffInstanceId) || [];
+                    list.push(row);
+                    byInstance.set(row.ffInstanceId, list);
+                }
+                const ffRows = readSettings().showFirefoxContainers ? containers : [...byInstance].map(([instance, rows]) => ({
+                    ...rows[0], name: `Firefox ${instance}`, title: `Firefox ${instance} · ${rows.length} 个容器（点击切换到其中一个；展开容器后可单独管理）`, ffGrouped: true, ffContainerCount: rows.length,
+                }));
+                const merged = result?.error
+                    ? (ffRows.length ? { windows: ffRows, trusted: true } : result)
+                    : { ...result, windows: [...(result.windows || []), ...ffRows] };
+                if (!merged.error) lastList = { at: Date.now(), result: merged };
+                return merged;
+            })
+            .finally(() => { pending = undefined; });
+    }
     return pending;
 }
 // 悬浮栏每 750ms 轮询一次，短时间内的结果可直接复用（多个 mini 同时轮询也只枚举一次）。
@@ -155,7 +178,11 @@ function cachedAccounts() {
 export function profileKey(email: string) {
     return sanitizeForFolder(String(email || '')).toLowerCase();
 }
-function accountForRow(accounts: any[], row: { name: string; pid: number }): { account?: any; ambiguous: boolean; matches: any[] } {
+function accountForRow(accounts: any[], row: { name: string; pid: number; ffAccountId?: number }): { account?: any; ambiguous: boolean; matches: any[] } {
+    if (row.ffAccountId) {
+        const acc = accounts.find(account => account.id === row.ffAccountId);
+        return { account: acc, ambiguous: false, matches: acc ? [acc] : [] };
+    }
     const key = String(row.name || '').toLowerCase();
     // 兼容旧版直接用原始邮箱命名的目录
     const matches = accounts.filter(account => profileKey(account.email) === key || String(account.email || '').trim().toLowerCase() === key);
@@ -168,6 +195,7 @@ const isRealTag = (tag: string) => !!tag && !/^[\s\u200B]*ord:/i.test(tag) && !t
 let taskManagerRef: { getTaskStatus(id: number): string | undefined } | undefined;
 /** 悬浮栏悬停提示用：窗口对应的账号、全部标签和登录任务状态 */
 function describeRow(accounts: any[], row: any): { email?: string; tags?: string[]; duplicates?: string[]; taskStatus?: string } {
+    if (row.ffGrouped) return {};
     if (row.dedicatedProcess) {
         const found = accountForRow(accounts, row);
         if (found.ambiguous) return { duplicates: found.matches.map(account => account.email) };
@@ -343,6 +371,10 @@ async function activateRow(id: string) {
     const { current, row: selected } = await findRow(id);
     if (current.error) return { error: current.error };
     if (!selected) return { error: '这个窗口不是 Hedra 打开的浏览器，已拒绝切换。' };
+    if (selected.ffAccountId) {
+        const ok = await firefoxPoolManager.focusAccountTab(selected.ffAccountId);
+        return ok ? { ok: true } : { error: '切换 Firefox 容器标签页失败，可能已关闭。' };
+    }
     if (selected.dedicatedProcess) {
         if (current.trusted && selected.windowId) {
             const result = await runBrowserWindowNative(['activate', `${selected.pid}:${selected.windowId}`]);
@@ -429,6 +461,8 @@ ipcMain.handle('browsers:get-layout', event => {
         systemCapture: settings.systemCapture,
         showCopyButtons: settings.showCopyButtons,
         wrapColumns: settings.wrapColumns,
+        rowsPerColumn: settings.rowsPerColumn,
+        showFirefoxContainers: settings.showFirefoxContainers,
         screenPermission: screenCaptureStatus(),
         groups: realGroups(),
     };
@@ -446,6 +480,15 @@ ipcMain.handle('browsers:set-wrap-columns', (event, enabled) => {
     settings.wrapColumns = enabled;
     writeSettings(settings);
     return enabled;
+});
+ipcMain.handle('browsers:set-mini-display', (event, patch) => {
+    if (!owns(event) || !patch || typeof patch !== 'object') return null;
+    const settings = readSettings();
+    if (typeof patch.rowsPerColumn === 'number' && Number.isFinite(patch.rowsPerColumn)) settings.rowsPerColumn = Math.max(1, Math.min(30, Math.floor(patch.rowsPerColumn)));
+    if (typeof patch.showFirefoxContainers === 'boolean') settings.showFirefoxContainers = patch.showFirefoxContainers;
+    writeSettings(settings);
+    lastList = undefined;
+    return { rowsPerColumn: settings.rowsPerColumn, showFirefoxContainers: settings.showFirefoxContainers };
 });
 ipcMain.handle('browsers:copy-account-field', async (event, id, field) => {
     if (!owns(event) || typeof id !== 'string' || !/^\d+:\d+$/.test(id) || !['email', 'password', 'totp'].includes(field)) return { error: '复制参数无效。' };
@@ -516,12 +559,13 @@ ipcMain.handle('browsers:resize', (event, layout) => {
     } else {
         const tileHeight = mode === 'inline' ? Math.max(66, ph + 12) : layout.showCopyButtons ? 90 : 66;
         const extra = (mode === 'inline' ? pw + 12 : mode === 'hover' ? pw + 24 : 0) + (layout.showCopyButtons ? 58 : 0);
-        height = Math.min(area.height - 24, Math.max(320, count * (tileHeight + 6) + 140, layout.expanded ? 420 : 0));
+        const requestedRows = Math.max(1, Math.min(30, Math.floor(Number(layout.rowsPerColumn) || 6)));
+        height = Math.min(area.height - 24, Math.max(320, (layout.wrapColumns ? Math.min(count, requestedRows) : count) * (tileHeight + 6) + 140, layout.expanded ? 420 : 0));
         if (layout.wrapColumns) {
-            const rowsPerColumn = Math.max(1, Math.floor((height - 180) / (tileHeight + 6)));
+            const rowsPerColumn = Math.max(1, Math.min(requestedRows, Math.floor((height - 180) / (tileHeight + 6))));
             const columns = Math.max(1, Math.ceil(count / rowsPerColumn));
             const columnWidth = mode === 'inline' ? pw + (layout.showCopyButtons ? 115 : 60) : layout.showCopyButtons ? 126 : 68;
-            width = Math.min(area.width - 24, columns * columnWidth + 24 + (layout.expanded ? 380 : 0) + (mode === 'hover' ? pw + 24 : 0));
+            width = Math.min(area.width - 24, Math.min(columns, 3) * columnWidth + 24 + (layout.expanded ? 380 : 0) + (mode === 'hover' ? pw + 24 : 0));
         } else width = Math.min(area.width - 24, (layout.expanded ? 460 : 96) + extra);
     }
     // 竖向开启画面时保持右边缘不动（图标栏贴右侧），其余情况与原来一样居中伸缩
@@ -539,11 +583,33 @@ ipcMain.handle('browsers:close-windows', async (event, ids) => {
     const allowed = new Set((current.windows || []).map(row => row.id));
     if (ids.some(id => !allowed.has(id))) return { error: '所选窗口中存在非 Hedra 窗口或已关闭窗口，本次关闭已取消。' };
     const selected = current.windows.filter(row => ids.includes(row.id));
-    const closedPids = new Set(await closeDedicatedHedraBrowsers([...new Set<number>(selected.map(row => row.pid))]));
-    const requested = selected.filter(row => closedPids.has(row.pid)).map(row => row.id);
-    const remaining = selected.filter(row => !closedPids.has(row.pid)).map(row => row.id);
-    if (!remaining.length) return { ok: true, requested, failed: [] };
+    if (selected.some(row => row.ffGrouped)) return { error: 'Firefox 已合并显示，请先开启“分开展示容器”再单独关闭。' };
+    const ffSelected = selected.filter(row => Boolean(row.ffAccountId));
+    const chromeSelected = selected.filter(row => !row.ffAccountId);
+    const ffRequested: string[] = [];
+    if (ffSelected.length > 0) {
+        await firefoxPoolManager.closeAccountTabs(ffSelected.map(row => row.ffAccountId));
+        ffRequested.push(...ffSelected.map(row => row.id));
+    }
+    if (!chromeSelected.length) {
+      if (ffRequested.length) {
+        try { IPC.send('accountDataChange'); } catch {}
+      }
+      return { ok: true, requested: ffRequested, failed: [] };
+    }
+    const closedPids = new Set(await closeDedicatedHedraBrowsers([...new Set<number>(chromeSelected.map(row => row.pid))]));
+    const requested = [...ffRequested, ...chromeSelected.filter(row => closedPids.has(row.pid)).map(row => row.id)];
+    const remaining = chromeSelected.filter(row => !closedPids.has(row.pid)).map(row => row.id);
+    if (!remaining.length) {
+      if (requested.length) {
+        try { IPC.send('accountDataChange'); } catch {}
+      }
+      return { ok: true, requested, failed: [] };
+    }
     const result = await runBrowserWindowNative(['close', ...remaining]);
+    if (requested.length || result.requested?.length) {
+      try { IPC.send('accountDataChange'); } catch {}
+    }
     return { ...result, requested: [...requested, ...(result.requested || [])] };
 });
 
@@ -553,6 +619,13 @@ ipcMain.handle('browsers:restart-one', async (event, id) => {
     if (current.error) return { error: current.error };
     const row = (current.windows || []).find(item => item.id === id);
     if (!row) return { error: '窗口已关闭，请重新选择。' };
+    if (row.ffAccountId) {
+        const ok = await firefoxPoolManager.reloadAccountTab(row.ffAccountId);
+        if (ok) {
+            try { IPC.send('accountDataChange'); } catch {}
+        }
+        return ok ? { ok: true } : { error: '刷新 Firefox 容器标签失败。' };
+    }
     const account = row.dedicatedProcess ? accountForRow(await db.Account.getAllAccounts(), row).account : undefined;
     const systemDir = !row.dedicatedProcess ? /^系统 Chrome · (.+)$/.exec(row.name || '')?.[1] : undefined;
     if (!account && !systemDir) return { error: '无法确认此窗口对应的账号，未执行重启。' };
@@ -572,6 +645,7 @@ ipcMain.handle('browsers:restart-one', async (event, id) => {
         const { taskManager } = await import('../modules/taskManager');
         const opened = await taskManager.openBrowsersByIds([account.id], { [account.id]: url });
         if (!opened?.[account.id]) return { error: '浏览器已关闭，但重新打开失败，请从账号列表手动打开。' };
+        try { IPC.send('accountDataChange'); } catch {}
         return { ok: true };
     } catch (error: any) {
         return { error: `重启浏览器失败：${error?.message || String(error)}` };
@@ -585,17 +659,55 @@ ipcMain.handle('browsers:preview-frames', async (event, items) => {
     const current = await recentList(3000);
     // 只允许读取 Hedra 打开的浏览器画面
     const owned = new Map<number, Set<number>>();
+    const ffRowByKey = new Map<string, any>();
     for (const row of current.windows || []) {
+        if (row.ffAccountId) {
+            ffRowByKey.set(row.id, row);
+            continue;
+        }
         if (!owned.has(row.pid)) owned.set(row.pid, new Set());
         if (row.windowId) owned.get(row.pid)!.add(row.windowId);
     }
-    const valid: PreviewRequest[] = items.filter(item => item && typeof item.key === 'string' && item.key.length < 64 && Number.isInteger(item.pid) && owned.has(item.pid)).map(item => ({
+
+    const ffOut: Record<string, PreviewResult> = {};
+    const ffItems = items.filter(item => item && typeof item.key === 'string' && ffRowByKey.has(item.key));
+    if (ffItems.length > 0) {
+        await Promise.all(ffItems.map(async item => {
+            const row = ffRowByKey.get(item.key);
+            const known = Number(item.seq) || 0;
+            const snap = await firefoxPoolManager.captureAccountTabForMini(row.ffAccountId, {
+                width: Number(item.width) || 320,
+                quality: Number(item.quality) || 58,
+                fps: Number(item.fps) || 1.5,
+            });
+            if (!snap) {
+                ffOut[item.key] = { state: 'connecting', seq: known };
+                return;
+            }
+            ffOut[item.key] = {
+                state: 'live',
+                seq: snap.seq,
+                url: snap.url,
+                title: snap.title,
+                frame: snap.seq !== known ? {
+                    seq: snap.seq,
+                    data: snap.data,
+                    deviceWidth: snap.deviceWidth,
+                    deviceHeight: snap.deviceHeight,
+                    source: 'cdp',
+                } : undefined,
+            };
+        }));
+    }
+
+    const valid: PreviewRequest[] = items.filter(item => item && typeof item.key === 'string' && item.key.length < 64 && !ffRowByKey.has(item.key) && Number.isInteger(item.pid) && owned.has(item.pid)).map(item => ({
         key: item.key,
         pid: item.pid,
         windowId: Number.isInteger(item.windowId) && owned.get(item.pid)!.has(item.windowId) ? item.windowId : undefined,
         width: Number(item.width), fps: Number(item.fps), quality: Number(item.quality), seq: Number(item.seq) || 0,
     }));
-    return pullPreviews(`${dock.contentsId}:dock`, valid, { systemCapture: readSettings().systemCapture });
+    const chromeOut = valid.length > 0 ? await pullPreviews(`${dock.contentsId}:dock`, valid, { systemCapture: readSettings().systemCapture }) : {};
+    return { ...chromeOut, ...ffOut };
 });
 ipcMain.handle('browsers:open-viewer', async (event, id) => {
     if (!owns(event) || typeof id !== 'string' || !/^\d+:\d+$/.test(id)) return { error: '窗口参数无效。' };
@@ -881,3 +993,7 @@ ipcMain.handle('browsers:add-group', async (event, ids, group, addGroup = false)
     void syncGroupDocks(true);
     return { ok: true, count: keys.size };
 });
+
+export function refreshBrowserSwitcherDocks(): void {
+    void syncGroupDocks(true);
+}

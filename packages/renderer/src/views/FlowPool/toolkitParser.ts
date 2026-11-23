@@ -13,6 +13,8 @@
 
 export interface ParsedToolkitRow {
   imageName: string;
+  /** 第二张图名字（尾帧 / 图2，可选；来自空白列、尾帧列，或图片名格内换行 / | / -> 分隔） */
+  endImageName?: string;
   groupName: string;
   prompt: string;
   /** 独立口播文案列（描述词列后面紧跟的单独文案列，可选；仅用于审核/核对/搜索/VK剪辑，生成视频仍用 prompt） */
@@ -91,9 +93,24 @@ function cleanImageName(raw: string) {
   return v.replace(/\\/g, '/').split('/').pop()!.trim();
 }
 
+/** 拆分同一格内的两张图名（支持换行、|、｜、->、→、=>；不拆分文件名里常见的逗号/加号） */
+function splitImageNamesCell(raw: string): { first: string; second: string } {
+  const s = String(raw || '').trim();
+  if (!s || IMAGE_FORMULA_RE.test(s)) return { first: '', second: '' };
+  const parts = s
+    .split(/(?:\r?\n|\s*(?:\||｜|->|→|=>)\s*)+/)
+    .map((p) => cleanImageName(p))
+    .filter(Boolean);
+  return {
+    first: parts[0] || '',
+    second: parts[1] || '',
+  };
+}
+
 const HEADER_ALIASES: Record<string, string[]> = {
   image_col: ['图片', '第一列_图', '第一列：图', '图'],
-  image_name: ['图片名字', '图片名称', '图片文件名'],
+  image_name: ['图片名字', '图片名称', '图片文件名', '首帧', '首帧图片', '首帧名字', '图1', '图片1'],
+  end_image_name: ['尾帧', '尾帧图片', '尾帧名字', '尾帧名称', '结束帧', '结束帧图片', '第二张图', '图2', '图二', '图片2', '图片名字2', 'end_image', 'end_image_name', 'end_frame', 'endImageName'],
   group_name: ['图片组名字', '图片组', '交付组名', '分组名字'],
   final_prompt: ['最终描述词', '第六列_最终描述词', '第六列：最终描述词', '描述词', '提示词', '生成的提示词', 'prompt', 'prompts'],
   segment_text: ['拆分文案', '第三列_拆分文案', '第三列：拆分文案', '分段文案', '口播文案', '英文文案', '英语文案', '台词', '口播台词', '单独文案', '独立文案', '文案', '分句文案', 'script', 'spoken_script'],
@@ -153,6 +170,7 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
     const row = [...raw, ...new Array(Math.max(0, maxCols - raw.length)).fill('')].map((c) => String(c ?? ''));
     if (!row.some((c) => c.trim())) continue;
     let imageName = '';
+    let endImageName = '';
     let imageCol = '';
     let groupName = '';
     let prompt = '';
@@ -162,38 +180,44 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
     if (header) {
       if (header.image_col != null) imageCol = g(header.image_col);
       if (header.image_name != null) imageName = g(header.image_name);
+      if (header.end_image_name != null) endImageName = g(header.end_image_name);
       if (header.group_name != null) groupName = g(header.group_name);
       if (header.final_prompt != null) prompt = g(header.final_prompt);
       if (header.segment_text != null) segment = g(header.segment_text);
+      // 若带表头且原「空白列」紧跟图片名字后面并填了图名，也兼容识别为尾帧/图2
+      if (!endImageName && header.image_name != null && header.group_name === header.image_name + 2) {
+        const mid = g(header.image_name + 1);
+        if (mid && !IMAGE_FORMULA_RE.test(mid)) endImageName = mid;
+      }
     } else if (maxCols >= 8) {
       format = '图＋词交付表格（完整 8 列：含独立文案列）';
-      imageCol = g(1); imageName = g(2); groupName = g(4); prompt = g(5); segment = g(6);
+      imageCol = g(1); imageName = g(2); endImageName = g(3); groupName = g(4); prompt = g(5); segment = g(6);
     } else if (maxCols === 7) {
-      if (!g(3) && (SEGMENT_SUFFIX_RE.test(g(4)) || IMAGE_EXT_RE.test(g(2)))) {
+      if ((!g(3) || IMAGE_EXT_RE.test(g(3))) && (SEGMENT_SUFFIX_RE.test(g(4)) || IMAGE_EXT_RE.test(g(2)))) {
         format = '图＋词交付表格（前 7 列：含独立文案列）';
-        imageCol = g(1); imageName = g(2); groupName = g(4); prompt = g(5); segment = g(6);
-      } else if (!g(2) && (SEGMENT_SUFFIX_RE.test(g(3)) || IMAGE_EXT_RE.test(g(1)))) {
+        imageCol = g(1); imageName = g(2); endImageName = g(3); groupName = g(4); prompt = g(5); segment = g(6);
+      } else if ((!g(2) || IMAGE_EXT_RE.test(g(2))) && (SEGMENT_SUFFIX_RE.test(g(3)) || IMAGE_EXT_RE.test(g(1)))) {
         format = '图＋词交付表格（后 7 列：含独立文案列）';
-        imageCol = g(0); imageName = g(1); groupName = g(3); prompt = g(4); segment = g(5);
+        imageCol = g(0); imageName = g(1); endImageName = g(2); groupName = g(3); prompt = g(4); segment = g(5);
       } else {
         format = '模板拆分结果（7 列 TSV）';
         imageCol = g(1); segment = g(3); prompt = g(6);
       }
     } else if (maxCols === 6) {
-      if (!g(2) && (g(3) || g(4))) {
+      if ((!g(2) || IMAGE_EXT_RE.test(g(2)) || SEGMENT_SUFFIX_RE.test(g(3))) && (g(3) || g(4)) && (IMAGE_EXT_RE.test(g(1)) || SEGMENT_SUFFIX_RE.test(g(3)) || !g(2))) {
         format = '图＋词交付表格（图片组+描述词 6 列：含独立文案列）';
-        imageName = g(1); groupName = g(3); prompt = g(4); segment = g(5);
-      } else if (!g(1) && (g(2) || g(3))) {
+        imageName = g(1); endImageName = g(2); groupName = g(3); prompt = g(4); segment = g(5);
+      } else if ((!g(1) || IMAGE_EXT_RE.test(g(1)) || SEGMENT_SUFFIX_RE.test(g(2))) && (g(2) || g(3)) && (IMAGE_EXT_RE.test(g(0)) || SEGMENT_SUFFIX_RE.test(g(2)) || !g(1))) {
         format = '图＋词交付表格（复制本行 6 列：含独立文案列）';
-        imageName = g(0); groupName = g(2); prompt = g(3); segment = g(4);
+        imageName = g(0); endImageName = g(1); groupName = g(2); prompt = g(3); segment = g(4);
       } else {
         format = '模板拆分六列结果';
         imageCol = g(0); segment = g(2); prompt = g(5);
       }
     } else if (maxCols === 5) {
-      if (!g(1) || SEGMENT_SUFFIX_RE.test(g(2))) {
-        format = '图＋词交付表格（5 列：图片名字｜空白列｜图片组名字｜最终描述词｜独立文案列）';
-        imageName = g(0); groupName = g(2); prompt = g(3); segment = g(4);
+      if (!g(1) || SEGMENT_SUFFIX_RE.test(g(2)) || (IMAGE_EXT_RE.test(g(0)) && IMAGE_EXT_RE.test(g(1)))) {
+        format = '图＋词交付表格（5 列：图片名字｜空白/尾帧列｜图片组名字｜最终描述词｜独立文案列）';
+        imageName = g(0); endImageName = g(1); groupName = g(2); prompt = g(3); segment = g(4);
       } else {
         format = '图＋词交付表格（5 列：含独立文案列）';
         imageName = g(0); groupName = g(1); prompt = g(2); segment = g(3);
@@ -202,9 +226,9 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
       if (!g(0) && SEGMENT_SUFFIX_RE.test(g(1))) {
         format = '图＋词交付表格（框选 4 列：空白列｜图片组名字｜最终描述词｜独立文案列）';
         groupName = g(1); prompt = g(2); segment = g(3);
-      } else if (!g(1) || SEGMENT_SUFFIX_RE.test(g(2))) {
-        format = '图＋词交付表格（固定交付 4 列：图片名字｜空白列｜图片组名字｜最终描述词）';
-        imageName = g(0); groupName = g(2); prompt = g(3);
+      } else if (!g(1) || SEGMENT_SUFFIX_RE.test(g(2)) || (IMAGE_EXT_RE.test(g(0)) && IMAGE_EXT_RE.test(g(1)))) {
+        format = '图＋词交付表格（固定交付 4 列：图片名字｜空白/尾帧列｜图片组名字｜最终描述词）';
+        imageName = g(0); endImageName = g(1); groupName = g(2); prompt = g(3);
       } else if (SEGMENT_SUFFIX_RE.test(g(1)) && !SEGMENT_SUFFIX_RE.test(g(2))) {
         format = '图＋词交付表格（4 列：图片名字｜图片组名字｜最终描述词｜独立文案列）';
         imageName = g(0); groupName = g(1); prompt = g(2); segment = g(3);
@@ -246,7 +270,9 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
       }
     }
 
-    imageName = cleanImageName(imageName || imageCol);
+    const splitMain = splitImageNamesCell(imageName || imageCol);
+    imageName = splitMain.first;
+    endImageName = cleanImageName(endImageName) || splitMain.second;
     groupName = groupName.replace(/[\r\n]+/g, '').replace(VIDEO_EXT_RE, '').trim();
     const rawHadPrompt = Boolean(prompt);
     if (!prompt && segment) prompt = segment;
@@ -254,9 +280,10 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
     const spokenScript = rawHadPrompt
       ? segment.replace(/\r\n?/g, '\n').replace(/^[\s\n]+|[\s\n]+$/g, '')
       : '';
-    if (!imageName && !groupName && !prompt) continue;
+    if (!imageName && !endImageName && !groupName && !prompt) continue;
     out.push({
       imageName,
+      ...(endImageName ? { endImageName } : {}),
       groupName,
       prompt,
       ...(spokenScript ? { spokenScript } : {}),

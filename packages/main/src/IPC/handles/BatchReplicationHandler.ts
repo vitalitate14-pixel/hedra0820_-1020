@@ -280,6 +280,11 @@ export function BatchReplicationHandler(IPC: IPCMain<RenderMessage, MainMessage>
             }
         }
 
+        if (options.extensions) {
+            const okEmails = results.filter((r) => r.success).map((r) => r.email);
+            if (okEmails.length) void IPC.send('profileExtensionsChange', okEmails);
+        }
+
         return results;
     });
 
@@ -448,6 +453,9 @@ export function BatchReplicationHandler(IPC: IPCMain<RenderMessage, MainMessage>
             log(`Fatal error in batchInstallLocalExtension: ${e}`);
             return targetEmails.map(email => ({ email, success: false, error: e.message }));
         }
+
+        const okEmails = results.filter((r) => r.success).map((r) => r.email);
+        if (okEmails.length) void IPC.send('profileExtensionsChange', okEmails);
 
         return results;
     });

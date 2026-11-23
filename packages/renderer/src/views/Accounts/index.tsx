@@ -14,17 +14,23 @@ import {
 import type { ColumnsType, TableRowSelection } from 'antd/es/table/interface';
 import AddAccountsModal from './AddAccountsModal';
 import CopyExtensionsModal from '../BatchReplication/CopyExtensionsModal';
+import FbBanCheckModal from './components/FbBanCheckModal';
+import { BatchPasswordModal } from './components/BatchPasswordModal';
+import { BatchInstallExtensionModal } from './components/BatchInstallExtensionModal';
 
 import UsageHistoryPanel from './UsageHistoryPanel';
 import { IPC } from '@renderer/IPC';
+import type { MuseWorkerCard } from '@main/musePool/types';
+import { formatQuotaDisplay } from '@renderer/utils/museQuota';
 import { invoke } from '#preload';
 import {
-  getSelectedGroup, getGroupUrlMap, setGroupUrlMap, getViewMode as storageGetViewMode,
+  getSelectedGroup, getGroupUrlMap, setGroupUrlMap, removeLegacyGroupUrlKeys,
+  getViewMode as storageGetViewMode,
   setViewMode as storageSetViewMode, getGroupCollapse, setGroupCollapse,
   getPresetOpenLinks, setPresetOpenLinks, getActivePresetLinkId,
-  setActivePresetLinkId, PresetOpenLink
+  setActivePresetLinkId, parseActivePresetLinkIds, serializeActivePresetLinkIds, PresetOpenLink
 } from '@renderer/utils/storage';
-import { buildUrlMapByGroup, resolveOpeningUrls } from '@renderer/utils/openStrategy';
+import { buildUrlMapByGroup, normalizeMultiUrls, resolveActivePresetUrls, resolveOpeningUrls } from '@renderer/utils/openStrategy';
 import GroupHeader from '@renderer/components/accounts/GroupHeader';
 import { AccountStatusEnum } from '@mainTypes';
 import { Icon } from '@iconify/react';
@@ -47,6 +53,8 @@ import {
   type MuseAutoCloseConfig,
   type MuseInviteModalTab,
 } from './components/MuseInviteModal';
+import { FirefoxPoolModal } from '../MusePool/FirefoxPoolModal';
+import type { FirefoxAccountBinding } from '@mainTypes';
 import { ColorableTag } from './components/ColorableTag';
 import { TagColorModal } from './components/TagColorModal';
 import { useAccountExtensions } from './hooks/useAccountExtensions';
@@ -85,6 +93,14 @@ type ColumnVisibility = {
   badges: boolean;
   actions: boolean;
   ext: boolean;
+  fbBanStatus: boolean;
+  gmailLoginStatus: boolean;
+  employeeNumber: boolean;
+  firefoxInstance: boolean;
+  museSync: boolean;
+  museQuota: boolean;
+  museCloudLink: boolean;
+  googleMuseLink: boolean;
 };
 
 const DEFAULT_COLUMN_VISIBILITY: ColumnVisibility = {
@@ -103,6 +119,14 @@ const DEFAULT_COLUMN_VISIBILITY: ColumnVisibility = {
   badges: true,
   actions: true,
   ext: true,
+  fbBanStatus: true,
+  gmailLoginStatus: true,
+  employeeNumber: true,
+  firefoxInstance: true,
+  museSync: true,
+  museQuota: true,
+  museCloudLink: true,
+  googleMuseLink: true,
 };
 
 const heygenIconUrl = new URL('../../assets/icons/heygen.ico', import.meta.url).href;
@@ -111,71 +135,77 @@ const hedraIconUrl = new URL('../../assets/icons/hedra.ico', import.meta.url).hr
 const dreaminaIconUrl = new URL('../../assets/icons/dreamina.ico', import.meta.url).href;
 const hailuoIconUrl = new URL('../../assets/icons/hailuo.jpg', import.meta.url).href;
 type RunIconSource =
-  | { type: 'iconify'; name: string }
+  | { type: 'iconify'; name: string; color?: string }
   | { type: 'image'; src: string; alt: string };
 const RUN_CONFIG = {
   heygen: {
     label: 'HeyGen - 谷歌登录',
-    shortLabel: 'HG',
-    tooltip: '运行(HG) - HeyGen 注册（使用 Google 账号）',
+    shortLabel: 'HeyGen',
+    tooltip: 'HeyGen 注册/登录（使用 Google 账号）',
     icon: { type: 'image', src: heygenIconUrl, alt: 'HeyGen' } as RunIconSource,
   },
   flow: {
     label: 'Flow - 谷歌登录',
-    shortLabel: 'FL',
-    tooltip: '运行(FL) - Flow 自动登录（使用 Google 账号）',
+    shortLabel: 'Flow',
+    tooltip: 'Flow 自动登录（使用 Google 账号）',
     icon: { type: 'image', src: flowIconUrl, alt: 'Flow' } as RunIconSource,
   },
   gmail: {
-    label: '仅登录 Google 账号',
-    shortLabel: 'GM',
-    tooltip: '运行(GM) - 登录 Google 账号中心并核对邮箱，无需进入 Gmail',
+    label: 'Gmail - 登录 Google 账号',
+    shortLabel: 'Gmail登录',
+    tooltip: '仅登录 Google 账号中心并核对邮箱，无需进入 Gmail',
     icon: { type: 'image', src: 'https://cdn.simpleicons.org/gmail/EA4335', alt: 'Gmail' } as RunIconSource,
+  },
+  outlook: {
+    label: 'Outlook - Chrome 自动登录邮箱',
+    shortLabel: 'Outlook登录',
+    tooltip: '使用谷歌浏览器（Chrome）自动登录 Outlook / Hotmail 邮箱（账密 + 2FA + 自动跳过提示页，遇真人验证暂停等待人工）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%230078D4"/><path d="M5 7.5A1.5 1.5 0 0 1 6.5 6h11A1.5 1.5 0 0 1 19 7.5v9a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 16.5v-9zm1.7.3l5.3 3.9 5.3-3.9H6.7zm10.8 1.7l-4.9 3.6a1 1 0 0 1-1.2 0L6.5 9.5v7h11v-7z" fill="white"/></svg>',
+      alt: 'Outlook',
+    } as RunIconSource,
   },
   google: {
     label: 'Hedra - 谷歌登录',
-    shortLabel: 'G',
-    tooltip: '运行(G) - Hedra 谷歌账号登录',
+    shortLabel: 'Hedra·谷歌',
+    tooltip: 'Hedra 谷歌账号登录',
     icon: { type: 'image', src: hedraIconUrl, alt: 'Hedra' } as RunIconSource,
   },
   email: {
     label: 'Hedra - 子邮箱登录',
-    shortLabel: 'M',
-    tooltip: '运行(M) - Hedra 子邮箱注册或者其他邮箱注册',
+    shortLabel: 'Hedra·邮箱',
+    tooltip: 'Hedra 子邮箱注册或者其他邮箱注册',
     icon: { type: 'image', src: hedraIconUrl, alt: 'Hedra' } as RunIconSource,
   },
   dreamina: {
     label: 'Dreamina - 邮箱登录',
-    shortLabel: 'D',
-    tooltip: '运行(D) - Dreamina 邮箱登录',
+    shortLabel: 'Dreamina·邮箱',
+    tooltip: 'Dreamina 邮箱登录',
     icon: { type: 'image', src: dreaminaIconUrl, alt: 'Dreamina' } as RunIconSource,
   },
   dreamina_G: {
     label: 'Dreamina - 谷歌登录',
-    shortLabel: 'D-G',
-    tooltip: '运行(D-G) - Dreamina 谷歌登录',
+    shortLabel: 'Dreamina·谷歌',
+    tooltip: 'Dreamina 谷歌登录',
     icon: { type: 'image', src: dreaminaIconUrl, alt: 'Dreamina' } as RunIconSource,
   },
   hailuo_G: {
     label: 'Hailuo - 谷歌登录',
-    shortLabel: 'HL-G',
-    tooltip: '运行(HL-G) - Hailuo 谷歌登录',
+    shortLabel: 'Hailuo·谷歌',
+    tooltip: 'Hailuo 谷歌登录',
     icon: { type: 'image', src: hailuoIconUrl, alt: 'Hailuo' } as RunIconSource,
   },
   muse: {
-    label: 'Muse - 批量注册',
-    shortLabel: 'MU',
-    tooltip: '运行(MU) - Muse 批量邮箱注册（Gmail 收验证码 + 随机年龄，完成后保留窗口）',
-    icon: {
-      type: 'image',
-      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%236366F1"/><path d="M5.5 17V7h2.4l4.1 6.1L16.1 7h2.4v10h-2.2v-6.3L12.6 16h-1.2L7.7 10.7V17H5.5z" fill="white"/></svg>',
-      alt: 'Muse',
-    } as RunIconSource,
+    label: 'Muse - Chrome 批量注册（Gmail / Outlook）',
+    shortLabel: 'Chrome注册',
+    tooltip: '使用谷歌浏览器（Chrome）批量注册 Muse（自动识别 Gmail / Outlook 账密+2FA 收验证码 + 随机年龄）',
+    icon: { type: 'iconify', name: 'mdi:google-chrome', color: '#2563eb' } as RunIconSource,
   },
   muse_invite: {
-    label: 'Muse - 兑现邀请码',
-    shortLabel: 'MU-码',
-    tooltip: '运行(MU-码) - Muse 批量兑现邀请码（单码30次 / 支持勾选与限次，完成后保留窗口）',
+    label: 'Muse - 兑邀请码',
+    shortLabel: '兑邀请码',
+    tooltip: 'Muse 批量兑现邀请码（单码30次 / 支持勾选与限次）',
     icon: {
       type: 'image',
       src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%2310B981"/><path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4V8zm9 1v6h1.8V9H13zm-3.8 0v6H11V9H9.2z" fill="white"/></svg>',
@@ -183,23 +213,63 @@ const RUN_CONFIG = {
     } as RunIconSource,
   },
   muse_connect: {
-    label: 'Muse - 关联云盘/表格/文档',
-    shortLabel: 'MU-连',
-    tooltip: '运行(MU-连) - Muse 批量关联 Google 云端硬盘/表格/文档并开启全部权限（完成后保留窗口）',
+    label: 'Muse - 关联谷歌云端',
+    shortLabel: '关联谷歌云端',
+    tooltip: 'Muse 批量关联 Google 云端硬盘/表格/文档并开启全部权限',
     icon: {
       type: 'image',
       src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%230EA5E9"/><path d="M10.6 13.4a1 1 0 0 1 0-1.4l2.4-2.4a1 1 0 1 1 1.4 1.4L12 13.4a1 1 0 0 1-1.4 0zm-2.1 2.1a3 3 0 0 1 0-4.2l1.8-1.8-1.4-1.4-1.8 1.8a5 5 0 0 0 7.1 7.1l1.8-1.8-1.4-1.4-1.8 1.8a3 3 0 0 1-4.3-.1zm7-7a3 3 0 0 1 0 4.2l-1.8 1.8 1.4 1.4 1.8-1.8a5 5 0 0 0-7.1-7.1L8 8.8l1.4 1.4 1.8-1.8a3 3 0 0 1 4.3.1z" fill="white"/></svg>',
       alt: 'Muse Connect',
     } as RunIconSource,
   },
+  muse_disconnect: {
+    label: 'Muse - 断开谷歌云端',
+    shortLabel: '断开谷歌云端',
+    tooltip: '自动登录并断开 Muse 全部 Google 云端连接器 + 删除 Google「关联的应用 → Muse」授权',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%23EF4444"/><path d="M6.4 5L5 6.4l4.1 4.1-2 2a4.5 4.5 0 0 0 6.4 6.4l2-2L17.6 19 19 17.6 6.4 5zm5.7 12.5a2.5 2.5 0 0 1-3.5-3.5l1.9-1.9 3.5 3.5-1.9 1.9zm4.8-4.8l1.9-1.9a4.5 4.5 0 0 0-6.4-6.4l-1.9 1.9 1.4 1.4 1.9-1.9a2.5 2.5 0 0 1 3.5 3.5l-1.9 1.9 1.5 1.5z" fill="white"/></svg>',
+      alt: 'Muse Disconnect',
+    } as RunIconSource,
+  },
   muse_collect: {
-    label: 'Muse - 刮刮乐收集邀约码',
-    shortLabel: 'MU-刮',
-    tooltip: '运行(MU-刮) - Muse 点开右上角邀请 → 自动刮开刮刮乐 → 批量收集汇总专属邀约码（完成后默认自动关窗）',
+    label: 'Muse - 刮邀请码',
+    shortLabel: '刮邀请码',
+    tooltip: 'Muse 点开右上角邀请 → 自动刮开刮刮乐 → 批量收集汇总专属邀请码',
     icon: {
       type: 'image',
       src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%23A855F7"/><path d="M12 4.5l1.9 3.9 4.3.6-3.1 3 .7 4.3-3.8-2-3.8 2 .7-4.3-3.1-3 4.3-.6L12 4.5z" fill="white"/></svg>',
       alt: 'Muse Collect',
+    } as RunIconSource,
+  },
+  muse_privacy: {
+    label: 'Muse - 关闭「帮助改进我们的 AI 模型」',
+    shortLabel: '关AI训练',
+    tooltip: 'Muse 设置 → 数据控制 → 批量关闭「帮助改进我们的 AI 模型」开关（已关闭自动跳过，兼容 Chrome 与 Firefox）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%230F766E"/><path d="M12 4L6 6.7v4.8c0 3.7 2.5 7.1 6 8.5 3.5-1.4 6-4.8 6-8.5V6.7L12 4zm-2.5 6.8l5.7 5.7-1.1 1.1-5.7-5.7 1.1-1.1z" fill="white"/></svg>',
+      alt: 'Muse Privacy',
+    } as RunIconSource,
+  },
+  google_2fa: {
+    label: 'Google - 换2FA（二步验证）',
+    shortLabel: '换2FA',
+    tooltip: '自动进入 Google 身份验证器设置页更换新 2FA 密钥（新旧密钥先落盘备份，校验通过后自动更新数据库）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%23F59E0B"/><path d="M12 4L6 6.7v4.8c0 3.7 2.5 7.1 6 8.5 3.5-1.4 6-4.8 6-8.5V6.7L12 4zm0 4.5a2.2 2.2 0 0 1 1.2 4v2.3h-2.4v-2.3a2.2 2.2 0 0 1 1.2-4z" fill="white"/></svg>',
+      alt: 'Change 2FA',
+    } as RunIconSource,
+  },
+  google_pwd: {
+    label: 'Google - 改Google密码',
+    shortLabel: '改Google密码',
+    tooltip: '自动登录 Google 并批量修改为指定的新密码（先备份老密码，Google 确认生效后同步更新数据库）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%232563EB"/><path d="M12.65 10A5.5 5.5 0 1 0 11 16.9V20h3v-2h2v-2h-2v-1.2a5.5 5.5 0 0 0-1.35-4.8zM7.5 13a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z" fill="white"/></svg>',
+      alt: 'Change Password',
     } as RunIconSource,
   },
 } as const;
@@ -208,10 +278,15 @@ const ROW_RUN_ORDER: RunType[] = [
   'muse',
   'muse_invite',
   'muse_connect',
+  'muse_disconnect',
   'muse_collect',
+  'muse_privacy',
+  'google_2fa',
+  'google_pwd',
   'heygen',
   'flow',
   'gmail',
+  'outlook',
   'google',
   'email',
   'dreamina',
@@ -220,7 +295,7 @@ const ROW_RUN_ORDER: RunType[] = [
 ];
 const renderRunIcon = (icon: RunIconSource, size: number) => {
   if (icon.type === 'iconify') {
-    return <Icon icon={icon.name} width={size} height={size} />;
+    return <Icon icon={icon.name} width={size} height={size} style={icon.color ? { color: icon.color } : undefined} />;
   }
   return <img src={icon.src} alt={icon.alt} style={{ width: size, height: size, objectFit: 'contain' }} />;
 };
@@ -318,12 +393,13 @@ const ColumnSettings = React.memo(({ columnVisibility, toggleColumnVisibility, o
 });
 
 /* ===== 顶级分组管理 Modal（不依赖 GroupSplitLayout 的独立版本） ===== */
-function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups, appMessage }: {
+function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups, onUpdateGroup, appMessage }: {
   open: boolean;
   onClose: () => void;
   groupList: string[];
   writeGroups: (groups: string[]) => void;
   readGroups: () => string[];
+  onUpdateGroup: (oldName: string, newName?: string) => Promise<void>;
   appMessage: any;
 }) {
   const [groupName, setGroupName] = useState('');
@@ -333,11 +409,10 @@ function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups,
 
   useEffect(() => {
     if (!open) return;
-    const gs = readGroups();
+    const gs = groupList.length ? groupList : readGroups();
     setGroups(gs);
     try {
-      const raw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
-      setDetailMap(raw ? JSON.parse(raw) : {});
+      setDetailMap(getGroupUrlMap());
     } catch {
       setDetailMap({});
     }
@@ -346,11 +421,11 @@ function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups,
     } catch {
       setQuickGroupTarget('');
     }
-  }, [open, readGroups]);
+  }, [open, groupList, readGroups]);
 
   const handleAdd = useCallback(() => {
     const name = (groupName || '').trim();
-    if (!name) { appMessage.warning('请输入分组名称'); return; }
+    if (!name || ['全部', '未分组'].includes(name)) { appMessage.warning('请输入有效的分组名称'); return; }
     if (groups.includes(name)) { appMessage.warning('分组已存在'); return; }
     const next = [...groups, name];
     writeGroups(next);
@@ -358,10 +433,45 @@ function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups,
     setGroupName('');
   }, [groupName, groups, writeGroups, appMessage]);
 
+  const handleRename = useCallback((oldGroup: string) => {
+    let nextVal = oldGroup;
+    Modal.confirm({
+      title: '重命名分组',
+      content: (
+        <Input
+          defaultValue={oldGroup}
+          autoFocus
+          placeholder="请输入新分组名称"
+          onChange={e => { nextVal = e.target.value; }}
+        />
+      ),
+      okText: '确定',
+      cancelText: '取消',
+      onOk: async () => {
+        const clean = (nextVal || '').trim();
+        if (!clean || ['全部', '未分组'].includes(clean)) {
+          appMessage.warning('请输入有效分组名称');
+          throw new Error('Invalid group name');
+        }
+        if (clean === oldGroup) return;
+        if (groups.includes(clean)) {
+          appMessage.warning('分组名称已存在');
+          throw new Error('Duplicate group name');
+        }
+        await onUpdateGroup(oldGroup, clean);
+        setGroups(prev => prev.map(x => (x === oldGroup ? clean : x)));
+        setDetailMap(getGroupUrlMap());
+        if (quickGroupTarget === oldGroup) setQuickGroupTarget(clean);
+        appMessage.success('分组已重命名（账号标签已同步更新）');
+      },
+    });
+  }, [groups, onUpdateGroup, quickGroupTarget, appMessage]);
+
   return (
     <Modal
       open={open}
       title="分组标签设置"
+      width={680}
       onOk={() => onClose()}
       onCancel={() => { onClose(); setGroupName(''); }}
       okText="完成"
@@ -375,8 +485,8 @@ function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups,
           <Button type="primary" onClick={handleAdd}>添加</Button>
         </Space.Compact>
 
-        {/* 分组列表（可拖拽、可删除、可设置默认链接） */}
-        <div style={{ maxHeight: 260, overflow: 'auto' }} className="p-base radius-4 border">
+        {/* 分组列表（可拖拽、可重命名、可删除、可设置默认链接） */}
+        <div style={{ maxHeight: 320, overflow: 'auto' }} className="p-base radius-4 border">
           <DragDropContext onDragEnd={(result: any) => {
             const { destination, source } = result;
             if (!destination || destination.index === source.index) return;
@@ -394,16 +504,16 @@ function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups,
                       {(p2) => (
                         <div ref={p2.innerRef} {...p2.draggableProps} {...p2.dragHandleProps}
                           style={{ ...p2.draggableProps.style as any, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px', borderBottom: '1px solid var(--color-border)' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                             <span style={{ cursor: 'grab' }} className="text-subtle">⋮⋮</span>
-                            <span>{g}</span>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{g}</span>
                             {quickGroupTarget === g && (
-                              <span style={{ fontSize: 12, color: '#1677ff', background: '#e6f4ff', borderRadius: 999, padding: '0 8px' }}>
+                              <span style={{ fontSize: 12, color: '#1677ff', background: '#e6f4ff', borderRadius: 999, padding: '0 8px', flexShrink: 0 }}>
                                 快捷分组
                               </span>
                             )}
                           </div>
-                          <Space>
+                          <Space size={6}>
                             <Button
                               size="small"
                               type={quickGroupTarget === g ? 'primary' : 'default'}
@@ -420,7 +530,7 @@ function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups,
                             </Button>
                             <Input
                               size="small"
-                              style={{ width: 260 }}
+                              style={{ width: 210 }}
                               placeholder="默认链接（https://...）"
                               value={detailMap[g] || ''}
                               onChange={e => {
@@ -428,20 +538,20 @@ function TopLevelGroupModal({ open, onClose, groupList, writeGroups, readGroups,
                                 setDetailMap(prev => ({ ...prev, [g]: val }));
                               }}
                               onBlur={() => {
-                                localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detailMap));
+                                setGroupUrlMap(detailMap, { replace: true, sync: true });
                               }}
                             />
+                            <Button size="small" onClick={() => handleRename(g)}>改名</Button>
                             <Button danger size="small" onClick={() => {
                               Modal.confirm({
                                 title: '确认删除',
-                                content: `确定删除分组"${g}"？该分组下账号将变为未分组。`,
+                                content: `确定删除分组"${g}"？账号会移出该分组（不影响账号所在的其他分组）。`,
                                 onOk: async () => {
-                                  const arr = groups.filter(x => x !== g);
-                                  writeGroups(arr);
-                                  setGroups(arr);
-                                  const raw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
-                                  const detail = raw ? JSON.parse(raw) : {};
-                                  if (detail[g]) { delete detail[g]; localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail)); setDetailMap(detail); }
+                                  await onUpdateGroup(g, undefined);
+                                  setGroups(prev => prev.filter(x => x !== g));
+                                  setDetailMap(getGroupUrlMap());
+                                  if (quickGroupTarget === g) setQuickGroupTarget('');
+                                  appMessage.success('分组已删除');
                                 }
                               });
                             }}>删除</Button>
@@ -472,28 +582,41 @@ interface PresetLinksModalProps {
 function PresetLinksModal({ open, onClose, presetLinks, onPresetLinksChange, appMessage }: PresetLinksModalProps) {
   const [newLabel, setNewLabel] = useState('');
   const [newUrl, setNewUrl] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
 
-  const handleAdd = () => {
+  const handleSave = () => {
     const label = newLabel.trim();
-    let url = newUrl.trim();
+    const url = normalizeMultiUrls(newUrl);
     if (!label) {
       appMessage.warning('请输入链接名称');
       return;
     }
     if (!url) {
-      appMessage.warning('请输入链接地址 (URL)');
+      appMessage.warning('请输入至少一个链接地址 (URL)');
       return;
     }
-    if (!/^(?:https?|chrome|chrome-extension):\/\//i.test(url)) {
-      url = `https://${url}`;
-    }
 
-    const nextLinks = [...presetLinks, { id: String(Date.now()), name: label, url }];
+    const nextLinks = editingId
+      ? presetLinks.map((p) => (p.id === editingId ? { ...p, name: label, url } : p))
+      : [...presetLinks, { id: String(Date.now()), name: label, url }];
     setPresetOpenLinks(nextLinks);
     onPresetLinksChange(nextLinks);
     setNewLabel('');
     setNewUrl('');
-    appMessage.success('添加预设成功');
+    setEditingId(null);
+    appMessage.success(editingId ? '已更新预设链接' : '添加预设成功');
+  };
+
+  const handleEdit = (item: PresetOpenLink) => {
+    setEditingId(item.id);
+    setNewLabel(item.name);
+    setNewUrl(item.url);
+  };
+
+  const handleCancelEdit = () => {
+    setEditingId(null);
+    setNewLabel('');
+    setNewUrl('');
   };
 
   const handleDelete = (id: string, name: string) => {
@@ -506,13 +629,15 @@ function PresetLinksModal({ open, onClose, presetLinks, onPresetLinksChange, app
         const nextLinks = presetLinks.filter(p => p.id !== id);
         setPresetOpenLinks(nextLinks);
         onPresetLinksChange(nextLinks);
-        
-        const activeId = getActivePresetLinkId();
-        if (activeId === id) {
-          setActivePresetLinkId('__FOLLOW_GROUP__');
-          window.dispatchEvent(new CustomEvent('ACTIVE_PRESET_LINK_CHANGED', { detail: { id: '__FOLLOW_GROUP__' } }));
+        if (editingId === id) handleCancelEdit();
+
+        const activeIds = parseActivePresetLinkIds(getActivePresetLinkId());
+        if (activeIds.includes(id)) {
+          const nextSerialized = serializeActivePresetLinkIds(activeIds.filter((x) => x !== id));
+          setActivePresetLinkId(nextSerialized);
+          window.dispatchEvent(new CustomEvent('ACTIVE_PRESET_LINK_CHANGED', { detail: { id: nextSerialized } }));
         }
-        
+
         appMessage.success('删除预设成功');
       }
     });
@@ -526,57 +651,87 @@ function PresetLinksModal({ open, onClose, presetLinks, onPresetLinksChange, app
       onCancel={onClose}
       okText="完成"
       cancelButtonProps={{ style: { display: 'none' } }}
-      width={520}
+      width={560}
     >
       <Space direction="vertical" style={{ width: '100%' }} size={16}>
         <div style={{ background: '#f5f5f5', padding: 12, borderRadius: 6 }}>
           <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-            💡 这里可以配置多个常用链接（如：不同平台的登录入口）。配置后，可在账号管理功能区的“快速选择打开链接”下拉菜单中进行切换。
+            💡 支持单个链接或<strong>同时打开多个链接（每行填一个网址）</strong>。无论是打开谷歌浏览器还是火狐容器，都会按这里的列表一次性打开所有标签页。
           </Typography.Text>
         </div>
 
         <div className="border radius-4 p-base" style={{ padding: 12, background: 'var(--color-bg-container)' }}>
-          <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>添加新链接</Typography.Text>
-          <Space.Compact style={{ width: '100%' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <Typography.Text strong>{editingId ? '编辑预设链接' : '添加新链接'}</Typography.Text>
+            {editingId && (
+              <Button size="small" type="link" onClick={handleCancelEdit} style={{ padding: 0 }}>
+                取消编辑
+              </Button>
+            )}
+          </div>
+          <Space direction="vertical" style={{ width: '100%' }} size={8}>
             <Input
-              style={{ width: '35%' }}
-              placeholder="链接名称（如：Google）"
+              placeholder="链接名称（如：Muse + 邮箱）"
               value={newLabel}
               onChange={e => setNewLabel(e.target.value)}
-              onPressEnter={handleAdd}
             />
-            <Input
-              style={{ width: '50%' }}
-              placeholder="链接地址（如：gmail.com）"
+            <Input.TextArea
+              rows={3}
+              placeholder={'每行填一个网址，可同时打开多个标签页，例如：\nhttps://muse.ai/\nhttps://mail.google.com/'}
               value={newUrl}
               onChange={e => setNewUrl(e.target.value)}
-              onPressEnter={handleAdd}
             />
-            <Button type="primary" style={{ width: '15%' }} onClick={handleAdd}>添加</Button>
-          </Space.Compact>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                当前已输入 {newUrl.split(/\r?\n/).map(s => s.trim()).filter(Boolean).length} 个链接
+              </Typography.Text>
+              <Button type="primary" onClick={handleSave}>
+                {editingId ? '保存修改' : '添加'}
+              </Button>
+            </div>
+          </Space>
         </div>
 
         <div>
           <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>已配置的预设（{presetLinks.length}）</Typography.Text>
-          <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid var(--color-border)', borderRadius: 4 }}>
+          <div style={{ maxHeight: 240, overflowY: 'auto', border: '1px solid var(--color-border)', borderRadius: 4 }}>
             {presetLinks.length ? (
               <List
                 size="small"
                 dataSource={presetLinks}
-                renderItem={item => (
-                  <List.Item
-                    actions={[
-                      <Button key="delete" danger size="small" type="text" onClick={() => handleDelete(item.id, item.name)}>
-                        删除
-                      </Button>
-                    ]}
-                  >
-                    <List.Item.Meta
-                      title={item.name}
-                      description={<Typography.Text type="secondary" ellipsis title={item.url}>{item.url}</Typography.Text>}
-                    />
-                  </List.Item>
-                )}
+                renderItem={item => {
+                  const urls = String(item.url || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                  return (
+                    <List.Item
+                      actions={[
+                        <Button key="edit" size="small" type="text" onClick={() => handleEdit(item)}>
+                          编辑
+                        </Button>,
+                        <Button key="delete" danger size="small" type="text" onClick={() => handleDelete(item.id, item.name)}>
+                          删除
+                        </Button>,
+                      ]}
+                    >
+                      <List.Item.Meta
+                        title={
+                          <Space size={6}>
+                            <span>{item.name}</span>
+                            {urls.length > 1 && <Tag color="blue" style={{ margin: 0 }}>{urls.length} 个链接</Tag>}
+                          </Space>
+                        }
+                        description={
+                          <div style={{ fontSize: 12, color: '#64748b' }}>
+                            {urls.map((u, idx) => (
+                              <div key={`${item.id}-${idx}`} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 340 }} title={u}>
+                                {urls.length > 1 ? `${idx + 1}. ` : ''}{u}
+                              </div>
+                            ))}
+                          </div>
+                        }
+                      />
+                    </List.Item>
+                  );
+                }}
               />
             ) : (
               <div style={{ padding: '24px 0', textAlign: 'center', color: '#bfbfbf' }}>暂无预设链接</div>
@@ -603,7 +758,19 @@ export default function Accounts() {
   const [columnVisibility, setColumnVisibility] = useState<ColumnVisibility>(() => {
     try {
       const saved = localStorage.getItem('__COLUMN_VISIBILITY__');
-      return saved ? { ...DEFAULT_COLUMN_VISIBILITY, ...JSON.parse(saved) } : DEFAULT_COLUMN_VISIBILITY;
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        // 兼容旧 fbCheckResult 列拆分：若新键尚未保存，继承旧 fbCheckResult 的显隐状态
+        const migrated = { ...DEFAULT_COLUMN_VISIBILITY, ...parsed };
+        if (parsed.fbBanStatus === undefined && parsed.fbCheckResult !== undefined) {
+          migrated.fbBanStatus = Boolean(parsed.fbCheckResult);
+        }
+        if (parsed.gmailLoginStatus === undefined && parsed.fbCheckResult !== undefined) {
+          migrated.gmailLoginStatus = Boolean(parsed.fbCheckResult);
+        }
+        return migrated;
+      }
+      return DEFAULT_COLUMN_VISIBILITY;
     } catch {
       return DEFAULT_COLUMN_VISIBILITY;
     }
@@ -611,7 +778,8 @@ export default function Accounts() {
 
   const toggleColumnVisibility = useCallback((key: keyof ColumnVisibility) => {
     setColumnVisibility(prev => {
-      const next = { ...prev, [key]: !prev[key] };
+      const cur = prev[key] === undefined ? DEFAULT_COLUMN_VISIBILITY[key] : prev[key];
+      const next = { ...prev, [key]: !cur };
       localStorage.setItem('__COLUMN_VISIBILITY__', JSON.stringify(next));
       return next;
     });
@@ -661,6 +829,7 @@ export default function Accounts() {
 
 
   const [openMap, setOpenMap] = useState<Record<number, boolean>>({});
+  const [engineOpenMap, setEngineOpenMap] = useState<Record<number, { chrome: boolean; firefox: boolean }>>({});
   const [metaMap, setMetaMap] = useState<Record<number, Meta>>({});
   const [sortOrder, setSortOrder] = useState<Record<number, number>>({});
 
@@ -761,6 +930,7 @@ export default function Accounts() {
   const [sysBatchDelMode, setSysBatchDelMode] = useState(false);
   const [sysBatchRmPick, setSysBatchRmPick] = useState<string[]>([]);
   const [copyExtensionsOpen, setCopyExtensionsOpen] = useState(false);
+  const [fbBanCheckOpen, setFbBanCheckOpen] = useState(false);
 
   const [usageHistoryOpen, setUsageHistoryOpen] = useState(false);
   const [isToolbarCollapsed, setIsToolbarCollapsed] = useState(false);
@@ -772,6 +942,7 @@ export default function Accounts() {
   const [extensionMap, setExtensionMap] = useState<Record<string, any[]>>({});
   const [extensionLoading, setExtensionLoading] = useState<Record<string, boolean>>({});
   const requestedExtensionsRef = useRef<Set<string>>(new Set());
+  const visibleAutoEmailsRef = useRef<string[]>([]);
 
   // 浏览器历史记录状态
   const [historyMap, setHistoryMap] = useState<Record<string, { count: number; lastVisit?: number }>>({});
@@ -1030,37 +1201,27 @@ export default function Accounts() {
     };
   }, []);
 
-  // 全局分组与主进程 IPC 双向同步（跨开发版 localhost 与打包版 file:// 自动共享 lowDb 中的分组、分组网址和预设链接）
+  // 全局分组与主进程 IPC 权威同步（以主进程 lowDb 为唯一权威源，禁止把旧本地缓存盲目并集合并复活老空组）
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         const localGroups = readGroups();
-        const remoteGroups: string[] = (await IPC.send('getGroups').catch(() => [])) || [];
+        const remoteGroups = await IPC.send('getGroups').catch(() => null as string[] | null);
         if (!cancelled) {
-          if (!localGroups.length && remoteGroups.length) {
-            writeGroups(remoteGroups);
-          } else if (localGroups.length && remoteGroups.length) {
-            const merged = [...localGroups];
-            for (const g of remoteGroups) {
-              if (g && !merged.includes(g)) merged.push(g);
-            }
-            if (merged.length !== localGroups.length) {
-              writeGroups(merged);
-            } else {
-              IPC.send('syncGroups', localGroups);
-            }
-          } else if (localGroups.length) {
+          if (Array.isArray(remoteGroups) && remoteGroups.length > 0) {
+            writeGroups(remoteGroups, { sync: false });
+          } else if (Array.isArray(remoteGroups) && remoteGroups.length === 0 && localGroups.length > 0) {
+            // 仅当主进程为空而本地有初始分组时做一次初始化上传
             IPC.send('syncGroups', localGroups);
           }
         }
 
         const localUrls = getGroupUrlMap();
-        const remoteUrls: Record<string, string> = (await IPC.send('getGroupUrls').catch(() => ({}))) || {};
+        const remoteUrls = await IPC.send('getGroupUrls').catch(() => null as Record<string, string> | null);
         if (!cancelled) {
-          const mergedUrls = { ...remoteUrls, ...localUrls };
-          if (Object.keys(mergedUrls).length > Object.keys(localUrls).length) {
-            setGroupUrlMap(mergedUrls);
+          if (remoteUrls && Object.keys(remoteUrls).length > 0) {
+            setGroupUrlMap(remoteUrls, { sync: false });
           } else if (Object.keys(localUrls).length > 0) {
             IPC.send('syncGroupUrls', localUrls);
           }
@@ -1079,14 +1240,23 @@ export default function Accounts() {
       } catch {}
     })();
 
-    const remover = IPC.on('groupsChange', (newGroups: any) => {
+    const removerGroups = IPC.on('groupsChange', (newGroups: any) => {
       if (Array.isArray(newGroups)) {
-        writeGroups(newGroups);
+        writeGroups(newGroups, { sync: false });
       }
+    });
+    const removerLinks = IPC.on('widgetLinksChange' as any, async () => {
+      try {
+        const latestUrls = await IPC.send('getGroupUrls');
+        if (latestUrls && typeof latestUrls === 'object') {
+          setGroupUrlMap(latestUrls, { sync: false });
+        }
+      } catch {}
     });
     return () => {
       cancelled = true;
-      remover();
+      removerGroups();
+      removerLinks();
     };
   }, [readGroups, writeGroups]);
 
@@ -1161,10 +1331,10 @@ export default function Accounts() {
     };
   }, [userType, sysProfilesView]);
 
-  // 只加载当前可见账号的插件数据，并在本次运行中缓存。
-  const loadVisibleExtensions = useCallback(async (visibleEmails: string[]) => {
+  // 只加载当前可见账号的插件数据，支持强制刷新（安装/复制插件或关窗后自动更新）。
+  const loadVisibleExtensions = useCallback(async (visibleEmails: string[], forceRefresh = false) => {
     const emails = Array.from(new Set(visibleEmails.filter(Boolean)))
-      .filter((email) => !requestedExtensionsRef.current.has(email));
+      .filter((email) => forceRefresh || !requestedExtensionsRef.current.has(email));
     if (!emails.length) return;
     emails.forEach((email) => requestedExtensionsRef.current.add(email));
 
@@ -1206,6 +1376,35 @@ export default function Accounts() {
       await yieldToRenderer();
     }
   }, []);
+
+  const refreshAccountExtensions = useCallback(async (targetEmails?: string[]) => {
+    if (userType === 'system') {
+      const dirs = visibleSystemDirsRef.current.slice();
+      if (!dirs.length) return;
+      const BATCH_SIZE = 6;
+      for (let i = 0; i < dirs.length; i += BATCH_SIZE) {
+        const batch = dirs.slice(i, i + BATCH_SIZE);
+        try {
+          const extRes = await IPC.send('getSystemProfileExtensions', batch);
+          setSysExtensionMapView((prev) => ({ ...prev, ...(extRes || {}) }));
+        } catch {}
+      }
+      return;
+    }
+    const list = targetEmails && targetEmails.length > 0
+      ? Array.from(new Set(targetEmails.filter(Boolean)))
+      : visibleAutoEmailsRef.current.slice();
+    if (!list.length) return;
+    list.forEach((email) => requestedExtensionsRef.current.delete(email));
+    await loadVisibleExtensions(list, true);
+  }, [userType, loadVisibleExtensions]);
+
+  useEffect(() => {
+    const off = IPC.on('profileExtensionsChange', (emails?: string[]) => {
+      void refreshAccountExtensions(Array.isArray(emails) && emails.length ? emails : undefined);
+    });
+    return () => { off?.(); };
+  }, [refreshAccountExtensions]);
 
   // 只加载当前可见账号的浏览历史统计，并在本次运行中缓存。
   const loadVisibleHistory = useCallback(async (visibleEmails: string[]) => {
@@ -1290,6 +1489,7 @@ export default function Accounts() {
     if (!visibleRows.length) return;
 
     const emails = visibleRows.map((row) => String(row.email));
+    visibleAutoEmailsRef.current = Array.from(new Set(emails));
     void loadVisibleExtensions(emails);
     void loadVisibleHistory(emails);
     void loadVisibleSessions(visibleRows);
@@ -1377,7 +1577,22 @@ export default function Accounts() {
 
   // 拉取各种状态
   const refreshOpenStates = async () => {
-    await handleRefresh(setOpenMap, 'getBrowserOpenStates');
+    if (!allIds.length) {
+      setOpenMap((prev) => (Object.keys(prev).length ? {} : prev));
+      setEngineOpenMap((prev) => (Object.keys(prev).length ? {} : prev));
+      return;
+    }
+    try {
+      const engineStates = await IPC.send('getBrowserEngineOpenStates', allIds);
+      const mergedOpen: Record<number, boolean> = {};
+      for (const [idStr, st] of Object.entries(engineStates || {})) {
+        mergedOpen[Number(idStr)] = Boolean(st?.chrome || st?.firefox);
+      }
+      setEngineOpenMap((prev) => (isEqual(prev, engineStates) ? prev : engineStates));
+      setOpenMap((prev) => (isEqual(prev, mergedOpen) ? prev : mergedOpen));
+    } catch {
+      await handleRefresh(setOpenMap, 'getBrowserOpenStates');
+    }
   };
 
   // 安全刷新 Meta：合并 lastOpenTimeByGroup（取最大值），其余字段以服务器为准
@@ -1486,21 +1701,25 @@ export default function Accounts() {
     // 如果正在编辑备注，暂停刷新
     if (isAnyNoteEditingRef.current || isActionsMenuOpenRef.current) return;
 
-    if (viewMode === 'group') {
-      // 在分组模式下，只更新状态但不强制重新渲染
-      try {
-        const states: Record<number, boolean> = await IPC.send('getBrowserOpenStates', allIds);
-        setOpenMap(prev => {
-          // 只更新真的有变化的状态
-          const hasChanges = !isEqual(prev, states);
-          return hasChanges ? states : prev;
-        });
-      } catch (error) {
-        // 静默处理错误，不影响用户体验
-        console.warn('Silent refresh failed:', error);
+    if (!allIds.length) {
+      setOpenMap((prev) => (Object.keys(prev).length ? {} : prev));
+      setEngineOpenMap((prev) => (Object.keys(prev).length ? {} : prev));
+      return;
+    }
+    try {
+      const engineStates = await IPC.send('getBrowserEngineOpenStates', allIds);
+      const mergedOpen: Record<number, boolean> = {};
+      for (const [idStr, st] of Object.entries(engineStates || {})) {
+        mergedOpen[Number(idStr)] = Boolean(st?.chrome || st?.firefox);
       }
-    } else {
-      await refreshOpenStates();
+      setEngineOpenMap((prev) => (isEqual(prev, engineStates) ? prev : engineStates));
+      setOpenMap((prev) => (isEqual(prev, mergedOpen) ? prev : mergedOpen));
+    } catch (error) {
+      if (viewMode === 'group') {
+        console.warn('Silent refresh failed:', error);
+      } else {
+        await handleRefresh(setOpenMap, 'getBrowserOpenStates');
+      }
     }
   };
 
@@ -2129,15 +2348,7 @@ export default function Accounts() {
           }
         }
 
-        let activePresetUrl = '';
-        const activePresetIdVal = getActivePresetLinkId();
-        if (activePresetIdVal && activePresetIdVal !== '__FOLLOW_GROUP__') {
-          const presets = getPresetOpenLinks();
-          const activePreset = presets.find(p => p.id === activePresetIdVal);
-          if (activePreset && activePreset.url.trim()) {
-            activePresetUrl = activePreset.url.trim();
-          }
-        }
+        const activePresetUrl = resolveActivePresetUrls();
 
         const urlToOpen = activePresetUrl || defaultUrl;
 
@@ -2153,9 +2364,7 @@ export default function Accounts() {
               // 找到第一个匹配的账号并按分组默认链接/预设链接打开
               const firstAccount = filteredData[0];
               if (firstAccount?.id) {
-                const normalizedUrl = /^(?:https?|chrome|chrome-extension):\/\//i.test(urlToOpen.trim())
-                  ? urlToOpen.trim()
-                  : `https://${urlToOpen.trim()}`;
+                const normalizedUrl = normalizeMultiUrls(urlToOpen);
                 const notRegistered = await IPC.send('openBrowsersByIds', [firstAccount.id], { [firstAccount.id]: normalizedUrl });
                 if (notRegistered.length) {
                   appMessage.warning('该分组首个账号打开失败');
@@ -2236,45 +2445,15 @@ export default function Accounts() {
             if (newGroupName === oldGroupName) { setGroupModalVisible(false); return; }
             const renameResult = await IPC.send('renameAccountGroup', oldGroupName, newGroupName);
             groups[index] = newGroupName;
-            writeGroups(groups);
-
-            // 更新默认链接的localStorage键名 - 与设置页面保持同步
-            // 首先尝试从设置页面的格式读取
-            const detailRaw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
-            let detail: Record<string, string> = {};
-            if (detailRaw) {
-              try {
-                detail = JSON.parse(detailRaw);
-              } catch (e) {
-                console.warn('解析__GROUP_TAGS_DETAIL__失败:', e);
-              }
-            }
-
-            // 检查设置页面格式的URL
-            const oldUrlFromDetail = detail[oldGroupName];
-            if (oldUrlFromDetail) {
-              // 更新设置页面格式的URL
-              detail[newGroupName] = oldUrlFromDetail;
-              delete detail[oldGroupName];
-              localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
-              console.log(`默认链接已迁移(设置页面格式): ${oldGroupName} -> ${newGroupName}: ${oldUrlFromDetail} `);
-            } else {
-              // 兼容旧格式
-              const oldDefaultUrl = localStorage.getItem(`group_default_url_${oldGroupName} `);
-              if (oldDefaultUrl) {
-                // 同时更新两种格式
-                localStorage.setItem(`group_default_url_${newGroupName} `, oldDefaultUrl);
-                localStorage.removeItem(`group_default_url_${oldGroupName} `);
-
-                // 也更新设置页面的格式
-                detail[newGroupName] = oldDefaultUrl;
-                localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
-                console.log(`默认链接已迁移(兼容格式): ${oldGroupName} -> ${newGroupName}: ${oldDefaultUrl} `);
-              }
+            writeGroups(renameResult?.groups || groups, { sync: false });
+            removeLegacyGroupUrlKeys(oldGroupName);
+            if (renameResult?.groupUrls) {
+              setGroupUrlMap(renameResult.groupUrls, { sync: false });
             }
 
             const replaceTags = (tags: string[] = []) => [...new Set(tags.map(tag => tag === oldGroupName ? newGroupName : tag))];
             setMetaMap(prev => Object.fromEntries(Object.entries(prev as Record<string, AccountMeta>).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
+            setSysMeta(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
             setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
 
             // 更新选中的分组
@@ -2290,23 +2469,12 @@ export default function Accounts() {
             appMessage.success(`分组重命名成功，已更新 ${renameResult.count} 个账号的标签`);
           }
         } else if (groupModalType === 'defaultUrl') {
-          // 使用与设置页面相同的存储格式
-          const detailRaw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
-          let detail: Record<string, string> = {};
-          if (detailRaw) {
-            try {
-              detail = JSON.parse(detailRaw);
-            } catch (e) {
-              console.warn('解析__GROUP_TAGS_DETAIL__失败:', e);
-            }
-          }
-
-          // 更新设置页面格式
-          detail[currentGroupName] = groupModalValue.trim();
-          localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
-
-          // 同时更新旧格式以保持兼容性
-          localStorage.setItem(`group_default_url_${currentGroupName} `, groupModalValue.trim());
+          const detail = getGroupUrlMap();
+          const trimmedUrl = groupModalValue.trim();
+          if (trimmedUrl) detail[currentGroupName] = trimmedUrl;
+          else delete detail[currentGroupName];
+          removeLegacyGroupUrlKeys(currentGroupName);
+          setGroupUrlMap(detail, { replace: true, sync: true });
 
           appMessage.success('默认链接设置成功');
         }
@@ -2705,40 +2873,19 @@ export default function Accounts() {
                                           key: 'delete', label: '删除分组', danger: true, onClick: () => {
                                             Modal.confirm({
                                               title: '确认删除',
-                                              content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
+                                              content: `确定要删除分组"${group}"吗？删除后，账号将从该分组移出（不影响账号所在的其他分组）。`,
                                               onOk: async () => {
-                                                const groups = [...groupList];
-                                                const index = groups.indexOf(group);
-                                                if (index !== -1) {
-                                                  groups.splice(index, 1);
-                                                  writeGroups(groups);
-                                                  localStorage.removeItem(`group_default_url_${group} `);
-                                                  const updatePromises = Object.keys(metaMap).map(async (idStr) => {
-                                                    const id = parseInt(idStr);
-                                                    const meta = metaMap[id];
-                                                    if (meta && meta.tags) {
-                                                      const oldTags = meta.tags;
-                                                      const newTags = oldTags.filter(t => t !== group);
-                                                      if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
-                                                        try { await IPC.send('setAccountMeta', { id, tags: newTags }); return { id, newTags }; } catch { return null; }
-                                                      }
-                                                    }
-                                                    return null;
-                                                  });
-                                                  const results = await Promise.all(updatePromises);
-                                                  const updatedIds = results.filter(r => r !== null).map(r => r.id);
-                                                  setMetaMap((prev) => {
-                                                    const next = { ...prev } as any;
-                                                    updatedIds.forEach(id => {
-                                                      const result = results.find(r => r && r.id === id);
-                                                      if (result) next[id] = { ...next[id], tags: result.newTags };
-                                                    });
-                                                    return next;
-                                                  });
-                                                  if (selectedGroup === group) setSelectedGroup('全部');
-                                                  setForceRefresh(v => v + 1);
-                                                  appMessage.success('分组删除成功');
-                                                }
+                                                const res = await IPC.send('deleteAccountGroup', group);
+                                                writeGroups(res?.groups || groupList.filter(x => x !== group), { sync: false });
+                                                removeLegacyGroupUrlKeys(group);
+                                                if (res?.groupUrls) setGroupUrlMap(res.groupUrls, { sync: false });
+                                                const stripDeleted = (tags: string[] = []) => tags.filter(t => t !== group);
+                                                setMetaMap((prev: any) => Object.fromEntries(Object.entries(prev).map(([id, m]: any) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                                setSysMeta(prev => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                                setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                                if (selectedGroup === group) setSelectedGroup('全部');
+                                                setForceRefresh(v => v + 1);
+                                                appMessage.success('分组删除成功');
                                               }
                                             });
                                           }
@@ -2827,40 +2974,19 @@ export default function Accounts() {
                                           key: 'delete', label: '删除分组', danger: true, onClick: () => {
                                             Modal.confirm({
                                               title: '确认删除',
-                                              content: `确定要删除分组"${group}"吗？删除后，该分组下的所有账号将变为未分组状态。`,
+                                              content: `确定要删除分组"${group}"吗？删除后，账号将从该分组移出（不影响账号所在的其他分组）。`,
                                               onOk: async () => {
-                                                const groups = [...groupList];
-                                                const index = groups.indexOf(group);
-                                                if (index !== -1) {
-                                                  groups.splice(index, 1);
-                                                  writeGroups(groups);
-                                                  localStorage.removeItem(`group_default_url_${group} `);
-                                                  const updatePromises = Object.keys(metaMap).map(async (idStr) => {
-                                                    const id = parseInt(idStr);
-                                                    const meta = metaMap[id];
-                                                    if (meta && meta.tags) {
-                                                      const oldTags = meta.tags;
-                                                      const newTags = oldTags.filter(t => t !== group);
-                                                      if (JSON.stringify(oldTags) !== JSON.stringify(newTags)) {
-                                                        try { await IPC.send('setAccountMeta', { id, tags: newTags }); return { id, newTags }; } catch { return null; }
-                                                      }
-                                                    }
-                                                    return null;
-                                                  });
-                                                  const results = await Promise.all(updatePromises);
-                                                  const updatedIds = results.filter(r => r !== null).map(r => r.id);
-                                                  setMetaMap((prev) => {
-                                                    const next = { ...prev } as any;
-                                                    updatedIds.forEach(id => {
-                                                      const result = results.find(r => r && r.id === id);
-                                                      if (result) next[id] = { ...next[id], tags: result.newTags };
-                                                    });
-                                                    return next;
-                                                  });
-                                                  if (selectedGroup === group) setSelectedGroup('全部');
-                                                  setForceRefresh(v => v + 1);
-                                                  appMessage.success('分组删除成功');
-                                                }
+                                                const res = await IPC.send('deleteAccountGroup', group);
+                                                writeGroups(res?.groups || groupList.filter(x => x !== group), { sync: false });
+                                                removeLegacyGroupUrlKeys(group);
+                                                if (res?.groupUrls) setGroupUrlMap(res.groupUrls, { sync: false });
+                                                const stripDeleted = (tags: string[] = []) => tags.filter(t => t !== group);
+                                                setMetaMap((prev: any) => Object.fromEntries(Object.entries(prev).map(([id, m]: any) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                                setSysMeta(prev => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                                setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                                if (selectedGroup === group) setSelectedGroup('全部');
+                                                setForceRefresh(v => v + 1);
+                                                appMessage.success('分组删除成功');
                                               }
                                             });
                                           }
@@ -3472,7 +3598,7 @@ export default function Accounts() {
                                 <Space>
                                   <Input
                                     size="small"
-                                    style={{ width: 260 }}
+                                    style={{ width: 220 }}
                                     placeholder={'默认链接（https://...）'}
                                     value={quickDetailMap[g] || ''}
                                     onChange={(e) => {
@@ -3481,23 +3607,72 @@ export default function Accounts() {
                                     }}
                                     onBlur={() => {
                                       const detail = { ...(quickDetailMap || {}) };
-                                      localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail));
+                                      setGroupUrlMap(detail, { replace: true, sync: true });
                                     }}
                                   />
+                                  <Button size="small" onClick={() => {
+                                    let nextVal = g;
+                                    Modal.confirm({
+                                      title: '重命名分组',
+                                      content: (
+                                        <Input
+                                          defaultValue={g}
+                                          autoFocus
+                                          placeholder="请输入新分组名称"
+                                          onChange={(e) => { nextVal = e.target.value; }}
+                                        />
+                                      ),
+                                      okText: '确定',
+                                      cancelText: '取消',
+                                      onOk: async () => {
+                                        const clean = (nextVal || '').trim();
+                                        if (!clean || ['全部', '未分组'].includes(clean)) {
+                                          appMessage.warning('请输入有效分组名称');
+                                          throw new Error('Invalid group name');
+                                        }
+                                        if (clean === g) return;
+                                        if (quickGroups.includes(clean)) {
+                                          appMessage.warning('分组名称已存在');
+                                          throw new Error('Duplicate group name');
+                                        }
+                                        const res = await IPC.send('renameAccountGroup', g, clean);
+                                        const nextArr = res?.groups || quickGroups.map((x) => (x === g ? clean : x));
+                                        writeGroups(nextArr, { sync: false });
+                                        setQuickGroups(nextArr);
+                                        removeLegacyGroupUrlKeys(g);
+                                        const nextUrls = res?.groupUrls || getGroupUrlMap();
+                                        setGroupUrlMap(nextUrls, { sync: false });
+                                        setQuickDetailMap(nextUrls);
+                                        const replaceTags = (tags: string[] = []) => [...new Set(tags.map((t) => (t === g ? clean : t)))];
+                                        setMetaMap((prev: any) => Object.fromEntries(Object.entries(prev).map(([id, m]: any) => [id, { ...m, tags: replaceTags(m?.tags) }])));
+                                        setSysMeta((prev) => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: replaceTags(m?.tags) }])));
+                                        setSysMetaView((prev) => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: replaceTags(m?.tags) }])));
+                                        if (selectedGroup === g) setSelectedGroup(clean);
+                                        setForceRefresh((v) => v + 1);
+                                        appMessage.success(`分组已重命名，已更新 ${res?.count || 0} 个账号标签`);
+                                      },
+                                    });
+                                  }}>改名</Button>
                                   <Button danger size="small" onClick={() => {
                                     Modal.confirm({
                                       title: '确认删除',
-                                      content: `确定删除分组"${g}"？该分组下账号将变为未分组。`,
+                                      content: `确定删除分组"${g}"？账号会移出该分组（不影响账号所在的其他分组）。`,
                                       onOk: async () => {
-                                        const arr = quickGroups.filter(x => x !== g);
-                                        writeGroups(arr);
+                                        const res = await IPC.send('deleteAccountGroup', g);
+                                        const arr = res?.groups || quickGroups.filter(x => x !== g);
+                                        writeGroups(arr, { sync: false });
                                         setQuickGroups(arr);
-                                        // 清除默认链接
-                                        localStorage.removeItem(`group_default_url_${g} `);
-                                        const raw = localStorage.getItem('__GROUP_TAGS_DETAIL__');
-                                        const detail = raw ? JSON.parse(raw) : {};
-                                        if (detail[g]) { delete detail[g]; localStorage.setItem('__GROUP_TAGS_DETAIL__', JSON.stringify(detail)); setQuickDetailMap(detail); }
+                                        removeLegacyGroupUrlKeys(g);
+                                        const nextUrls = res?.groupUrls || (() => { const d = getGroupUrlMap(); delete d[g]; return d; })();
+                                        setGroupUrlMap(nextUrls, { sync: false });
+                                        setQuickDetailMap(nextUrls);
+                                        const stripDeleted = (tags: string[] = []) => tags.filter(t => t !== g);
+                                        setMetaMap((prev: any) => Object.fromEntries(Object.entries(prev).map(([id, m]: any) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                        setSysMeta(prev => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                        setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, m]) => [id, { ...m, tags: stripDeleted(m?.tags) }])));
+                                        if (selectedGroup === g) setSelectedGroup('全部');
                                         setForceRefresh(v => v + 1);
+                                        appMessage.success('分组已删除');
                                       }
                                     });
                                   }}>删除</Button>
@@ -3766,7 +3941,6 @@ export default function Accounts() {
 
     (async () => {
       const bk = new Set<string>();
-      const grp: string[] = [];
       try {
         const { data } = await IPC.send('getPresetBookmarks');
         let bookmarks = data?.roots?.bookmark_bar?.children;
@@ -3776,18 +3950,27 @@ export default function Accounts() {
         bookmarks = data?.roots?.synced?.children;
         if (bookmarks?.length) bookmarks.forEach((item: any) => item?.name && bk.add(String(item.name)));
       } catch { }
-      try {
-        const raw = localStorage.getItem('__GROUP_TAGS__') || '[]';
-        (JSON.parse(raw || '[]') || []).forEach((name: any) => { if (name && typeof name === 'string') grp.push(String(name)); });
-      } catch { }
 
       if (cancelled) return;
       setTagListBk(Array.from(bk).sort());
-      setTagListGrp(Array.from(new Set(grp)).sort());
+      // 保持用户设置的自定义分组顺序，不再强制按字母打乱
+      setTagListGrp(Array.from(new Set(groupList.length ? groupList : readGroups())));
     })();
 
     return () => { cancelled = true; };
-  }, [editTagsOpen]);
+  }, [editTagsOpen, groupList, readGroups]);
+
+  // 当前编辑账号身上既不属于「书签标签」也不属于「分组标签」的其他可见标签（如 🚨异常账号 或悬浮窗自定义标签）
+  const tagListOther = useMemo(() => {
+    if (!editTagsOpen) return [] as string[];
+    const bkSet = new Set(tagListBk);
+    const grpSet = new Set(tagListGrp);
+    const baseTags = isSystemTagMode
+      ? (sysDirectoryForTagEdit ? (sysMetaView[sysDirectoryForTagEdit]?.tags || []) : [])
+      : (editTagsForId != null ? (metaMap[editTagsForId]?.tags || []) : []);
+    const all = stripOrdTags([...baseTags, ...editingTags]);
+    return Array.from(new Set(all.filter((t) => t && !bkSet.has(t) && !grpSet.has(t))));
+  }, [editTagsOpen, tagListBk, tagListGrp, isSystemTagMode, sysDirectoryForTagEdit, sysMetaView, editTagsForId, metaMap, editingTags]);
 
   const closeEditTags = useCallback(() => {
     setEditTagsForId(null);
@@ -3799,13 +3982,18 @@ export default function Accounts() {
 
   const handleSaveTags = useCallback(async () => {
     try {
-      let nextTags = editingTags;
+      const currentMeta = isSystemTagMode
+        ? (sysDirectoryForTagEdit ? (sysMetaView[sysDirectoryForTagEdit] || { tags: [], note: '' }) : { tags: [], note: '' })
+        : (metaMap[editTagsForId!] || { tags: [], note: '' });
+      let nextTags: string[];
       if (delMode) {
-        const meta = isSystemTagMode ? ({ tags: editingTags } as any) : (metaMap[editTagsForId!] || { tags: [], note: '' });
-        const old = Array.isArray(meta.tags) ? meta.tags.slice() : [];
+        const old = Array.isArray(currentMeta.tags) ? currentMeta.tags.slice() : [];
         const keptHidden = old.filter(isHiddenOrdTag);
         const visible = stripOrdTags(old).filter((t) => !rmPick.includes(t));
         nextTags = visible.concat(keptHidden) as any;
+      } else {
+        // 勾选保存时自动保留隐藏排序标签（ord:xxx），防止手动拖拽排好的账号顺序丢失
+        nextTags = ensureOrdTag(editingTags, currentMeta);
       }
 
       if (isSystemTagMode) {
@@ -3849,10 +4037,10 @@ export default function Accounts() {
   const handleMuseAutoClosePreset = useCallback((mode: 'all_close' | 'all_keep' | 'default') => {
     const next: MuseAutoCloseConfig =
       mode === 'all_close'
-        ? { signup: true, redeem: true, connect: true, collect: true }
+        ? { signup: true, redeem: true, connect: true, disconnect: true, collect: true, privacy: true }
         : mode === 'all_keep'
-          ? { signup: false, redeem: false, connect: false, collect: false }
-          : { signup: false, redeem: false, connect: false, collect: true };
+          ? { signup: false, redeem: false, connect: false, disconnect: false, collect: false, privacy: false }
+          : { signup: false, redeem: false, connect: false, disconnect: false, collect: true, privacy: true };
     (Object.keys(next) as Array<keyof MuseAutoCloseConfig>).forEach((k) => {
       writeMuseAutoCloseItem(k, next[k]);
     });
@@ -3864,19 +4052,27 @@ export default function Accounts() {
       ...RUN_CONFIG,
       muse: {
         ...RUN_CONFIG.muse,
-        tooltip: `运行(MU) - Muse 批量邮箱注册（Gmail 收验证码 + 随机年龄，当前：${museAutoClose.signup ? '运行完自动关窗' : '运行完不关闭'}）`,
+        tooltip: `使用谷歌浏览器（Chrome）批量注册 Muse（自动识别 Gmail / Outlook 账密+2FA 收验证码 + 随机年龄，当前：${museAutoClose.signup ? '运行完自动关窗' : '运行完不关闭'}）`,
       },
       muse_invite: {
         ...RUN_CONFIG.muse_invite,
-        tooltip: `运行(MU-码) - Muse 批量兑现邀请码（支持筛选与限次，当前：${museAutoClose.redeem ? '运行完自动关窗' : '运行完不关闭'}）`,
+        tooltip: `Muse 批量兑现邀请码（支持筛选与限次，当前：${museAutoClose.redeem ? '运行完自动关窗' : '运行完不关闭'}）`,
       },
       muse_connect: {
         ...RUN_CONFIG.muse_connect,
-        tooltip: `运行(MU-连) - Muse 批量关联 Google 云盘/表格/文档并开全权限（当前：${museAutoClose.connect ? '运行完自动关窗' : '运行完不关闭'}）`,
+        tooltip: `Muse 批量关联 Google 云盘/表格/文档并开全权限（当前：${museAutoClose.connect ? '运行完自动关窗' : '运行完不关闭'}）`,
+      },
+      muse_disconnect: {
+        ...RUN_CONFIG.muse_disconnect,
+        tooltip: `批量断开 Muse 连接器并删除 Google「关联的应用 → Muse」全部授权（当前：${museAutoClose.disconnect ? '运行完自动关窗' : '运行完不关闭'}）`,
       },
       muse_collect: {
         ...RUN_CONFIG.muse_collect,
-        tooltip: `运行(MU-刮) - Muse 自动刮开刮刮乐领取邀约码（当前：${museAutoClose.collect ? '运行完自动关窗' : '运行完不关闭'}）`,
+        tooltip: `Muse 自动刮开刮刮乐领取邀请码（当前：${museAutoClose.collect ? '运行完自动关窗' : '运行完不关闭'}）`,
+      },
+      muse_privacy: {
+        ...RUN_CONFIG.muse_privacy,
+        tooltip: `Muse 设置 → 数据控制 → 批量关闭「帮助改进我们的 AI 模型」开关（已关闭自动跳过，当前：${museAutoClose.privacy ? '运行完自动关窗' : '运行完不关闭'}）`,
       },
     }),
     [museAutoClose],
@@ -3890,16 +4086,21 @@ export default function Accounts() {
         badgeColor: string;
         title: string;
       }> = [
-        { key: 'signup', badge: 'MU', badgeColor: '#6366F1', title: '注册 Muse' },
-        { key: 'redeem', badge: 'MU-码', badgeColor: '#10B981', title: '兑换邀请码' },
-        { key: 'connect', badge: 'MU-连', badgeColor: '#0EA5E9', title: '关联连接器' },
-        { key: 'collect', badge: 'MU-刮', badgeColor: '#A855F7', title: '领取邀请码' },
+        { key: 'signup', badge: '注册', badgeColor: '#6366F1', title: 'Chrome注册 Muse' },
+        { key: 'redeem', badge: '兑码', badgeColor: '#10B981', title: '兑邀请码' },
+        { key: 'connect', badge: '关联', badgeColor: '#0EA5E9', title: '关联谷歌云端' },
+        { key: 'disconnect', badge: '断开', badgeColor: '#EF4444', title: '断开谷歌云端' },
+        { key: 'collect', badge: '刮码', badgeColor: '#A855F7', title: '刮邀请码' },
+        { key: 'privacy', badge: '隐私', badgeColor: '#0F766E', title: '关AI训练（数据控制）' },
       ];
       const enabledCount = items.filter((it) => museAutoClose[it.key]).length;
       return (
         <Popover
           trigger="click"
           placement="bottom"
+          onOpenChange={(open) => {
+            if (open) setMuseAutoClose(readMuseAutoCloseConfig());
+          }}
           content={
             <div style={{ width: 286 }} onClick={(e) => e.stopPropagation()}>
               <div
@@ -3975,25 +4176,55 @@ export default function Accounts() {
                   );
                 })}
               </div>
+              <div
+                style={{
+                  marginTop: 10,
+                  paddingTop: 8,
+                  borderTop: '1px solid rgba(0,0,0,0.06)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span style={{ fontSize: 12.5, fontWeight: 500 }}>同时运行窗口数（并发）</span>
+                <InputNumber
+                  size="small"
+                  min={1}
+                  max={20}
+                  style={{ width: 72 }}
+                  value={Math.max(1, Math.min(20, Math.floor(Number((settings as any)?.maxConcurrentTasks) || 2)))}
+                  onChange={async (val) => {
+                    const next = Math.max(1, Math.min(20, Math.floor(Number(val) || 2)));
+                    try {
+                      await window.db.Settings.updateSettings({ maxConcurrentTasks: next } as any);
+                      await mutateSettings();
+                      msg.success(`已调整同时并发窗口数为 ${next}（立即生效）`);
+                    } catch (e: any) {
+                      msg.error(`保存并发数失败：${e?.message || e}`);
+                    }
+                  }}
+                />
+              </div>
               <div style={{ marginTop: 8, fontSize: 11, color: '#64748b', lineHeight: 1.45 }}>
-                注：仅在该步骤顺利成功完成时自动关窗；若遇到验证码或需人工处理，窗口始终保留不关闭。
+                注：仅在该步骤顺利成功完成时自动关窗；若遇到验证码或需人工处理，窗口始终保留且暂停继续开新窗。
               </div>
             </div>
           }
         >
-          <Tooltip title="分别设置「注册 Muse / 兑换邀请码 / 连接器 / 领取邀请码」运行完成后自动关闭还是保留浏览器窗口">
+          <Tooltip title="设置 Muse 各步骤运行完是否自动关窗，以及同时运行的最大并发窗口数">
             <Button
               size={size}
               shape={round ? 'round' : undefined}
-              icon={<Icon icon="mdi:window-close" width={size === 'middle' ? 16 : 14} />}
+              className="nv-muse-cfg-btn"
+              icon={<Icon icon="mdi:cog-outline" width={size === 'middle' ? 15 : 14} />}
             >
-              {`Muse关窗(${enabledCount}/4)`}
+              {`Muse设置 (${Math.max(1, Math.min(20, Math.floor(Number((settings as any)?.maxConcurrentTasks) || 2)))}并发·关${enabledCount}/${items.length})`}
             </Button>
           </Tooltip>
         </Popover>
       );
     },
-    [museAutoClose, handleMuseAutoCloseChange, handleMuseAutoClosePreset],
+    [museAutoClose, handleMuseAutoCloseChange, handleMuseAutoClosePreset, settings, mutateSettings, msg],
   );
 
   const [museInviteModalState, setMuseInviteModalState] = useState<{
@@ -4005,6 +4236,30 @@ export default function Accounts() {
     tab: 'redeem',
     targetIds: [],
   });
+  const [batchPasswordModalState, setBatchPasswordModalState] = useState<{
+    open: boolean;
+    initialTab: 'edit' | 'backups';
+    initialActionMode: 'local' | 'google_auto';
+    targetIds?: number[];
+  }>({
+    open: false,
+    initialTab: 'edit',
+    initialActionMode: 'local',
+  });
+  const batchPasswordSelectedAccounts = useMemo(() => {
+    const rawIds = batchPasswordModalState.targetIds?.length
+      ? batchPasswordModalState.targetIds
+      : selectedRowKeys.map(Number);
+    const idSet = new Set(rawIds.filter((id) => Number.isFinite(id)));
+    if (!idSet.size) return [];
+    return ((data || []) as AccountData[])
+      .filter((a) => idSet.has(Number(a.id)))
+      .map((a) => ({
+        id: Number(a.id),
+        email: a.email || '',
+        password: a.password || '',
+      }));
+  }, [data, selectedRowKeys, batchPasswordModalState.targetIds]);
   const museInviteTargetAccounts = useMemo(() => {
     if (!museInviteModalState.targetIds.length) return [];
     const idSet = new Set(museInviteModalState.targetIds);
@@ -4012,6 +4267,254 @@ export default function Accounts() {
       .filter((a) => idSet.has(a.id))
       .map((a) => ({ id: a.id, email: a.email, status: a.status }));
   }, [museInviteModalState.targetIds, data]);
+
+  const [enablingDevMode, setEnablingDevMode] = useState(false);
+  const [batchInstallExtOpen, setBatchInstallExtOpen] = useState(false);
+  const handleOpenBatchInstallExt = useCallback(() => {
+    if (userType === 'system') return msg.warning('系统账号暂不支持此批量操作');
+    const ids = selectedRowKeys.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) return msg.warning('请先勾选要安装插件的账号');
+    setBatchInstallExtOpen(true);
+  }, [userType, selectedRowKeys, msg]);
+  const handleEnableChromeDevMode = useCallback(async () => {
+    if (userType === 'system') return msg.warning('系统账号暂不支持此批量操作');
+    const ids = selectedRowKeys.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) return msg.warning('请先勾选要开启开发者模式的账号');
+    if (enablingDevMode) return msg.info('正在批量开启 Chrome 扩展开发者模式，请稍候…');
+    setEnablingDevMode(true);
+    const hide = msg.loading(`正在为 ${ids.length} 个账号批量开启 Chrome 扩展开发者模式…`, 0);
+    try {
+      const res = await IPC.send('enableChromeDevModeByIDs', ids, { concurrency: 5 });
+      hide();
+      if (res.failed > 0) {
+        msg.warning(
+          `开启开发者模式完成：新开启 ${res.enabled} 个，已开启跳过 ${res.alreadyEnabled} 个，失败 ${res.failed} 个`,
+          6,
+        );
+      } else {
+        msg.success(
+          `开启开发者模式完成：新开启 ${res.enabled} 个，原本已开启跳过 ${res.alreadyEnabled} 个`,
+          5,
+        );
+      }
+      void silentRefreshOpenStates();
+    } catch (err: any) {
+      hide();
+      msg.error(`开启开发者模式失败：${err?.message || err}`);
+    } finally {
+      setEnablingDevMode(false);
+    }
+  }, [userType, selectedRowKeys, enablingDevMode, msg, IPC, silentRefreshOpenStates]);
+
+  const [firefoxModalOpen, setFirefoxModalOpen] = useState(false);
+  const [firefoxModalTab, setFirefoxModalTab] = useState<'instances' | 'assign' | 'batch_signup'>('instances');
+  const [firefoxModalSignupMode, setFirefoxModalSignupMode] = useState<'tempmail' | 'outlook'>('tempmail');
+  const openFirefoxPoolModal = useCallback((tab: 'instances' | 'assign' | 'batch_signup' = 'instances', signupMode: 'tempmail' | 'outlook' = 'tempmail') => {
+    setFirefoxModalTab(tab);
+    setFirefoxModalSignupMode(signupMode);
+    setFirefoxModalOpen(true);
+  }, []);
+  const [ffBindings, setFfBindings] = useState<Record<string, FirefoxAccountBinding>>({});
+  const [firefoxInstanceNames, setFirefoxInstanceNames] = useState<Record<string, string>>({});
+  const [ffStatusBindings, setFfStatusBindings] = useState<Record<string, FirefoxAccountBinding>>({});
+  const refreshFirefoxBindings = useCallback(async () => {
+    try {
+      const st = await IPC.send('firefoxPoolGetState');
+      const map: Record<string, FirefoxAccountBinding> = {};
+      for (const b of Object.values(st?.bindings || {}) as FirefoxAccountBinding[]) {
+        if (b && Number(b.accountId) > 0) {
+          map[String(b.accountId)] = b;
+        }
+      }
+      setFirefoxInstanceNames(Object.fromEntries((st?.instances || []).map((inst) => [inst.id, inst.name])));
+      setFfStatusBindings(map);
+      setFfBindings(st?.settings?.enabled ? map : {});
+    } catch {
+      // ignore initial load race
+    }
+  }, []);
+  useEffect(() => {
+    void refreshFirefoxBindings();
+    const timer = setInterval(() => {
+      if (!document.hidden) void refreshFirefoxBindings();
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [refreshFirefoxBindings]);
+  useEffect(() => {
+    if (!firefoxModalOpen) void refreshFirefoxBindings();
+  }, [firefoxModalOpen, refreshFirefoxBindings]);
+  const [museWorkerByAccount, setMuseWorkerByAccount] = useState<Record<string, MuseWorkerCard>>({});
+  const refreshMuseWorkers = useCallback(async () => {
+    try {
+      const workers = (await IPC.send('musePoolListRememberedWorkers')) as MuseWorkerCard[];
+      const map: Record<string, MuseWorkerCard> = {};
+      for (const w of workers || []) {
+        if (w.accountId) map[String(w.accountId)] = w;
+      }
+      setMuseWorkerByAccount(map);
+    } catch { }
+  }, []);
+  useEffect(() => {
+    void refreshMuseWorkers();
+  }, [refreshMuseWorkers]);
+  const silentRefreshOpenStatesRef = useRef(silentRefreshOpenStates);
+  silentRefreshOpenStatesRef.current = silentRefreshOpenStates;
+
+  const [checkingMuseQuota, setCheckingMuseQuota] = useState(false);
+  const handleCheckMuseQuota = useCallback(async () => {
+    if (userType === 'system') {
+      msg.warning('系统配置账号暂不支持查询 Muse 额度');
+      return;
+    }
+    if (checkingMuseQuota) return;
+    setCheckingMuseQuota(true);
+    const toastKey = 'accountsCheckMuseQuota';
+    try {
+      const selectedIds = Array.from(
+        new Set(
+          selectedRowKeys
+            .map((k) => Number(k))
+            .filter((id) => Number.isFinite(id) && id > 0),
+        ),
+      );
+
+      if (selectedIds.length > 0) {
+        const pickedIds = selectedIds.slice(0, 30);
+        const keys = pickedIds.map((id) => `acc:${id}`);
+        const suffix = selectedIds.length > 30 ? `（共选中 ${selectedIds.length} 个，本次先查前 30 个）` : '';
+        const concurrency = Math.max(1, Math.min(5, Math.floor(Number((settings as any)?.maxConcurrentTasks) || 3)));
+        msg.loading({
+          content: `正在查询 ${keys.length} 个选中账号的 Muse 额度${suffix}（未打开的会自动打开、查完自动关窗）…`,
+          key: toastKey,
+          duration: 0,
+        });
+        const res = await IPC.send('musePoolCheckQuota', {
+          keys,
+          autoOpen: true,
+          autoCloseOpened: true,
+          concurrency,
+        });
+        await refreshMuseWorkers();
+        void silentRefreshOpenStatesRef.current?.();
+        if (res?.rateLimited) {
+          msg.warning({ content: res.message || '遇到限流已提前停止', key: toastKey, duration: 6 });
+        } else if (res?.results?.some((r) => r.ok)) {
+          msg.success({ content: res.message || '查 Muse 额度完成', key: toastKey, duration: 5 });
+        } else {
+          msg.warning({ content: res?.message || '未能读取到 Muse 额度', key: toastKey, duration: 6 });
+        }
+        return;
+      }
+
+      msg.loading({ content: '正在扫描在线 Muse 窗口…', key: toastKey, duration: 0 });
+      const poolState = await IPC.send('musePoolRefresh');
+      const onlineWorkers = (poolState?.workers || []).filter((w) => !w.archiveKind && w.online);
+      if (!onlineWorkers.length) {
+        msg.info({
+          content: '当前没有在线的 Muse 窗口；请先勾选要查的账号再点「查Muse额度」（会自动打开查完并关窗）',
+          key: toastKey,
+          duration: 5,
+        });
+        return;
+      }
+
+      const allKeys = Array.from(new Set(onlineWorkers.map((w) => w.key).filter(Boolean)));
+      const keys = allKeys.slice(0, 30);
+      const suffix = allKeys.length > 30 ? `（共 ${allKeys.length} 个在线，本次先查前 30 个）` : '';
+      msg.loading({
+        content: `正在依次查询 ${keys.length} 个在线账号的 Muse 额度${suffix}…`,
+        key: toastKey,
+        duration: 0,
+      });
+
+      const res = await IPC.send('musePoolCheckQuota', { keys });
+      await refreshMuseWorkers();
+      if (res?.rateLimited) {
+        msg.warning({ content: res.message || '遇到限流已提前停止', key: toastKey, duration: 6 });
+      } else if (res?.results?.some((r) => r.ok)) {
+        msg.success({ content: res.message || '查 Muse 额度完成', key: toastKey, duration: 5 });
+      } else {
+        msg.warning({ content: res?.message || '未能读取到 Muse 额度', key: toastKey, duration: 6 });
+      }
+    } catch (err: any) {
+      msg.error({ content: `查 Muse 额度失败：${err?.message || String(err)}`, key: toastKey, duration: 5 });
+    } finally {
+      setCheckingMuseQuota(false);
+    }
+  }, [checkingMuseQuota, userType, msg, refreshMuseWorkers, selectedRowKeys, settings]);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const remover = IPC.on('musePoolStateChange', () => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void silentRefreshOpenStatesRef.current?.();
+        void refreshFirefoxBindings();
+        void refreshMuseWorkers();
+      }, 1000);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      remover?.();
+    };
+  }, [refreshFirefoxBindings, refreshMuseWorkers]);
+
+  const firefoxGroupContext = useMemo(() => {
+    const allRows = (data || []) as AccountData[];
+    const ungroupedIds: number[] = [];
+    const idsByGroup = new Map<string, number[]>();
+    for (const g of groupList) {
+      idsByGroup.set(g, []);
+    }
+    for (const a of allRows) {
+      const id = Number(a.id);
+      if (!Number.isFinite(id) || id <= 0) continue;
+      const tags = getAccountTags(id).filter((t) => groupSet.has(t));
+      if (tags.length === 0) {
+        ungroupedIds.push(id);
+      } else {
+        for (const t of tags) {
+          const arr = idsByGroup.get(t);
+          if (arr) arr.push(id);
+        }
+      }
+    }
+    const accountGroups = [
+      ...groupList.map((g) => ({
+        key: g,
+        name: g,
+        accountIds: idsByGroup.get(g) || [],
+      })),
+      { key: '__ungrouped__', name: '未分组', accountIds: ungroupedIds },
+    ];
+
+    let activeGroupName: string | undefined;
+    let activeGroupAccountIds: number[] = [];
+    if (layoutMode !== 'classic') {
+      let sg = '全部';
+      try {
+        sg = localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部';
+      } catch {
+        sg = '全部';
+      }
+      if (sg.startsWith('group:')) {
+        const gName = sg.slice(6);
+        activeGroupName = gName;
+        activeGroupAccountIds = idsByGroup.get(gName) || [];
+      } else if (sg === 'ungrouped') {
+        activeGroupName = '未分组';
+        activeGroupAccountIds = ungroupedIds;
+      }
+    } else {
+      const cg = getSelectedGroup();
+      if (cg && cg !== '全部') {
+        activeGroupName = cg;
+        activeGroupAccountIds = cg === '未分组' ? ungroupedIds : idsByGroup.get(cg) || [];
+      }
+    }
+
+    return { accountGroups, activeGroupName, activeGroupAccountIds };
+  }, [firefoxModalOpen, data, groupList, groupSet, layoutMode, getAccountTags]);
 
   // 实际下发运行任务
   async function dispatchRunAccounts(
@@ -4026,8 +4529,10 @@ export default function Accounts() {
       tempMaxUses?: number;
       batchId?: string;
       autoCloseAfterConnect?: boolean;
+      autoCloseAfterDisconnect?: boolean;
       forceReCollect?: boolean;
       autoCloseAfterCollect?: boolean;
+      autoCloseAfterPrivacy?: boolean;
     },
   ) {
     if (!accountIDs.length) return;
@@ -4041,13 +4546,18 @@ export default function Accounts() {
     const groupUrlMap = getGroupUrlMap();
     const rawTargetUrl = String(groupUrlMap[currentGroup] || '').trim() || undefined;
     const targetUrl = (() => {
-      // Gmail 仅验证 Google 账号；Muse 注册/邀请码/关联连接器/收集邀约码固定操作 muse.ai，不跳转分组自定义网址
+      // Gmail / Outlook 仅登录对应邮箱账号；Muse 注册/邀请码/关联连接器/收集邀约码/数据控制固定操作 muse.ai，不跳转分组自定义网址
       if (
         type === 'gmail' ||
+        type === 'outlook' ||
+        type === 'google_2fa' ||
+        type === 'google_pwd' ||
         type === 'muse' ||
         type === 'muse_invite' ||
         type === 'muse_connect' ||
-        type === 'muse_collect'
+        type === 'muse_disconnect' ||
+        type === 'muse_collect' ||
+        type === 'muse_privacy'
       ) {
         return undefined;
       }
@@ -4074,10 +4584,23 @@ export default function Accounts() {
           autoCloseAfterConnect: runOptions?.autoCloseAfterConnect ?? museAutoClose.connect,
         };
       }
+      if (type === 'muse_disconnect') {
+        const latestDisconnectClose = readMuseAutoCloseConfig().disconnect;
+        return {
+          ...runOptions,
+          autoCloseAfterDisconnect: runOptions?.autoCloseAfterDisconnect ?? latestDisconnectClose,
+        };
+      }
       if (type === 'muse_collect') {
         return {
           ...runOptions,
           autoCloseAfterCollect: runOptions?.autoCloseAfterCollect ?? museAutoClose.collect,
+        };
+      }
+      if (type === 'muse_privacy') {
+        return {
+          ...runOptions,
+          autoCloseAfterPrivacy: runOptions?.autoCloseAfterPrivacy ?? museAutoClose.privacy,
         };
       }
       return runOptions;
@@ -4108,6 +4631,32 @@ export default function Accounts() {
     }
     if (type === 'muse_collect') {
       setMuseInviteModalState({ open: true, tab: 'collect', targetIds: accountIDs });
+      return;
+    }
+    if (type === 'google_2fa') {
+      modal.confirm({
+        title: `确认为选中的 ${accountIDs.length} 个账号更换 Google 二步验证 (2FA)？`,
+        content: (
+          <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+            <div>• 将自动打开账号进入 Google 身份验证器设置页并更换为全新 2FA 密钥（原密钥将失效）。</div>
+            <div>• <strong>安全保障</strong>：提交校验前会先把新旧密钥一起备份至 <code>google-2fa-backup.jsonl</code>，且仅在 Google 验证通过后才自动更新数据库中的 2FA 密钥。</div>
+            <div>• 遇到人机/设备验证时会自动暂停等待人工通过，不会堆积窗口。</div>
+          </div>
+        ),
+        okText: '确认更换',
+        cancelText: '取消',
+        onOk: () => dispatchRunAccounts(type, accountIDs),
+      });
+      return;
+    }
+
+    if (type === 'google_pwd') {
+      setBatchPasswordModalState({
+        open: true,
+        initialTab: 'edit',
+        initialActionMode: 'google_auto',
+        targetIds: accountIDs,
+      });
       return;
     }
 
@@ -4220,6 +4769,24 @@ export default function Accounts() {
             </Tag>
           </Tooltip>
         )}
+        {ffStatusBindings[String(rec.id)] && (
+          <Tooltip title={`Firefox 容器：${ffStatusBindings[String(rec.id)].ffInstanceId} / ${ffStatusBindings[String(rec.id)].containerName}；Muse ${ffStatusBindings[String(rec.id)].museSyncedAt ? '已记录同步登录' : '尚无同步登录记录'}`}>
+            <Tag color={ffStatusBindings[String(rec.id)].museSyncedAt ? 'green' : 'orange'} style={{ ...uniformTagStyle, fontSize: 10.5, paddingInline: 4 }}>
+              🦊 {ffStatusBindings[String(rec.id)].ffInstanceId} · Muse{ffStatusBindings[String(rec.id)].museSyncedAt ? '已同步' : '未确认'}
+            </Tag>
+          </Tooltip>
+        )}
+        {(() => {
+          const qd = formatQuotaDisplay(museWorkerByAccount[String(rec.id)]?.quota);
+          if (!qd) return null;
+          return (
+            <Tooltip title={qd.tip}>
+              <Tag color={qd.color} style={{ ...uniformTagStyle, fontSize: 10.5, paddingInline: 4 }}>
+                📊 {qd.shortText}
+              </Tag>
+            </Tooltip>
+          );
+        })()}
         {columnVisibility.password && (
           <Tooltip title="点击复制密码">
             <Tag
@@ -5190,7 +5757,7 @@ export default function Accounts() {
 
 
 
-  const handleOpenByUserType = async (ids: any[]) => {
+  const handleOpenByUserType = async (ids: any[], forceEngine?: 'chrome' | 'firefox') => {
     const currentGroup = getOpenGroupByCurrentLayout();
     const groupUrlMap = getGroupUrlMap();
 
@@ -5199,19 +5766,11 @@ export default function Accounts() {
       if (!dirs.length) return;
       let urlMap: Record<string, string> | undefined;
       
-      let activePresetUrl = '';
-      const activePresetIdVal = getActivePresetLinkId();
-      if (activePresetIdVal && activePresetIdVal !== '__FOLLOW_GROUP__') {
-        const presets = getPresetOpenLinks();
-        const activePreset = presets.find(p => p.id === activePresetIdVal);
-        if (activePreset && activePreset.url.trim()) {
-          activePresetUrl = activePreset.url.trim();
-        }
-      }
+      const activePresetUrl = resolveActivePresetUrls();
 
       const rawUrl = activePresetUrl || String(groupUrlMap[currentGroup] || '').trim();
-      if (rawUrl) {
-        const normalized = /^(?:https?|chrome|chrome-extension):\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      const normalized = normalizeMultiUrls(rawUrl);
+      if (normalized) {
         urlMap = {};
         dirs.forEach((d) => { urlMap![d] = normalized; });
       }
@@ -5223,8 +5782,30 @@ export default function Accounts() {
     const accountIds = (ids || []).map((id) => Number(id)).filter((id) => Number.isFinite(id));
     if (!accountIds.length) return;
     const urlMap = resolveOpeningUrls(accountIds, currentGroup, groupUrlMap);
-    const notRegistered = await IPC.send('openBrowsersByIds', accountIds, urlMap);
-    if (notRegistered.length) msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
+    const ffToastKey = forceEngine === 'firefox' ? 'open-firefox-container' : '';
+    if (ffToastKey) {
+      msg.loading({
+        content: accountIds.length === 1 ? '正在打开火狐容器（若火狐未启动会自动拉起）…' : `正在批量打开 ${accountIds.length} 个火狐容器…`,
+        key: ffToastKey,
+        duration: 0,
+      });
+    }
+    try {
+      const notRegistered = await IPC.send('openBrowsersByIds', accountIds, urlMap, forceEngine);
+      if (ffToastKey) {
+        msg.destroy(ffToastKey);
+      }
+      if (notRegistered.length) {
+        if (forceEngine !== 'firefox') {
+          msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
+        }
+      } else if (ffToastKey) {
+        msg.success(`已打开 ${accountIds.length} 个火狐容器`);
+      }
+    } catch (e: any) {
+      if (ffToastKey) msg.destroy(ffToastKey);
+      msg.error(`打开失败：${e?.message || String(e)}`);
+    }
     await silentRefreshOpenStates();
     setTimeout(silentRefreshOpenStates, 800);
   };
@@ -5244,6 +5825,14 @@ export default function Accounts() {
     await IPC.send('closeBrowsersByIds', accountIds);
     await silentRefreshOpenStates();
     setTimeout(silentRefreshOpenStates, 700);
+    // 关闭浏览器后 Chrome 会把最新插件写入 Secure Preferences，延时自动重扫这些账号的插件
+    const closedEmails = (data || [])
+      .filter((a: any) => accountIds.includes(Number(a.id)))
+      .map((a: any) => String(a.email || ''))
+      .filter(Boolean);
+    if (closedEmails.length) {
+      setTimeout(() => { void refreshAccountExtensions(closedEmails); }, 1000);
+    }
   };
 
   const handleBatchTagByUserType = async () => {
@@ -5497,27 +6086,22 @@ export default function Accounts() {
       tags.flatMap(tag => tag === oldName ? (newName ? [newName] : []) : [tag])
     ));
     if (newName) {
-      await IPC.send('renameAccountGroup', oldName, newName);
+      const res = await IPC.send('renameAccountGroup', oldName, newName);
       setMetaMap(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
       setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
-      writeGroups(groupList.map(group => group === oldName ? newName : group));
+      writeGroups(res?.groups || groupList.map(group => group === oldName ? newName : group), { sync: false });
+      removeLegacyGroupUrlKeys(oldName);
+      if (res?.groupUrls) setGroupUrlMap(res.groupUrls, { sync: false });
       if (quickGroupTarget === oldName) handleQuickGroupTargetChange(newName);
       return;
     }
-    const accountUpdates = Object.entries(metaMap).filter(([, meta]) => meta.tags?.includes(oldName));
-    const systemUpdates = Object.entries(sysMetaView).filter(([, meta]) => meta.tags?.includes(oldName));
-    for (const [id, meta] of accountUpdates) {
-      const tags = replaceTags(meta.tags);
-      await IPC.send('setAccountMeta', { id: Number(id), tags });
-      setMetaMap(prev => ({ ...prev, [id]: { ...prev[id], tags } }));
-    }
-    for (const [directory, meta] of systemUpdates) {
-      const tags = replaceTags(meta.tags);
-      await IPC.send('setSystemProfileMeta', { directory, tags, note: meta.note || '' });
-      setSysMetaView(prev => ({ ...prev, [directory]: { ...prev[directory], tags } }));
-    }
-    writeGroups(groupList.flatMap(group => group === oldName ? (newName ? [newName] : []) : [group]));
-    if (quickGroupTarget === oldName) handleQuickGroupTargetChange(newName || '');
+    const res = await IPC.send('deleteAccountGroup', oldName);
+    setMetaMap(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
+    setSysMetaView(prev => Object.fromEntries(Object.entries(prev).map(([id, meta]) => [id, { ...meta, tags: replaceTags(meta.tags) }])));
+    writeGroups(res?.groups || groupList.filter(group => group !== oldName), { sync: false });
+    removeLegacyGroupUrlKeys(oldName);
+    if (res?.groupUrls) setGroupUrlMap(res.groupUrls, { sync: false });
+    if (quickGroupTarget === oldName) handleQuickGroupTargetChange('');
   };
 
   const handleSaveThumbnailsByUserType = async (id: any, thumbnails: Array<{ id: string; data: string; label?: string }>) => {
@@ -5604,6 +6188,31 @@ export default function Accounts() {
         onCancel={() => setCopyExtensionsOpen(false)}
         targetIds={selectedRowKeys.map(Number)}
         data={data || []}
+        onCopied={(emails) => { void refreshAccountExtensions(emails); }}
+      />
+      <BatchInstallExtensionModal
+        open={batchInstallExtOpen}
+        onClose={() => setBatchInstallExtOpen(false)}
+        selectedIds={selectedRowKeys.map(Number).filter((n) => Number.isInteger(n) && n > 0)}
+        IPC={IPC}
+        msg={msg}
+        onFinished={() => { void silentRefreshOpenStates(); }}
+      />
+      <FbBanCheckModal
+        open={fbBanCheckOpen}
+        onClose={() => setFbBanCheckOpen(false)}
+        selectedIds={selectedRowKeys.map(Number).filter((id) => Number.isFinite(id))}
+        accounts={(data || []).map((a) => ({ id: a.id, email: a.email }))}
+        IPC={IPC}
+        msg={msg}
+        onAccountTagged={async (accountId) => {
+          try {
+            const updated = await IPC.send('getAccountMeta', [accountId]);
+            if (updated?.[accountId]) {
+              setMetaMap((prev) => ({ ...prev, [accountId]: updated[accountId] }));
+            }
+          } catch {}
+        }}
       />
 
       {/* 全局浏览历史弹窗 */}
@@ -5630,6 +6239,36 @@ export default function Accounts() {
           await dispatchRunAccounts('muse_collect', finalIds, options);
           await silentRefreshOpenStates();
           setTimeout(() => { silentRefreshOpenStates(); }, 1200);
+        }}
+      />
+      <BatchPasswordModal
+        open={batchPasswordModalState.open}
+        initialTab={batchPasswordModalState.initialTab}
+        initialActionMode={batchPasswordModalState.initialActionMode}
+        accounts={batchPasswordSelectedAccounts}
+        IPC={IPC}
+        msg={msg}
+        onClose={() => setBatchPasswordModalState((prev) => ({ ...prev, open: false }))}
+        onSaved={() => { void mutate(); }}
+        onConfirmAutoChange={async (updates) => {
+          const ids = updates.map((u) => u.id);
+          const newPasswordMap: Record<string, string> = {};
+          updates.forEach((u) => { newPasswordMap[String(u.id)] = u.password; });
+          await dispatchRunAccounts('google_pwd', ids, { newPasswordMap } as any);
+        }}
+      />
+      <FirefoxPoolModal
+        open={firefoxModalOpen}
+        onClose={() => setFirefoxModalOpen(false)}
+        initialTab={firefoxModalTab}
+        initialSignupMode={firefoxModalSignupMode}
+        activeGroupName={firefoxGroupContext.activeGroupName}
+        activeGroupAccountIds={firefoxGroupContext.activeGroupAccountIds}
+        accountGroups={firefoxGroupContext.accountGroups}
+        initialSelectedAccountIds={selectedRowKeys.map(Number).filter((id) => id > 0)}
+        onPoolChanged={async () => {
+          await refreshFirefoxBindings();
+          await silentRefreshOpenStates();
         }}
       />
       {/* 标签颜色设置弹窗 */}
@@ -5677,15 +6316,17 @@ export default function Accounts() {
           </div>
         ) : (
           <div style={{ display: 'flex', gap: 12 }}>
-            <div style={{ flex: 1, minWidth: 220 }}>
+            <div style={{ flex: 1, minWidth: 180 }}>
               <div style={{ fontWeight: 600, marginBottom: 6 }}>书签标签</div>
               <div style={{ maxHeight: 320, overflow: 'auto' }}>
                 <Checkbox.Group
                   value={editingTags.filter(t => tagListBk.includes(t))}
                   onChange={(vals: any) => {
                     const fromBk = (vals || []) as string[];
-                    const keepGrp = editingTags.filter(t => tagListGrp.includes(t));
-                    setEditingTags(Array.from(new Set([...fromBk, ...keepGrp])));
+                    const keepGrp = editingTags.filter(t => tagListGrp.includes(t) && !tagListBk.includes(t));
+                    const keepOther = editingTags.filter(t => tagListOther.includes(t));
+                    const keepHidden = editingTags.filter(isHiddenOrdTag);
+                    setEditingTags(Array.from(new Set([...fromBk, ...keepGrp, ...keepOther, ...keepHidden])));
                   }}
                   style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
                 >
@@ -5693,15 +6334,17 @@ export default function Accounts() {
                 </Checkbox.Group>
               </div>
             </div>
-            <div style={{ flex: 1, minWidth: 220 }}>
+            <div style={{ flex: 1, minWidth: 180 }}>
               <div style={{ fontWeight: 600, marginBottom: 6 }}>分组标签</div>
               <div style={{ maxHeight: 320, overflow: 'auto' }}>
                 <Checkbox.Group
                   value={editingTags.filter(t => tagListGrp.includes(t))}
                   onChange={(vals: any) => {
                     const fromGrp = (vals || []) as string[];
-                    const keepBk = editingTags.filter(t => tagListBk.includes(t));
-                    setEditingTags(Array.from(new Set([...fromGrp, ...keepBk])));
+                    const keepBk = editingTags.filter(t => tagListBk.includes(t) && !tagListGrp.includes(t));
+                    const keepOther = editingTags.filter(t => tagListOther.includes(t));
+                    const keepHidden = editingTags.filter(isHiddenOrdTag);
+                    setEditingTags(Array.from(new Set([...fromGrp, ...keepBk, ...keepOther, ...keepHidden])));
                   }}
                   style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
                 >
@@ -5709,6 +6352,25 @@ export default function Accounts() {
                 </Checkbox.Group>
               </div>
             </div>
+            {tagListOther.length > 0 && (
+              <div style={{ flex: 1, minWidth: 160 }}>
+                <div style={{ fontWeight: 600, marginBottom: 6 }}>其他标签</div>
+                <div style={{ maxHeight: 320, overflow: 'auto' }}>
+                  <Checkbox.Group
+                    value={editingTags.filter(t => tagListOther.includes(t))}
+                    onChange={(vals: any) => {
+                      const fromOther = (vals || []) as string[];
+                      const keepBkOrGrp = editingTags.filter(t => tagListBk.includes(t) || tagListGrp.includes(t));
+                      const keepHidden = editingTags.filter(isHiddenOrdTag);
+                      setEditingTags(Array.from(new Set([...keepBkOrGrp, ...fromOther, ...keepHidden])));
+                    }}
+                    style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                  >
+                    {tagListOther.map(tag => <Checkbox key={'oth_' + tag} value={tag}>{tag}</Checkbox>)}
+                  </Checkbox.Group>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </Modal>
@@ -5824,6 +6486,7 @@ export default function Accounts() {
           groupList={groupList}
           writeGroups={writeGroups}
           readGroups={readGroups}
+          onUpdateGroup={handleUpdateSidebarGroup}
           appMessage={appMessage}
         />
       )}
@@ -5836,6 +6499,7 @@ export default function Accounts() {
           metaMap={newViewMetaMap}
           setMetaMap={setMetaMap}
           openMap={newViewOpenMap}
+          engineOpenMap={isSystemView ? undefined : engineOpenMap}
           selectedRowKeys={selectedRowKeys}
           setSelectedRowKeys={setSelectedRowKeys}
           groupList={groupList}
@@ -5849,6 +6513,24 @@ export default function Accounts() {
           onCloseBrowser={handleCloseByUserType as any}
           onRun={handleRunByUserType}
           onDelete={handleDeleteByUserType}
+          onBatchPassword={() => {
+            if (isSystemView) {
+              msg.warning('系统配置账号不支持批量修改数据库密码');
+              return;
+            }
+            if (!selectedRowKeys.length) {
+              msg.warning('请先勾选要修改密码的账号');
+              return;
+            }
+            setBatchPasswordModalState({ open: true, initialTab: 'edit', initialActionMode: 'local', targetIds: undefined });
+          }}
+          onOpenPasswordBackups={() => {
+            if (isSystemView) {
+              msg.warning('系统配置账号无数据库密码备份记录');
+              return;
+            }
+            setBatchPasswordModalState({ open: true, initialTab: 'backups', initialActionMode: 'local', targetIds: undefined });
+          }}
           onBatchTag={handleBatchTagByUserType}
           onSaveNote={handleSaveNoteByUserType as any}
           onEditTags={handleEditTagsByUserType}
@@ -5897,6 +6579,9 @@ export default function Accounts() {
           onSaveThumbnails={handleSaveThumbnailsByUserType}
 
           onCopyExtensions={() => { if (!selectedRowKeys.length) return msg.warning('请先勾选账号'); setCopyExtensionsOpen(true); }}
+          onBatchInstallExt={handleOpenBatchInstallExt}
+          onEnableDevMode={handleEnableChromeDevMode}
+          enablingDevMode={enablingDevMode}
           onUsageHistory={() => setUsageHistoryOpen(true)}
           onCopySelectedTSV={copySelectedTSV}
           onClearAllNotes={() => {
@@ -5932,6 +6617,10 @@ export default function Accounts() {
           onExportConfig={exportAllConfig}
           onImportConfig={handleImportFile}
           onCheckLoginStatus={handleCheckLoginStatusByUserType}
+          onCheckFbBan={() => {
+            if (isSystemView) return msg.warning('系统配置账号暂不支持检测 Gmail');
+            setFbBanCheckOpen(true);
+          }}
           loginStatusMap={loginStatusMap}
           onStopTasks={async () => {
             const ids = selectedRowKeys.map(Number).filter(id => Number.isFinite(id));
@@ -5970,6 +6659,7 @@ export default function Accounts() {
           onSortChange={handleSortChange}
           onVisibleAccountsChange={isSystemView ? loadVisibleSystemAccountData : loadVisibleAccountData}
           onLoadExtensionsFor={isSystemView ? loadExtensionsForSystem : loadExtensionsForAuto}
+          onRefreshExtensions={() => { void refreshAccountExtensions(); }}
           onOpenMuseInvites={() =>
             setMuseInviteModalState({
               open: true,
@@ -5977,16 +6667,25 @@ export default function Accounts() {
               targetIds: selectedRowKeys.map(Number),
             })
           }
+          onOpenFirefoxPool={() => openFirefoxPoolModal('instances', 'tempmail')}
+          onOpenOutlookSignup={() => openFirefoxPoolModal('batch_signup', 'outlook')}
+          onCheckMuseQuota={handleCheckMuseQuota}
+          checkingMuseQuota={checkingMuseQuota}
+          firefoxBindings={ffBindings}
+          firefoxStatusBindings={ffStatusBindings}
+          firefoxInstanceNames={firefoxInstanceNames}
           museAutoCloseControl={renderMuseAutoClosePopover('small')}
         />
       )}
       {layoutMode === 'detail' && (
         <AccountDetailView
           allData={newViewAllData}
+          museWorkerByAccount={museWorkerByAccount}
           sortedData={newViewSortedData}
           metaMap={newViewMetaMap}
           setMetaMap={setMetaMap}
           openMap={newViewOpenMap}
+          engineOpenMap={isSystemView ? undefined : engineOpenMap}
           selectedRowKeys={selectedRowKeys}
           setSelectedRowKeys={setSelectedRowKeys}
           groupList={groupList}
@@ -5998,6 +6697,24 @@ export default function Accounts() {
           onCloseBrowser={handleCloseByUserType as any}
           onRun={handleRunByUserType}
           onDelete={handleDeleteByUserType}
+          onBatchPassword={() => {
+            if (isSystemView) {
+              msg.warning('系统配置账号不支持批量修改数据库密码');
+              return;
+            }
+            if (!selectedRowKeys.length) {
+              msg.warning('请先勾选要修改密码的账号');
+              return;
+            }
+            setBatchPasswordModalState({ open: true, initialTab: 'edit', initialActionMode: 'local', targetIds: undefined });
+          }}
+          onOpenPasswordBackups={() => {
+            if (isSystemView) {
+              msg.warning('系统配置账号无数据库密码备份记录');
+              return;
+            }
+            setBatchPasswordModalState({ open: true, initialTab: 'backups', initialActionMode: 'local', targetIds: undefined });
+          }}
           onBatchTag={handleBatchTagByUserType}
           onSaveNote={handleSaveNoteByUserType as any}
           onEditTags={handleEditTagsByUserType}
@@ -6041,6 +6758,9 @@ export default function Accounts() {
           onVisibleAccountsChange={isSystemView ? loadVisibleSystemAccountData : loadVisibleAccountData}
 
           onCopyExtensions={() => { if (!selectedRowKeys.length) return msg.warning('请先勾选账号'); setCopyExtensionsOpen(true); }}
+          onBatchInstallExt={handleOpenBatchInstallExt}
+          onEnableDevMode={handleEnableChromeDevMode}
+          enablingDevMode={enablingDevMode}
           onUsageHistory={() => setUsageHistoryOpen(true)}
           onCopySelectedTSV={copySelectedTSV}
           onClearAllNotes={() => {
@@ -6076,6 +6796,10 @@ export default function Accounts() {
           onExportConfig={exportAllConfig}
           onImportConfig={handleImportFile}
           onCheckLoginStatus={handleCheckLoginStatusByUserType}
+          onCheckFbBan={() => {
+            if (isSystemView) return msg.warning('系统配置账号暂不支持检测 Gmail');
+            setFbBanCheckOpen(true);
+          }}
           loginStatusMap={loginStatusMap}
           activePresetId={activePresetId}
           onActivePresetIdChange={(val) => {
@@ -6091,6 +6815,11 @@ export default function Accounts() {
               targetIds: selectedRowKeys.map(Number),
             })
           }
+          onOpenFirefoxPool={() => openFirefoxPoolModal('instances', 'tempmail')}
+          onOpenOutlookSignup={() => openFirefoxPoolModal('batch_signup', 'outlook')}
+          onCheckMuseQuota={handleCheckMuseQuota}
+          checkingMuseQuota={checkingMuseQuota}
+          firefoxBindings={ffBindings}
           museAutoCloseControl={renderMuseAutoClosePopover('small')}
         />
       )}
@@ -6301,19 +7030,22 @@ export default function Accounts() {
 
                       <div className="nv-preset-links-wrap">
                         <Select
-                          placeholder="快速选择打开链接"
-                          style={{ width: 150 }}
-                          value={activePresetId}
-                          onChange={(val) => {
-                            setActivePresetId(val);
-                            setActivePresetLinkId(val);
+                          mode="multiple"
+                          allowClear
+                          showSearch
+                          optionFilterProp="label"
+                          maxTagCount="responsive"
+                          placeholder="🔗 跟随分组（默认）"
+                          style={{ minWidth: 165, maxWidth: 260 }}
+                          value={parseActivePresetLinkIds(activePresetId).filter((id) => presetLinks.some((p) => p.id === id))}
+                          onChange={(vals) => {
+                            const next = serializeActivePresetLinkIds(Array.isArray(vals) ? vals : []);
+                            setActivePresetId(next);
+                            setActivePresetLinkId(next);
                           }}
                           variant="borderless"
                           popupMatchSelectWidth={false}
-                          options={[
-                            { label: '🔗 跟随分组（默认）', value: '__FOLLOW_GROUP__' },
-                            ...presetLinks.map(p => ({ label: `🔗 ${p.name}`, value: p.id }))
-                          ]}
+                          options={presetLinks.map(p => ({ label: p.name, value: p.id }))}
                         />
                         <Tooltip title="配置预设链接">
                           <button
@@ -6364,6 +7096,30 @@ export default function Accounts() {
                       >
                         {miniSwitcher.open ? '关闭 Mini 悬浮窗' : '打开 Mini 悬浮窗'}
                       </Button>
+                      <Tooltip title="管理 Muse 的 Firefox 多容器；账号列表普通打开使用 Chrome">
+                        <Button
+                          style={{ borderColor: '#fa8c16', color: '#d46b08' }}
+                          onClick={() => openFirefoxPoolModal('instances', 'tempmail')}
+                        >
+                          🦊 火狐容器{Object.keys(ffBindings).length > 0 ? ` (${Object.keys(ffBindings).length})` : ''}
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title="火狐多容器 Outlook 账密+2FA 批量注册 Muse（先登 Outlook 再注 Muse 并自动收码入库）">
+                        <Button
+                          style={{ borderColor: '#0284c7', color: '#0369a1' }}
+                          onClick={() => openFirefoxPoolModal('batch_signup', 'outlook')}
+                        >
+                          📧 Outlook 注册
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title="批量查询 Muse 使用额度并显示在列表中：勾选账号会自动分批打开未开窗口、查完自动关闭（已开着的保留）；未勾选则查全部在线账号（单次最多 30 个）">
+                        <Button
+                          loading={checkingMuseQuota}
+                          onClick={() => void handleCheckMuseQuota()}
+                        >
+                          📊 查Muse额度
+                        </Button>
+                      </Tooltip>
                       <Button danger type="text" icon={<Icon icon="mdi:delete" />} onClick={handleDeleteSelected}>删除所选</Button>
                       <Button
                         icon={<Icon icon="mdi:tag-multiple-outline" />}
@@ -6377,6 +7133,13 @@ export default function Accounts() {
                       >
                         批量编辑标签
                       </Button>
+                      <Button
+                        icon={<Icon icon="mdi:puzzle-plus-outline" style={{ color: '#7c3aed' }} />}
+                        disabled={!hasSelection}
+                        onClick={handleOpenBatchInstallExt}
+                      >
+                        批量装插件
+                      </Button>
                       <Dropdown
                         menu={{
                           items: [
@@ -6388,11 +7151,13 @@ export default function Accounts() {
                             { type: 'divider' },
                             {
                               key: 'batchExt',
-                              label: '批量添加插件',
-                              onClick: () => {
-                                if (!selectedRowKeys.length) return msg.warning('请先勾选账号');
-                                msg.info('批量添加插件暂未接入当前视图');
-                              }
+                              label: '批量安装插件',
+                              onClick: handleOpenBatchInstallExt
+                            },
+                            {
+                              key: 'enableDevMode',
+                              label: '开启扩展开发者模式',
+                              onClick: () => { void handleEnableChromeDevMode(); }
                             },
                             {
                               key: 'copyExt',

@@ -93,23 +93,41 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
     }
   }
 
-  function findComposerTextarea() {
-    const fast = document.querySelector('textarea[data-hatch-composer-prehydration-input], [data-hatch-composer-chrome="true"] textarea');
-    if (fast) return fast;
+  function findComposerTextarea(allowPrehydration = false) {
+    const hydratedRoot = document.querySelector(
+      '[data-hatch-composer-chrome="true"] textarea:not([data-hatch-composer-prehydration-input])',
+    );
+    if (hydratedRoot) {
+      const rr = hydratedRoot.getBoundingClientRect();
+      if (rr.width > 40 && rr.height > 10) return hydratedRoot;
+    }
     const candidates = document.querySelectorAll(
       'textarea[placeholder="消息"], textarea[aria-label="消息"], textarea[placeholder*="Message"], textarea[aria-label*="Message"], textarea'
     );
+    let prehydrationFallback = null;
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
       const r = el.getBoundingClientRect();
-      if (r.width > 40 && r.height > 10) return el;
+      if (r.width <= 40 || r.height <= 10) continue;
+      if (el.hasAttribute('data-hatch-composer-prehydration-input')) {
+        if (!prehydrationFallback) prehydrationFallback = el;
+        continue;
+      }
+      return el;
     }
-    return candidates[0] || null;
+    const canUsePrehydration =
+      Boolean(prehydrationFallback) &&
+      (allowPrehydration === true ||
+        (document.readyState === 'complete' &&
+          typeof performance !== 'undefined' &&
+          performance.now() > 6500 &&
+          Boolean(document.querySelector('[data-hatch-composer-chrome="true"]'))));
+    return canUsePrehydration ? prehydrationFallback : null;
   }
 
   function detectMuseActivity() {
     const typingEl = document.querySelector(
-      '[data-testid="hatch-chat-typing-indicator"], [aria-label*="正在输入"], [aria-label*="is typing"]'
+      '[data-testid="hatch-chat-typing-indicator"], [aria-label*="正在输入"], [aria-label*="正在輸入"], [aria-label*="is typing"]'
     );
     let typingBubble = false;
     if (typingEl) {
@@ -128,7 +146,7 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
         const aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
         if (
           pel === 'chat_stop_response' ||
-          /^(停止|停止任务|停止生成|停止回复|停止响应|Stop|Stop task|Stop generating|Stop response)$/i.test(aria)
+          /^(停止|停止任务|停止任務|停止工作|停止生成|停止產生|停止回复|停止回覆|停止响应|停止回應|Stop|Stop task|Stop generating|Stop response)$/i.test(aria)
         ) {
           const r = b.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {
@@ -140,13 +158,155 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
     }
 
     const lockEl = document.querySelector('[data-hatch-composer-lock-status]');
-    const approvalHint = lockEl ? (lockEl.textContent || '').trim() : '';
+    let approvalHint = lockEl ? (lockEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+    let composerLocked = Boolean(approvalHint && lockEl.getBoundingClientRect().height > 0);
+
+    // 兜底识别「一项任务需要审核 · 审核」/「一項工作需要檢閱 · 檢閱」输入栏顶部锁定条（即使未带 data-hatch-composer-lock-status 属性）
+    if (!composerLocked) {
+      const taEl = findComposerTextarea(true);
+      const lockScopes = [
+        document.querySelector('[data-hatch-composer-root="true"]'),
+        composerRoot,
+        taEl && taEl.parentElement && taEl.parentElement.parentElement && taEl.parentElement.parentElement.parentElement,
+        taEl && taEl.parentElement && taEl.parentElement.parentElement && taEl.parentElement.parentElement.parentElement && taEl.parentElement.parentElement.parentElement.parentElement,
+      ].filter(Boolean);
+      const lockTextRe = /(?:\\d+|一|两|兩|二|三|多)\\s*[项項]?(?:任务|任務|工作|操作|请求|請求)?需要(?:审核|審核|检阅|檢閱|审阅|審閱|批准|核准|确认|確認)|(?:任务|任務|工作)?需要(?:审核|審核|检阅|檢閱|审阅|審閱|批准|核准)|等待(?:审核|審核|检阅|檢閱|批准|核准|您批准|您核准)|(?:请求|請求)(?:权限|權限)|(?:tasks?|items?|jobs?)\\s+needs?\\s+(?:review|approval)|needs?\\s+(?:review|approval)|approval\\s+required/i;
+      const reviewBtnRe = /^(审核|審核|检阅|檢閱|审阅|審閱|查看审核|查看審核|查看检阅|查看檢閱|去审核|去檢閱|Review|Review task|Review work)$/i;
+      for (let li = 0; li < lockScopes.length && !composerLocked; li++) {
+        const sc = lockScopes[li];
+        const rawTxt = (sc.innerText || sc.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (rawTxt && rawTxt.length <= 260 && lockTextRe.test(rawTxt)) {
+          composerLocked = true;
+          if (!approvalHint) {
+            const m = rawTxt.match(lockTextRe);
+            approvalHint = m ? m[0] : '任务需要审核';
+          }
+          break;
+        }
+        const scBtns = sc.querySelectorAll('button, [role="button"], a');
+        for (let bi = 0; bi < scBtns.length; bi++) {
+          const b = scBtns[bi];
+          if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+          const bt = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (bt && bt.length <= 12 && reviewBtnRe.test(bt)) {
+            const br = b.getBoundingClientRect();
+            if (br.width > 0 && br.height > 0) {
+              composerLocked = true;
+              if (!approvalHint) approvalHint = bt === '檢閱' ? '一項工作需要檢閱' : '一项任务需要审核';
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (!approvalHint && (composerRoot || findComposerTextarea())) {
+      const allowBtnRe =
+        /^(允许|允許|核准|批准|准许|准許|本次允许|本次允許|允许一次|允許一次|仅允许一次|僅允許一次|核准一次|Allow|Allow once|Approve)$|^(始终允许|始終允許|总是允许|總是允許|一律允许|一律允許|永远允许|永遠允許|始终核准|始終核准|Always allow)/i;
+      const scanRoots = [
+        document.querySelector('[data-hatch-composer-root="true"]'),
+        document.querySelector('[data-hatch-chat-content="true"]'),
+        document.querySelector('[role="dialog"]'),
+      ].filter(Boolean);
+      for (let si = 0; si < scanRoots.length && !approvalHint; si++) {
+        const btns = scanRoots[si].querySelectorAll('button, [role="button"]');
+        for (let bi = btns.length - 1; bi >= 0; bi--) {
+          const btn = btns[bi];
+          if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+          const txt = (btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '')
+            .replace(/\\s+/g, ' ')
+            .trim();
+          if (!txt || txt.length > 48 || !allowBtnRe.test(txt)) continue;
+          const rect = btn.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            approvalHint = '待点允许 (' + txt + ')';
+            break;
+          }
+        }
+      }
+    }
+
+    const retryInfo = findChatRetryButton();
 
     return {
       working: typingBubble || composerStop,
       typingBubble,
       approvalHint,
+      composerLocked,
+      hasRetryButton: Boolean(retryInfo.btn),
+      retryHint: retryInfo.hint || '',
     };
+  }
+
+  function findChatRetryButton() {
+    const isVis = (el) => {
+      if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const visibleTextRetryRe = /^(重试|重試|重新发送|重新發送|重新传送|重新傳送|重发|重發|再试一次|再試一次|Retry|Try again|Resend)$/i;
+    const ariaRetryRe = /^(重试|重試|重新发送|重新發送|重新传送|重新傳送|重试发送|重試傳送|重发|重發|Retry|Try again|Resend|Retry message)$/i;
+    const errContextRe = /未确认送达|未確認送達|未確認傳送|未能送达|未能送達|未能傳送|無法傳送|消息未送达|訊息未送達|訊息未傳送|发送失败|發送失敗|傳送失敗|出错|錯誤|發生錯誤|出了点问题|出了點問題|生成失败|生成失敗|產生失敗|无法回复|無法回覆|请求超时|請求逾時|连接中断|連線中斷|網路錯誤|稍后再试|稍後再試|Delivery not confirmed|Not delivered|Unconfirmed delivery|Failed to send|Couldn['’]t send|Something went wrong|error|failed|unable to/i;
+
+    const chatRoot = document.querySelector('[data-hatch-chat-content="true"]') || document.body;
+    const allMsgBlocks = document.querySelectorAll('[data-message-id]');
+    const recentStart = Math.max(0, allMsgBlocks.length - 4);
+    const recentWrappers = [];
+    for (let i = allMsgBlocks.length - 1; i >= recentStart; i--) {
+      const mEl = allMsgBlocks[i];
+      recentWrappers.push(mEl);
+      if (mEl.parentElement && mEl.parentElement !== chatRoot) {
+        recentWrappers.push(mEl.parentElement);
+      }
+    }
+
+    const alertEls = Array.from(document.querySelectorAll('[role="alert"], [data-sonner-toast]')).filter(isVis);
+    const scopes = [...alertEls, ...recentWrappers, chatRoot].filter(Boolean);
+    const seen = new Set();
+
+    for (let si = 0; si < scopes.length; si++) {
+      const btns = Array.from(scopes[si].querySelectorAll('button, [role="button"]')).reverse();
+      for (let bi = 0; bi < btns.length; bi++) {
+        const b = btns[bi];
+        if (seen.has(b) || !isVis(b)) continue;
+        seen.add(b);
+        if (b.closest('nav, header, aside')) continue;
+        const visTxt = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+        const ariaTxt = (b.getAttribute('aria-label') || b.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
+        const pel = ((b.dataset && b.dataset.pelClick) || '').trim();
+        const msgEl = b.closest('[data-message-id]');
+        const isUserMsg = Boolean(msgEl && !(msgEl.getAttribute('data-message-id') || '').startsWith('assistant-msg-'));
+
+        const nearWrap = b.closest('[role="alert"]') || (msgEl && msgEl.parentElement) || (b.parentElement && b.parentElement.parentElement) || b.parentElement;
+        const nearText = nearWrap ? (nearWrap.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 320) : '';
+        const hasErrCtx = errContextRe.test(nearText);
+
+        const isExplicitRetryText = visTxt.length > 0 && visTxt.length <= 16 && visibleTextRetryRe.test(visTxt);
+        const isIconRetryWithErr =
+          (ariaRetryRe.test(ariaTxt) || /retry|resend/i.test(pel)) && (isUserMsg || hasErrCtx);
+
+        if (isExplicitRetryText || isIconRetryWithErr) {
+          return {
+            btn: b,
+            label: visTxt || ariaTxt || '重试',
+            hint: hasErrCtx ? nearText.slice(0, 60) : (visTxt || ariaTxt || '页面出现重试按钮'),
+          };
+        }
+      }
+    }
+    return { btn: null, label: '', hint: '' };
+  }
+
+  async function clickRetryInMuse() {
+    const found = findChatRetryButton();
+    if (!found.btn) {
+      return { ok: false, error: '未在当前页面找到可点击的「重试」按钮' };
+    }
+    try { found.btn.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+    found.btn.click();
+    setActionHint('已点击重试 ↻', 2500);
+    setTimeout(() => pushSnapshot(true), 350);
+    return { ok: true, buttonText: found.label || '重试' };
   }
 
   function normalizeEmpName(numStr) {
@@ -217,7 +377,7 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
 
   function extractSnapshot() {
     const allBlocks = document.querySelectorAll('[data-message-id]');
-    const startIdx = Math.max(0, allBlocks.length - 30);
+    const startIdx = Math.max(0, allBlocks.length - 45);
     const parsed = [];
 
     for (let idx = startIdx; idx < allBlocks.length; idx++) {
@@ -226,6 +386,8 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
       if (!msgId) continue;
       const isAssistant = msgId.startsWith('assistant-msg-');
       let text = '';
+      let isSending = false;
+      let isFailed = false;
 
       if (isAssistant) {
         const proses = el.querySelectorAll('.prose');
@@ -245,6 +407,44 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
           .replace(/^You[：:]\\s*/i, '')
           .replace(/\\n+[👍❤️😂😮😢🙏]+\\s*$/u, '')
           .trim();
+
+        let rowWrap = el;
+        for (let depth = 0; depth < 3 && rowWrap.parentElement; depth++) {
+          const cand = rowWrap.parentElement;
+          if (cand.querySelectorAll('[data-message-id]').length !== 1) break;
+          rowWrap = cand;
+        }
+
+        isSending =
+          el.getAttribute('aria-busy') === 'true' ||
+          Boolean(el.querySelector('[aria-busy="true"]')) ||
+          Boolean(rowWrap !== el && rowWrap.querySelector('[aria-busy="true"]')) ||
+          Array.from(rowWrap.querySelectorAll('[role="status"]')).some((st) =>
+            /still sending|仍在发送|仍在發送|正在发送|正在發送|发送中|發送中|sending/i.test((st.innerText || st.textContent || '').trim()),
+          );
+
+        const failRe =
+          /未确认送达|未確認送達|未確認傳送|未能送达|未能送達|未能傳送|無法傳送|消息未送达|訊息未送達|訊息未傳送|发送失败|發送失敗|傳送失敗|Delivery not confirmed|Not delivered|Unconfirmed delivery|Failed to send|Couldn['’]t send/i;
+        const wrapTxt = rowWrap !== el ? (rowWrap.innerText || '').trim() : '';
+        const hasAlertFail = Array.from(rowWrap.querySelectorAll('[role="alert"]')).some((al) =>
+          failRe.test((al.innerText || al.textContent || '').trim()),
+        );
+        const hasRetryBtn =
+          rowWrap !== el &&
+          Array.from(rowWrap.querySelectorAll('button, [role="button"]')).some((b) => {
+            const r = b.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const bt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+            return /^(重试|重試|重新发送|重新發送|重新传送|重新傳送|重发|重發|Retry|Resend|Try again)$/i.test(bt);
+          });
+
+        if (failRe.test(text) || (wrapTxt && failRe.test(wrapTxt)) || hasAlertFail || hasRetryBtn) {
+          isFailed = true;
+          isSending = false;
+          if (!failRe.test(text)) {
+            text = (text ? text + '\\n' : '') + '未确认送达 重试';
+          }
+        }
       }
 
       const imgs = el.querySelectorAll('img');
@@ -283,12 +483,15 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
         role: isAssistant ? 'assistant' : 'user',
         text: text.slice(0, 4000),
         links,
+        pending: isSending,
+        deliveryFailed: isFailed,
       });
     }
 
     const activity = detectMuseActivity();
+    const museStatusInfo = detectMuseStatus();
     const detectedEmployee = detectEmployeeFromDom(parsed);
-    const hasComposer = !!findComposerTextarea();
+    const hasComposer = !!findComposerTextarea(false);
     const visible = document.visibilityState === 'visible';
 
     return {
@@ -300,10 +503,42 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
       working: activity.working,
       typingBubble: activity.typingBubble,
       approvalHint: activity.approvalHint,
+      composerLocked: Boolean(activity.composerLocked),
+      hasRetryButton: Boolean(activity.hasRetryButton),
+      retryHint: activity.retryHint || '',
       hasComposer,
       visible,
+      museStatus: museStatusInfo.museStatus,
+      museStage: museStatusInfo.museStage,
       messages: parsed,
     };
+  }
+
+  // 读取 Muse 右侧头像下的连接/工作状态（与火狐插件保持一致）
+  function detectMuseStatus() {
+    let text = '';
+    try {
+      const cands = document.querySelectorAll('span.text-body-status');
+      for (let i = 0; i < cands.length; i++) {
+        const t = (cands[i].innerText || cands[i].textContent || '').replace(/\\s+/g, ' ').trim();
+        if (t) {
+          text = t;
+          break;
+        }
+      }
+    } catch (_) {}
+    let stage = 'ready';
+    if (!text) {
+      const hasMsgs = Boolean(document.querySelector('[data-message-id]'));
+      const spinning = Boolean(document.querySelector('[class*="animate-spin"]'));
+      stage = !hasMsgs && spinning ? 'loading' : 'unknown';
+    } else if (/正在预热|warming up/i.test(text)) stage = 'warming';
+    else if (/正在连接|连接中|重新连接|Connecting/i.test(text)) stage = 'connecting';
+    else if (/已断开|Disconnected/i.test(text)) stage = 'disconnected';
+    else if (/连接错误|Connection error/i.test(text)) stage = 'error';
+    else if (/已用完|Out of usage/i.test(text)) stage = 'out_of_credits';
+    else if (/需要审核|需要批准|Needs approval/i.test(text)) stage = 'approval';
+    return { museStatus: text.slice(0, 40), museStage: stage };
   }
 
   function applyTitlePrefix() {
@@ -408,10 +643,15 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
       w: snap.working,
       tb: snap.typingBubble,
       ap: snap.approvalHint,
+      cl: snap.composerLocked,
+      rb: snap.hasRetryButton,
       v: snap.visible,
       d: snap.detectedEmployee,
       a: snap.assignedEmployeeName,
       m: snap.messages,
+      hc: snap.hasComposer,
+      ms: snap.museStage,
+      mt: snap.museStatus,
     });
     if (!force && hash === lastSnapshotHash) return;
     lastSnapshotHash = hash;
@@ -435,45 +675,84 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
     });
   }
 
-  async function respondApprovalInMuse(decision) {
+  async function respondApprovalInMuse(decision, preferAlwaysAllow) {
     const isVisible = (el) => {
-      if (!el || el.disabled) return false;
+      if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     };
-    const allowPrimaryRe = /^(允许|允許|本次允许|本次允許|允许一次|允許一次|仅允许一次|僅允許一次|批准|同意|确认|確認|Allow|Allow once|Approve|Confirm)$/i;
-    const allowAlwaysRe = /^(始终允许|始終允許|总是允许|總是允許|Always allow)$/i;
-    const negRe = /(不允许|不允許|拒绝|拒絕|驳回|駁回|禁止|disallow|don't allow|deny|reject|decline)/i;
-    const containsAllowRe = /(允许|允許|\ballow\b)/i;
-    const rejectRe = /^(拒绝|拒絕|不允许|不允許|驳回|駁回|Deny|Reject|Decline|Don't allow)$/i;
-    const roots = [
+    const allowPrimaryRe = /^(允许|允許|核准|批准|准许|准許|本次允许|本次允許|允许一次|允許一次|仅允许一次|僅允許一次|核准一次|同意|确认|確認|Allow|Allow once|Approve|Confirm)$/i;
+    const allowAlwaysRe = /^(始终允许|始終允許|总是允许|總是允許|一律允许|一律允許|永远允许|永遠允許|始终核准|始終核准|Always allow)/i;
+    const negRe = /(不允许|不允許|不核准|不准许|不准許|不同意|拒绝|拒絕|驳回|駁回|禁止|disallow|don't allow|deny|reject|decline)/i;
+    const containsAllowRe = /(允许|允許|核准|准许|准許|\\ballow\\b|\\bapprove\\b)/i;
+    const rejectRe = /^(拒绝|拒絕|不允许|不允許|不核准|不同意|驳回|駁回|Deny|Reject|Decline|Don't allow)$/i;
+    const reviewEntryRe = /^(审核|審核|检阅|檢閱|审阅|審閱|查看审核|查看審核|查看检阅|查看檢閱|去审核|去檢閱|Review|Review task|Review work)$/i;
+
+    const findAndClickDecision = () => {
+      const roots = [
+        document.querySelector('[role="dialog"]'),
+        document.querySelector('[data-hatch-composer-root="true"]'),
+        document.querySelector('[data-hatch-chat-content="true"]'),
+        document.body,
+      ].filter(Boolean);
+
+      for (const root of roots) {
+        const btns = Array.from(root.querySelectorAll('button, [role="button"]')).filter(isVisible).reverse();
+        const readTxt = (b) => (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        const shortBtns = btns.filter((b) => {
+          const t = readTxt(b);
+          return t.length > 0 && t.length <= 48;
+        });
+        const hit = decision === 'reject'
+          ? (shortBtns.find((b) => rejectRe.test(readTxt(b))) || shortBtns.find((b) => negRe.test(readTxt(b))))
+          : preferAlwaysAllow
+            ? (shortBtns.find((b) => allowAlwaysRe.test(readTxt(b)) && !negRe.test(readTxt(b))) ||
+               shortBtns.find((b) => allowPrimaryRe.test(readTxt(b))) ||
+               shortBtns.find((b) => containsAllowRe.test(readTxt(b)) && !negRe.test(readTxt(b))))
+            : (shortBtns.find((b) => allowPrimaryRe.test(readTxt(b))) ||
+               shortBtns.find((b) => allowAlwaysRe.test(readTxt(b)) && !negRe.test(readTxt(b))) ||
+               shortBtns.find((b) => containsAllowRe.test(readTxt(b)) && !negRe.test(readTxt(b))));
+        if (hit) {
+          const label = (hit.innerText || hit.getAttribute('aria-label') || '').trim();
+          hit.scrollIntoView({ block: 'nearest' });
+          hit.click();
+          setActionHint(decision === 'reject' ? '已点击拒绝' : '已点击允许 ✓', 2500);
+          setTimeout(() => pushSnapshot(true), 350);
+          return { ok: true, buttonText: label };
+        }
+      }
+      return null;
+    };
+
+    const directHit = findAndClickDecision();
+    if (directHit) return directHit;
+
+    // 若当前折叠为「一项任务需要审核 · 审核」条，先点开「审核」展开审批按钮再点击允许/拒绝
+    const reviewScopes = [
       document.querySelector('[data-hatch-composer-root="true"]'),
-      document.querySelector('[data-hatch-chat-content="true"]'),
-      document.querySelector('[role="dialog"]'),
+      document.querySelector('[data-hatch-composer-chrome="true"]'),
       document.body,
     ].filter(Boolean);
-
-    for (const root of roots) {
-      const btns = Array.from(root.querySelectorAll('button, [role="button"]')).filter(isVisible).reverse();
-      const readTxt = (b) => (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-      const shortBtns = btns.filter((b) => {
-        const t = readTxt(b);
-        return t.length > 0 && t.length <= 28;
+    let clickedReview = false;
+    for (const sc of reviewScopes) {
+      const rBtn = Array.from(sc.querySelectorAll('button, [role="button"], a')).filter(isVisible).find((b) => {
+        const t = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+        return reviewEntryRe.test(t);
       });
-      const hit = decision === 'reject'
-        ? (shortBtns.find((b) => rejectRe.test(readTxt(b))) || shortBtns.find((b) => negRe.test(readTxt(b))))
-        : (shortBtns.find((b) => allowPrimaryRe.test(readTxt(b))) ||
-           shortBtns.find((b) => allowAlwaysRe.test(readTxt(b))) ||
-           shortBtns.find((b) => containsAllowRe.test(readTxt(b)) && !negRe.test(readTxt(b))));
-      if (hit) {
-        const label = (hit.innerText || hit.getAttribute('aria-label') || '').trim();
-        hit.scrollIntoView({ block: 'nearest' });
-        hit.click();
-        setActionHint(decision === 'reject' ? '已点击拒绝' : '已点击允许 ✓', 2500);
-        setTimeout(() => pushSnapshot(true), 350);
-        return { ok: true, buttonText: label };
+      if (rBtn) {
+        rBtn.click();
+        clickedReview = true;
+        break;
       }
     }
+    if (clickedReview) {
+      for (let i = 0; i < 8; i++) {
+        await sleep(120);
+        const afterReview = findAndClickDecision();
+        if (afterReview) return afterReview;
+      }
+    }
+
     return { ok: false, error: '未在页面上找到可点击的「允许/拒绝」按钮' };
   }
 
@@ -482,9 +761,48 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
     const imgList = Array.isArray(images) ? images.filter((x) => x && x.base64) : [];
     if (!clean && imgList.length === 0) return { ok: false, error: '消息内容与图片均为空' };
 
-    const ta = findComposerTextarea();
+    // 发送前严禁在「一项任务需要审核」锁定状态下强发或误点「审核」伪装成功
+    const preAct = detectMuseActivity();
+    if (preAct.composerLocked) {
+      setActionHint('输入栏已锁定(待审核)', 3000);
+      return {
+        ok: false,
+        composerLocked: true,
+        error: '当前窗口处于「' + (preAct.approvalHint || '一项任务需要审核') + '」锁定状态，无法发送消息',
+      };
+    }
+
+    let ta = findComposerTextarea(false);
+    if (!ta) {
+      for (let hi = 0; hi < 25; hi++) {
+        await sleep(200);
+        ta = findComposerTextarea(false);
+        if (ta) break;
+      }
+    }
+    if (!ta) ta = findComposerTextarea(true);
     if (!ta) return { ok: false, error: '未找到 muse.ai 底部消息输入框' };
-    const composerRoot = ta.closest('[data-hatch-composer-chrome="true"]') || (ta.parentElement && ta.parentElement.parentElement && ta.parentElement.parentElement.parentElement);
+    if (ta.disabled || ta.readOnly) {
+      return { ok: false, composerLocked: true, error: '底部消息输入框处于锁定/只读状态，无法发送' };
+    }
+    let composerRoot = ta.closest('[data-hatch-composer-chrome="true"]') || (ta.parentElement && ta.parentElement.parentElement && ta.parentElement.parentElement.parentElement);
+
+    const preBlocks = document.querySelectorAll('[data-message-id]');
+    const preCount = preBlocks.length;
+    const preLastId = preCount > 0 ? (preBlocks[preCount - 1].getAttribute('data-message-id') || '') : '';
+
+    const fillTextarea = (targetEl, val) => {
+      targetEl.focus();
+      const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+      const nativeSetter = desc && desc.set;
+      if (nativeSetter) {
+        nativeSetter.call(targetEl, val);
+      } else {
+        targetEl.value = val;
+      }
+      targetEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: val, inputType: val ? 'insertText' : 'deleteContentBackward' }));
+      targetEl.dispatchEvent(new Event('change', { bubbles: true }));
+    };
 
     if (imgList.length > 0) {
       setActionHint('正在上传 ' + imgList.length + ' 张图片…', 8000);
@@ -506,29 +824,60 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
 
     if (clean) {
       setActionHint('正在填入消息…', 4000);
-      ta.focus();
-      const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
-      const nativeSetter = desc && desc.set;
-      if (nativeSetter) {
-        nativeSetter.call(ta, clean);
-      } else {
-        ta.value = clean;
-      }
-      ta.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: clean, inputType: 'insertText' }));
-      ta.dispatchEvent(new Event('change', { bubbles: true }));
+      fillTextarea(ta, clean);
     }
 
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    await sleep(imgList.length > 0 ? 450 : 90);
+    await sleep(imgList.length > 0 ? 500 : 120);
+
+    const hydratedNow = findComposerTextarea(false);
+    if (!ta.isConnected || (hydratedNow && hydratedNow !== ta)) {
+      ta = hydratedNow || findComposerTextarea(true);
+      if (!ta) return { ok: false, error: '页面水合过程中输入框重置且未恢复' };
+      composerRoot = ta.closest('[data-hatch-composer-chrome="true"]') || (ta.parentElement && ta.parentElement.parentElement && ta.parentElement.parentElement.parentElement);
+      if (clean && (ta.value || '').trim() !== clean) {
+        fillTextarea(ta, clean);
+        await sleep(120);
+      }
+    }
+
+    const postFillAct = detectMuseActivity();
+    if (postFillAct.composerLocked) {
+      try { fillTextarea(ta, ''); } catch (_) {}
+      return {
+        ok: false,
+        composerLocked: true,
+        error: '当前窗口处于「' + (postFillAct.approvalHint || '一项任务需要审核') + '」锁定状态，无法发送消息',
+      };
+    }
+
+    const textAccepted = !clean || (ta.value || '').trim().length > 0;
+    if (!textAccepted) {
+      return { ok: false, error: '输入框未能填入文字（可能处于审核锁定状态）' };
+    }
+
+    const nonSendBtnWordRe = /附加|上传|上傳|添加|新增|文件|檔案|图片|圖片|语音|語音|麦克风|麥克風|录音|錄音|听写|聽寫|停止|移除|删除|刪除|关闭|關閉|取消|审核|審核|检阅|檢閱|审阅|審閱|查看|批准|核准|准许|准許|允许|允許|拒绝|拒絕|同意|确认|確認|重试|重試|重发|重發|重新传送|重新傳送|Attach|Upload|Add|Plus|Voice|Mic|Audio|Record|Dictat|Stop|Remove|Delete|Close|Cancel|Review|Approve|Allow|Deny|Reject|Retry|^\\+$/i;
 
     const findReadySendBtn = () => {
       if (!composerRoot) return null;
       return Array.from(composerRoot.querySelectorAll('button')).find((b) => {
-        if (b.disabled) return false;
+        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
         const r = b.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) return false;
-        const label = (b.getAttribute('aria-label') || b.getAttribute('title') || (b.dataset && b.dataset.pelClick) || '').trim();
-        return /发送|Send|submit|chat_tap_send/i.test(label);
+        const pel = ((b.dataset && b.dataset.pelClick) || '').trim();
+        if (pel === 'chat_tap_attachment' || pel === 'chat_stop_response') return false;
+        const label = [
+          b.getAttribute('aria-label') || '',
+          b.getAttribute('title') || '',
+          b.getAttribute('data-testid') || '',
+          pel,
+          (b.innerText || '').trim(),
+        ]
+          .join(' ')
+          .trim();
+        if (nonSendBtnWordRe.test(label)) {
+          return false;
+        }
+        return b.type === 'submit' || /发送|發送|传送|傳送|送出|Send|submit|chat_tap_send/i.test(label);
       }) || null;
     };
 
@@ -537,20 +886,21 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
       const maxWaitSteps = imgList.length > 0 ? 45 : 12;
       for (let w = 0; w < maxWaitSteps; w++) {
         await sleep(250);
+        if (detectMuseActivity().composerLocked) break;
         sendBtn = findReadySendBtn();
         if (sendBtn) break;
       }
     }
 
-    let clickedSend = false;
+    let clickedVerifiedSend = false;
     if (sendBtn) {
       sendBtn.click();
-      clickedSend = true;
+      clickedVerifiedSend = true;
     }
 
     await sleep(80);
 
-    if (!clickedSend || (clean && (ta.value || '').trim().length > 0)) {
+    if (!clickedVerifiedSend || (clean && (ta.value || '').trim().length > 0)) {
       ta.focus();
       const kd = new KeyboardEvent('keydown', {
         key: 'Enter',
@@ -563,44 +913,81 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
       ta.dispatchEvent(kd);
     }
 
-    for (let i = 0; i < 10; i++) {
-      await sleep(90);
-      if ((ta.value || '').trim() === '' && (clickedSend || !clean)) {
+    const didSubmissionTakeEffect = (requireDomProgress) => {
+      const curAct = detectMuseActivity();
+      if (curAct.composerLocked) return false;
+      const curTa = findComposerTextarea(true);
+      const inputCleared = Boolean(curTa && curTa.isConnected && (curTa.value || '').trim() === '');
+      const nowBlocks = document.querySelectorAll('[data-message-id]');
+      const nowLastId = nowBlocks.length > 0 ? (nowBlocks[nowBlocks.length - 1].getAttribute('data-message-id') || '') : '';
+      const domProgressed = nowBlocks.length > preCount || (nowLastId && nowLastId !== preLastId) || curAct.working;
+      if (requireDomProgress) {
+        return inputCleared && domProgressed;
+      }
+      return inputCleared && textAccepted && (domProgressed || clickedVerifiedSend || !clean);
+    };
+
+    for (let i = 0; i < 16; i++) {
+      await sleep(100);
+      if (didSubmissionTakeEffect(false)) {
         setActionHint('已发送 ✓', 2500);
         setTimeout(() => pushSnapshot(true), 250);
         return { ok: true };
       }
     }
 
-    if (composerRoot && (!clickedSend || (ta.value || '').trim() !== '')) {
+    if (composerRoot && !clickedVerifiedSend && !detectMuseActivity().composerLocked && (ta.value || '').trim() !== '') {
       const fallbackBtns = Array.from(composerRoot.querySelectorAll('button')).filter((b) => {
+        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
         const r = b.getBoundingClientRect();
-        const aria = (b.getAttribute('aria-label') || '').trim();
-        return !b.disabled && r.width > 0 && !/附加文件|语音|移除|删除|关闭|Attach|Voice|Mic|Remove|Delete|Close/i.test(aria);
+        if (r.width <= 0 || r.height <= 0) return false;
+        const meta = [
+          b.getAttribute('aria-label') || '',
+          b.getAttribute('title') || '',
+          b.getAttribute('data-testid') || '',
+          (b.dataset && b.dataset.pelClick) || '',
+          (b.innerText || '').trim(),
+        ]
+          .join(' ')
+          .trim();
+        return !nonSendBtnWordRe.test(meta);
       });
       if (fallbackBtns.length > 0) {
         fallbackBtns[fallbackBtns.length - 1].click();
-        clickedSend = true;
-        await sleep(180);
+        for (let i = 0; i < 16; i++) {
+          await sleep(100);
+          // 兜底按钮必须看到真实消息上屏或开始工作，绝不单靠输入框被清空误判成功
+          if (didSubmissionTakeEffect(true)) {
+            setActionHint('已发送 ✓', 2500);
+            setTimeout(() => pushSnapshot(true), 250);
+            return { ok: true };
+          }
+        }
       }
     }
 
-    const success = (ta.value || '').trim() === '' && (clickedSend || clean.length > 0);
+    const success = didSubmissionTakeEffect(true) || (clickedVerifiedSend && didSubmissionTakeEffect(false));
     if (!success) {
       // 发送未成功时自动清空输入框，防止未发出的工号或消息残留在网页输入框里导致人工误发撞号
       try {
-        if (nativeSetter) {
-          nativeSetter.call(ta, '');
-        } else {
-          ta.value = '';
+        const curTa = findComposerTextarea(true) || ta;
+        if (curTa && curTa.isConnected) {
+          fillTextarea(curTa, '');
         }
-        ta.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: '', inputType: 'deleteContentBackward' }));
-        ta.dispatchEvent(new Event('change', { bubbles: true }));
       } catch {}
     }
+    const endAct = detectMuseActivity();
     setActionHint(success ? '已发送 ✓' : '发送失败(已清空)', 2500);
     setTimeout(() => pushSnapshot(true), 250);
-    return success ? { ok: true } : { ok: false, error: '发送按钮未解锁或未提交，已自动清空输入框防误发' };
+    return success
+      ? { ok: true }
+      : {
+          ok: false,
+          composerLocked: Boolean(endAct.composerLocked),
+          error: endAct.composerLocked
+            ? '当前窗口处于「' + (endAct.approvalHint || '一项任务需要审核') + '」锁定状态，无法发送消息'
+            : '发送按钮未解锁或消息未真正提交，已自动清空输入框防误发',
+        };
   }
 
   async function stopMuseGeneration() {
@@ -613,7 +1000,7 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
     const btns = Array.from(composerRoot.querySelectorAll('button, [role="button"]'));
     for (const b of btns) {
       const aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
-      if (/^(停止|停止任务|停止生成|停止回复|停止响应|Stop|Stop task|Stop generating|Stop response)$/i.test(aria)) {
+      if (/^(停止|停止任务|停止任務|停止工作|停止生成|停止產生|停止回复|停止回覆|停止响应|停止回應|Stop|Stop task|Stop generating|Stop response)$/i.test(aria)) {
         const r = b.getBoundingClientRect();
         if (r.width > 0 && r.height > 0 && !b.disabled) {
           b.click();
@@ -671,7 +1058,13 @@ export const MUSE_BRIDGE_SCRIPT = `(() => {
     }
 
     if (action === 'respond_approval') {
-      const res = await respondApprovalInMuse(params.decision || 'allow');
+      const res = await respondApprovalInMuse(params.decision || 'allow', Boolean(params.preferAlwaysAllow));
+      if (reqId) sendWs({ request_id: reqId, ...res });
+      return;
+    }
+
+    if (action === 'click_retry') {
+      const res = await clickRetryInMuse();
       if (reqId) sendWs({ request_id: reqId, ...res });
       return;
     }

@@ -2,17 +2,22 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { app } from 'electron';
 import {
+  MUSE_ARCHIVE_GROUP_ID,
   MUSE_UNGROUPED_ID,
   type MuseAccountGroup,
+  type MuseArchiveKind,
+  type MuseArchivedWorkerRecord,
   type MuseAutoAssignConfig,
   type MuseBatchSendConfig,
   type MuseGroupSentLogItem,
+  type MusePatrolConfig,
   type MusePoolSettings,
   type MuseScheduleCloseMode,
   type MuseScheduleClosePolicy,
   type MuseScheduleRefreshMode,
   type MuseScheduleRepeatMode,
   type MuseScheduledTask,
+  type MuseWorkerQuota,
 } from './types';
 
 export function normalizeDailyTime(raw?: string): string {
@@ -85,6 +90,8 @@ export interface MusePoolPersisted {
   autoAssignConfig: MuseAutoAssignConfig;
   /** 滑动并发群发（控窗限流 + 超时刷新追问 + 自动关窗）配置 */
   batchSendConfig?: MuseBatchSendConfig;
+  /** 自动机器人值班轮巡（分批打开 + 驻留点允许 + 到时间间隔结束才关窗）配置 */
+  patrolConfig?: MusePatrolConfig;
   /** 浏览器实例 ID (MB-XXXXXX) -> 软件账号 ID 的持久映射，避免并发重连时进程解析超时分裂成外部浏览器 */
   instanceAccountMap?: Record<string, number>;
   /** 自动记住的所有曾经连上过 muse.ai 的员工账号信息，方便下次查看谁没上线并一键打开 */
@@ -95,6 +102,10 @@ export interface MusePoolPersisted {
   quickTemplates: string[];
   /** 定时群发任务列表（按组独立隔离） */
   scheduledTasks: MuseScheduledTask[];
+  /** 归档/离职员工封存记录（bindKey -> 归档类型/时间/封存工号/原Muse排班组） */
+  archivedWorkers: Record<string, MuseArchivedWorkerRecord>;
+  /** 最近一次查到的各账号 Muse 使用额度（key -> quota） */
+  workerQuotas?: Record<string, MuseWorkerQuota>;
 }
 
 export const DEFAULT_ONLINE_SHEET_URL =
@@ -170,7 +181,7 @@ export const DEFAULT_BATCH_SEND_FOLLOWUP_PROMPT =
   '请问你收到我刚才发的消息了吗？如果收到了请回复确认一下。';
 
 export const DEFAULT_BATCH_SEND_CONFIG: MuseBatchSendConfig = {
-  concurrency: 5,
+  concurrency: 10,
   maxSendCount: 0,
   readyTimeoutSec: 45,
   firstReplyWaitSec: 60,
@@ -178,8 +189,14 @@ export const DEFAULT_BATCH_SEND_CONFIG: MuseBatchSendConfig = {
   followUpPrompt: DEFAULT_BATCH_SEND_FOLLOWUP_PROMPT,
   closeOnReply: true,
   closeOnFinalTimeout: true,
-  keepAlreadyOpenWindows: true,
+  keepAlreadyOpenWindows: false,
   backgroundOpen: true,
+  closeDelaySec: 6,
+  autoRetryRounds: 3,
+  keepFailedOpenAfterFinalRetry: false,
+  pipelineSend: false,
+  maxOpenWindows: 10,
+  confirmTimeoutSec: 300,
 };
 
 export function sanitizeBatchSendConfig(raw?: Partial<MuseBatchSendConfig>): MuseBatchSendConfig {
@@ -188,7 +205,7 @@ export function sanitizeBatchSendConfig(raw?: Partial<MuseBatchSendConfig>): Mus
     ...(raw || {}),
   };
   const conc = Number(merged.concurrency);
-  merged.concurrency = Number.isFinite(conc) ? Math.min(10, Math.max(1, Math.round(conc))) : 5;
+  merged.concurrency = Number.isFinite(conc) ? Math.min(20, Math.max(1, Math.round(conc))) : 10;
   const maxC = Number(merged.maxSendCount);
   merged.maxSendCount =
     merged.maxSendCount === undefined || !Number.isFinite(maxC) || maxC < 0
@@ -204,9 +221,81 @@ export function sanitizeBatchSendConfig(raw?: Partial<MuseBatchSendConfig>): Mus
   merged.followUpPrompt = fp || DEFAULT_BATCH_SEND_FOLLOWUP_PROMPT;
   merged.closeOnReply = merged.closeOnReply !== false;
   merged.closeOnFinalTimeout = merged.closeOnFinalTimeout !== false;
-  merged.keepAlreadyOpenWindows = merged.keepAlreadyOpenWindows !== false;
+  merged.keepAlreadyOpenWindows = merged.keepAlreadyOpenWindows === true;
   merged.backgroundOpen = merged.backgroundOpen !== false;
   merged.noWaitReply = merged.noWaitReply === true;
+  const closeDelayRaw = merged.closeDelaySec === undefined ? 6 : Number(merged.closeDelaySec);
+  merged.closeDelaySec = Number.isFinite(closeDelayRaw)
+    ? Math.min(60, Math.max(2, Math.round(closeDelayRaw)))
+    : 6;
+  const retryRoundsRaw = merged.autoRetryRounds === undefined ? 3 : Number(merged.autoRetryRounds);
+  merged.autoRetryRounds = Number.isFinite(retryRoundsRaw)
+    ? Math.min(10, Math.max(0, Math.round(retryRoundsRaw)))
+    : 3;
+  merged.keepFailedOpenAfterFinalRetry = merged.keepFailedOpenAfterFinalRetry === true;
+  merged.pipelineSend = merged.pipelineSend === true;
+  const maxOpenRaw = merged.maxOpenWindows === undefined ? merged.concurrency : Number(merged.maxOpenWindows);
+  merged.maxOpenWindows = Number.isFinite(maxOpenRaw) ? Math.min(100, Math.max(merged.concurrency, Math.round(maxOpenRaw))) : merged.concurrency;
+  const confirmRaw = merged.confirmTimeoutSec === undefined ? 300 : Number(merged.confirmTimeoutSec);
+  merged.confirmTimeoutSec = Number.isFinite(confirmRaw) ? Math.min(900, Math.max(30, Math.round(confirmRaw))) : 300;
+  return merged;
+}
+
+export const DEFAULT_PATROL_ASK_PROMPT =
+  '是否有需要我允许的？如果有，可以现在再次发送请求，我马上帮你点允许授权；如果你自己可以处理则不用发给我授权，简短回复一句即可。';
+
+export const DEFAULT_PATROL_CONFIG: MusePatrolConfig = {
+  waveSize: 15,
+  openConcurrency: 4,
+  readyTimeoutSec: 45,
+  stayMinutes: 5,
+  roundRestMinutes: 0,
+  stopMode: 'rounds',
+  maxRounds: 6,
+  maxHours: 4,
+  autoAskEnabled: true,
+  askPrompt: DEFAULT_PATROL_ASK_PROMPT,
+  skipAskWhenWorking: true,
+  preferAlwaysAllow: true,
+  keepAlreadyOpenWindows: true,
+  backgroundOpen: true,
+};
+
+export function sanitizePatrolConfig(raw?: Partial<MusePatrolConfig>): MusePatrolConfig {
+  const merged = {
+    ...DEFAULT_PATROL_CONFIG,
+    ...(raw || {}),
+  };
+  const ws = Number(merged.waveSize);
+  merged.waveSize = Number.isFinite(ws) ? Math.min(50, Math.max(1, Math.round(ws))) : 15;
+  const oc = Number(merged.openConcurrency);
+  merged.openConcurrency = Number.isFinite(oc) ? Math.min(10, Math.max(1, Math.round(oc))) : 4;
+  const rto = Number(merged.readyTimeoutSec);
+  merged.readyTimeoutSec = Number.isFinite(rto) ? Math.min(180, Math.max(15, Math.round(rto))) : 45;
+  const stay = Number(merged.stayMinutes);
+  merged.stayMinutes = Number.isFinite(stay)
+    ? Math.min(120, Math.max(0.5, Math.round(stay * 10) / 10))
+    : 5;
+  const rest = Number(merged.roundRestMinutes);
+  merged.roundRestMinutes =
+    merged.roundRestMinutes === undefined || !Number.isFinite(rest) || rest < 0
+      ? 0
+      : Math.min(120, Math.round(rest * 10) / 10);
+  merged.stopMode =
+    merged.stopMode === 'hours' || merged.stopMode === 'infinite' ? merged.stopMode : 'rounds';
+  const mr = Number(merged.maxRounds);
+  merged.maxRounds = Number.isFinite(mr) ? Math.min(999, Math.max(1, Math.round(mr))) : 6;
+  const mh = Number(merged.maxHours);
+  merged.maxHours = Number.isFinite(mh)
+    ? Math.min(168, Math.max(0.5, Math.round(mh * 10) / 10))
+    : 4;
+  merged.autoAskEnabled = merged.autoAskEnabled !== false;
+  const ap = String(merged.askPrompt || '').trim();
+  merged.askPrompt = ap || DEFAULT_PATROL_ASK_PROMPT;
+  merged.skipAskWhenWorking = merged.skipAskWhenWorking !== false;
+  merged.preferAlwaysAllow = merged.preferAlwaysAllow !== false;
+  merged.keepAlreadyOpenWindows = merged.keepAlreadyOpenWindows !== false;
+  merged.backgroundOpen = merged.backgroundOpen !== false;
   return merged;
 }
 
@@ -270,11 +359,13 @@ export function loadMusePoolStore(): MusePoolPersisted {
       retiredSentEmployees: [],
       autoAssignConfig: { ...DEFAULT_AUTO_ASSIGN_CONFIG },
       batchSendConfig: { ...DEFAULT_BATCH_SEND_CONFIG },
+      patrolConfig: { ...DEFAULT_PATROL_CONFIG },
       instanceAccountMap: {},
       rememberedWorkers: {},
       customEmployeeOptions: [],
       quickTemplates: [...DEFAULT_QUICK_TEMPLATES],
       scheduledTasks: [],
+      archivedWorkers: {},
     };
   }
   try {
@@ -355,6 +446,7 @@ export function loadMusePoolStore(): MusePoolPersisted {
       !mergedSettings.activeGroupId ||
       (mergedSettings.activeGroupId !== MUSE_UNGROUPED_ID &&
         mergedSettings.activeGroupId !== '__ALL_GROUPS__' &&
+        mergedSettings.activeGroupId !== MUSE_ARCHIVE_GROUP_ID &&
         !seenGroupIds.has(mergedSettings.activeGroupId))
     ) {
       mergedSettings.activeGroupId = groups[0]?.id || MUSE_UNGROUPED_ID;
@@ -444,6 +536,30 @@ export function loadMusePoolStore(): MusePoolPersisted {
         };
       }
     }
+    const archivedWorkers: Record<string, MuseArchivedWorkerRecord> = {};
+    if (typeof raw?.archivedWorkers === 'object' && raw.archivedWorkers) {
+      for (const [k, v] of Object.entries(raw.archivedWorkers as Record<string, any>)) {
+        const cleanK = String(k || '').trim();
+        const rawKind = v?.kind;
+        const kind: MuseArchiveKind | null =
+          rawKind === 'waste' || rawKind === 'taken_over' || rawKind === 'suspended'
+            ? rawKind
+            : null;
+        if (!cleanK || !kind) continue;
+        const note = typeof v?.note === 'string' ? v.note.trim() : '';
+        const preservedEmployeeName =
+          typeof v?.preservedEmployeeName === 'string' ? v.preservedEmployeeName.trim() : '';
+        const previousMuseGroupId =
+          typeof v?.previousMuseGroupId === 'string' ? v.previousMuseGroupId.trim() : '';
+        archivedWorkers[cleanK] = {
+          kind,
+          ...(note ? { note } : {}),
+          archivedAt: Number(v?.archivedAt) || now,
+          ...(preservedEmployeeName ? { preservedEmployeeName } : {}),
+          ...(previousMuseGroupId ? { previousMuseGroupId } : {}),
+        };
+      }
+    }
     return {
       settings: mergedSettings,
       groups,
@@ -456,6 +572,7 @@ export function loadMusePoolStore(): MusePoolPersisted {
         : [],
       autoAssignConfig: sanitizeAutoAssignConfig(raw?.autoAssignConfig),
       batchSendConfig: sanitizeBatchSendConfig(raw?.batchSendConfig),
+      patrolConfig: sanitizePatrolConfig(raw?.patrolConfig),
       instanceAccountMap:
         typeof raw?.instanceAccountMap === 'object' && raw.instanceAccountMap ? raw.instanceAccountMap : {},
       rememberedWorkers:
@@ -465,6 +582,9 @@ export function loadMusePoolStore(): MusePoolPersisted {
         ? raw.quickTemplates.map(String).filter(Boolean)
         : [...DEFAULT_QUICK_TEMPLATES],
       scheduledTasks,
+      archivedWorkers,
+      workerQuotas:
+        typeof raw?.workerQuotas === 'object' && raw.workerQuotas ? raw.workerQuotas : {},
     };
   } catch {
     return {
@@ -477,11 +597,13 @@ export function loadMusePoolStore(): MusePoolPersisted {
       retiredSentEmployees: [],
       autoAssignConfig: { ...DEFAULT_AUTO_ASSIGN_CONFIG },
       batchSendConfig: { ...DEFAULT_BATCH_SEND_CONFIG },
+      patrolConfig: { ...DEFAULT_PATROL_CONFIG },
       instanceAccountMap: {},
       rememberedWorkers: {},
       customEmployeeOptions: [],
       quickTemplates: [...DEFAULT_QUICK_TEMPLATES],
       scheduledTasks: [],
+      archivedWorkers: {},
     };
   }
 }

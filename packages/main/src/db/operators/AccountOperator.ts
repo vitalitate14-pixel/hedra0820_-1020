@@ -52,6 +52,38 @@ export class AccountOperator {
     IPC.send('accountDataChange');
   }
 
+  /** 新增或同步更新账号凭据（用于 Outlook 批量注册入库，保留原有字段并在非空时补全密码和 2FA） */
+  async upsertAccountCredentials(input: {
+    email: string;
+    password?: string;
+    twoFactorCode?: string;
+  }): Promise<Account | null> {
+    const email = String(input.email || '').trim();
+    if (!email) return null;
+    const all = await this.Repository.find();
+    const existing = all.find((a) => String(a.email || '').trim().toLowerCase() === email.toLowerCase());
+    if (existing) {
+      const patch: Partial<Account> = {};
+      if (input.password && input.password !== existing.password) patch.password = input.password;
+      if (input.twoFactorCode && input.twoFactorCode !== existing.twoFactorCode) patch.twoFactorCode = input.twoFactorCode;
+      if (Object.keys(patch).length > 0) {
+        await this.Repository.update(existing.id, patch);
+        IPC.send('accountDataChange');
+        return { ...existing, ...patch };
+      }
+      return existing;
+    }
+    const saved = await this.Repository.save({
+      email,
+      password: input.password || '',
+      twoFactorCode: input.twoFactorCode || '',
+      status: AccountStatusEnum.WAITING,
+      logs: '',
+    });
+    IPC.send('accountDataChange');
+    return saved;
+  }
+
   async deleteAccounts(ids: number[]): Promise<void> {
     await this.Repository.delete(ids);
     await taskManager.stopTaskByAccountIds(ids);

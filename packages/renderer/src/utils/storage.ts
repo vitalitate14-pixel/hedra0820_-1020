@@ -24,15 +24,58 @@ function safeParse<T>(text: string | null, fallback: T): T {
   }
 }
 
-export function getGroupList(): string[] {
-  return safeParse<string[]>(localStorage.getItem(KEYS.GROUP_LIST), []).filter(tag => tag && !isHiddenOrdTag(tag)).map(String);
+export const GROUP_LIST_LOCAL_UPDATED_EVENT = 'GROUP_LIST_LOCAL_UPDATED';
+export const GROUP_URLS_LOCAL_UPDATED_EVENT = 'GROUP_URLS_LOCAL_UPDATED';
+
+function normalizeGroups(groups: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tag of groups || []) {
+    if (tag == null) continue;
+    const clean = String(tag).trim();
+    if (!clean || ['全部', '未分组'].includes(clean) || isHiddenOrdTag(clean)) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
-export function setGroupList(groups: string[]): void {
-  const clean = (groups || []).filter(tag => tag && !isHiddenOrdTag(tag)).map(String);
+export function getGroupList(): string[] {
+  return normalizeGroups(safeParse<string[]>(localStorage.getItem(KEYS.GROUP_LIST), []));
+}
+
+export function setGroupList(
+  groups: string[],
+  options?: { sync?: boolean; allowEmpty?: boolean },
+): void {
+  const clean = normalizeGroups(groups);
   localStorage.setItem(KEYS.GROUP_LIST, JSON.stringify(clean));
   try {
-    (window as any).IPC?.send('syncGroups', clean);
+    window.dispatchEvent(new CustomEvent(GROUP_LIST_LOCAL_UPDATED_EVENT, { detail: { groups: clean } }));
+  } catch {}
+  if (options?.sync !== false) {
+    try {
+      (window as any).IPC?.send(
+        'syncGroups',
+        clean,
+        options?.allowEmpty ? { allowEmpty: true } : undefined,
+      );
+    } catch {}
+  }
+}
+
+export function removeLegacyGroupUrlKeys(groupName: string): void {
+  if (!groupName) return;
+  try {
+    localStorage.removeItem(`group_default_url_${groupName}`);
+    localStorage.removeItem(`group_default_url_${groupName} `);
+    const trimmed = groupName.trim();
+    if (trimmed && trimmed !== groupName) {
+      localStorage.removeItem(`group_default_url_${trimmed}`);
+      localStorage.removeItem(`group_default_url_${trimmed} `);
+    }
   } catch {}
 }
 
@@ -64,13 +107,28 @@ export function getGroupUrlMap(): GroupUrlMap {
   return map;
 }
 
-export function setGroupUrlMap(map: GroupUrlMap): void {
+export function setGroupUrlMap(
+  map: GroupUrlMap,
+  options?: { sync?: boolean; replace?: boolean },
+): void {
   const obj: GroupUrlMap = {};
-  Object.keys(map || {}).forEach((k) => { const name = String(k || '').trim(); if (name) obj[name] = String(map[k] || '').trim(); });
+  Object.keys(map || {}).forEach((k) => {
+    const name = String(k || '').trim();
+    if (name) obj[name] = String(map[k] || '').trim();
+  });
   localStorage.setItem(KEYS.GROUP_DETAIL, JSON.stringify(obj));
   try {
-    (window as any).IPC?.send('syncGroupUrls', obj);
+    window.dispatchEvent(new CustomEvent(GROUP_URLS_LOCAL_UPDATED_EVENT, { detail: { urls: obj } }));
   } catch {}
+  if (options?.sync !== false) {
+    try {
+      (window as any).IPC?.send(
+        'syncGroupUrls',
+        obj,
+        options?.replace ? { replace: true } : undefined,
+      );
+    } catch {}
+  }
 }
 
 export function getSelectedGroup(): string {
@@ -213,7 +271,31 @@ export function getActivePresetLinkId(): string {
 }
 
 export function setActivePresetLinkId(id: string): void {
-  localStorage.setItem('__ACTIVE_PRESET_LINK_ID__', id);
+  localStorage.setItem('__ACTIVE_PRESET_LINK_ID__', id || '__FOLLOW_GROUP__');
+}
+
+/** 将存储的预设链接 ID 串（兼容旧单选 ID / 新逗号分隔多选 ID）解析为 ID 数组；空数组表示「跟随分组（默认）」 */
+export function parseActivePresetLinkIds(raw?: string | string[]): string[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : String(raw || '')
+        .split(',')
+        .map((s) => s.trim());
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const clean = String(item || '').trim();
+    if (!clean || clean === '__FOLLOW_GROUP__' || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+/** 将多选预设 ID 数组序列化回存储字符串；空数组回落为 '__FOLLOW_GROUP__' */
+export function serializeActivePresetLinkIds(ids: string[]): string {
+  const clean = parseActivePresetLinkIds(ids);
+  return clean.length ? clean.join(',') : '__FOLLOW_GROUP__';
 }
 
 export default Storage;

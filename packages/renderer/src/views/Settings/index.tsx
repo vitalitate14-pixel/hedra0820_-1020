@@ -45,7 +45,7 @@ export default function Settings() {
       </Col>
 
       <Col span={14}>
-        <SettingItem title={'分组标签（仅本地）'}>
+        <SettingItem title={'分组标签管理（全局同步）'}>
           <GroupTags />
         </SettingItem>
       </Col>

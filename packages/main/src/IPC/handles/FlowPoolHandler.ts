@@ -63,7 +63,9 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolNewBatchFolder', async () => flowPoolManager.createNewBatchFolder());
   IPC.on('flowPoolOrganizeOutputDir', async () => flowPoolManager.organizeCurrentBatchToSubdir());
   IPC.on('flowPoolSetReplaceOld', async (ids, value) => flowPoolManager.setReplaceOld(Array.isArray(ids) ? ids : [], value !== false));
-  IPC.on('flowPoolSetRows', async (rows, mode) => flowPoolManager.setRows(Array.isArray(rows) ? rows : [], mode === 'append' ? 'append' : 'replace'));
+  IPC.on('flowPoolSetRows', async (rows, mode, opts) =>
+    flowPoolManager.setRows(Array.isArray(rows) ? rows : [], mode === 'append' ? 'append' : 'replace', opts),
+  );
   IPC.on('flowPoolDeleteRows', async (ids) => flowPoolManager.deleteRows(Array.isArray(ids) ? ids : []));
   IPC.on('flowPoolFindAssets', async (pickFolder) => {
     const curDir = flowPoolManager.getState().settings.materialDir?.trim() || '';
@@ -113,16 +115,24 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolVisualReviewSave', async (payload) => flowPoolManager.visualReviewSave(payload || { statuses: {} }));
   IPC.on('flowPoolVisualReviewMove', async (payload) => flowPoolManager.visualReviewMove(payload || { statuses: {}, mode: 'selected' }));
   IPC.on('flowPoolUpdateRowFromReview', async (payload) => flowPoolManager.updateRowFromReview(payload));
+  IPC.on('flowPoolSwitchPromptVersion', async (payload) => flowPoolManager.switchPromptVersion(payload));
   IPC.on('flowPoolSplitRow', async (payload) => flowPoolManager.splitRow(payload));
   IPC.on('flowPoolPickRowImage', async (payload) => {
     const st = flowPoolManager.getState();
+    const slot: 'primary' | 'end' = payload?.slot === 'end' ? 'end' : 'primary';
     const row = payload?.rowId ? st.rows.find((r) => r.id === payload.rowId) : undefined;
-    const refImg = payload?.currentImagePath || row?.imagePath || '';
+    const refImg =
+      payload?.currentImagePath ||
+      (slot === 'end' ? row?.endImagePath || row?.imagePath : row?.imagePath) ||
+      '';
     const refDir = refImg && existsSync(refImg) ? dirname(refImg) : st.settings.materialDir;
     const res = await dialog.showOpenDialog({
       properties: ['openFile'],
       defaultPath: refDir && existsSync(refDir) ? refDir : undefined,
-      title: '选择新图片（图片名字将自动同步更新为所选图片文件名）',
+      title:
+        slot === 'end'
+          ? '选择第 2 张图片（尾帧 / 参考图2，名字将自动同步）'
+          : '选择新图片（图片名字将自动同步更新为所选图片文件名）',
       filters: [
         { name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'avif', 'heic'] },
       ],
@@ -132,15 +142,31 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     }
     const picked = res.filePaths[0];
     if (payload?.rowId && row) {
-      const updated = flowPoolManager.setRowImage(payload.rowId, picked);
+      const updated = flowPoolManager.setRowImage(payload.rowId, picked, slot);
       return { canceled: false, ...updated };
     }
     return {
       canceled: false,
       imagePath: picked,
       imageName: basename(picked),
+      slot,
     };
   });
+  IPC.on('flowPoolSetRowEndImageByName', async (rowId, endImageName) =>
+    flowPoolManager.setRowEndImageByName(String(rowId || ''), String(endImageName || '')),
+  );
+  IPC.on('flowPoolClearRowEndImage', async (rowId) =>
+    flowPoolManager.clearRowEndImage(String(rowId || '')),
+  );
+  IPC.on('flowPoolSwapRowImages', async (rowId) =>
+    flowPoolManager.swapRowImages(String(rowId || '')),
+  );
+  IPC.on('flowPoolSetRowsMode', async (ids, mode) =>
+    flowPoolManager.setRowsMode(
+      Array.isArray(ids) ? ids : [],
+      mode === 'VIDEO_FRAMES' || mode === 'VIDEO_REFERENCES' ? mode : undefined,
+    ),
+  );
   IPC.on('flowPoolListSiblingImages', async (payload) => flowPoolManager.listSiblingImages(payload));
   IPC.on('flowPoolSetRowReviewStatus', async (rowIds, status) =>
     flowPoolManager.setRowReviewStatus(
@@ -151,7 +177,14 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolOpenAccountManual', async (payload) => flowPoolManager.openAccountManualOnly(payload || {}));
   IPC.on('flowPoolPushToVideoKit', async (payload) => flowPoolManager.pushToVideoKit(payload || {}));
   IPC.on('flowPoolGetVkBridgeStatus', async () => flowPoolManager.getVkBridgeStatus());
-  IPC.on('flowPoolFlipRows', async (ids, flip, rerun) => flowPoolManager.flipRows(Array.isArray(ids) ? ids : [], flip !== false, !!rerun));
+  IPC.on('flowPoolFlipRows', async (ids, flip, rerun, target) =>
+    flowPoolManager.flipRows(
+      Array.isArray(ids) ? ids : [],
+      flip !== false,
+      !!rerun,
+      target === 'end' || target === 'both' ? target : 'primary',
+    ),
+  );
   IPC.on('flowPoolStart', async (fromStart, targetRowIds) => flowPoolManager.start(typeof fromStart === 'boolean' ? fromStart : undefined, Array.isArray(targetRowIds) ? targetRowIds : null));
   IPC.on('flowPoolStartSelected', async (ids, mode, fromStart) =>
     flowPoolManager.startSelected(
@@ -166,6 +199,7 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolSwitchTaskTab', async (tabId) => flowPoolManager.switchTaskTab(String(tabId || '')));
   IPC.on('flowPoolAddTaskTab', async (name) => flowPoolManager.addTaskTab(name ? String(name) : undefined));
   IPC.on('flowPoolRenameTaskTab', async (tabId, name) => flowPoolManager.renameTaskTab(String(tabId || ''), String(name || '')));
+  IPC.on('flowPoolMoveTaskTab', async (tabId, direction) => flowPoolManager.moveTaskTab(String(tabId || ''), Number(direction)));
   IPC.on('flowPoolDeleteTaskTab', async (tabId) => flowPoolManager.deleteTaskTab(String(tabId || '')));
   IPC.on('flowPoolSkipAccount', async (id) => flowPoolManager.skipAccount(Number(id)));
   IPC.on('flowPoolSkipAndMark', async (target, opts) => flowPoolManager.skipAndMarkAccount(target || {}, opts));

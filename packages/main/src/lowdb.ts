@@ -200,6 +200,7 @@ const DEFAULT_SETTINGS = {
   runFlag: true,
   autoCloseBrowserOnSuccess: false,
   autoCloseBrowserOnSuccessDelaySec: 5,
+  maxConcurrentTasks: 2,
   allowManualGoogleRecaptcha: false,
   backgroundLogin: true,
   focusGuardEnabled: true,
@@ -227,10 +228,16 @@ fs.watchFile(dbFilePath, { interval: 1500 }, (curr, prev) => {
   if (!diskData || Object.keys(diskData.accountMeta || {}).length === 0) return;
   try {
     lowDb.read();
+    const hasGroups = Boolean(lowDb.has('groups').value());
+    const latestGroups = hasGroups
+      ? ((lowDb.get('groups').value() as string[]) || []).filter(Boolean)
+      : null;
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
         win.webContents.send('IPC-bridge', { name: 'accountMetaChange', payload: [] });
-        win.webContents.send('IPC-bridge', { name: 'groupsChange', payload: [] });
+        if (latestGroups !== null) {
+          win.webContents.send('IPC-bridge', { name: 'groupsChange', payload: [latestGroups] });
+        }
         win.webContents.send('IPC-bridge', { name: 'accountDataChange', payload: [] });
       }
     }

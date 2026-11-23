@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import './BrowserSwitcher.css';
 import { invoke } from '#preload';
-type BrowserRow = { id: string; pid?: number; windowId?: number; name: string; title: string; icon?: string; active: boolean; email?: string; tags?: string[]; duplicates?: string[]; taskStatus?: string };
+type BrowserRow = { id: string; pid?: number; windowId?: number; name: string; title: string; icon?: string; active: boolean; email?: string; tags?: string[]; duplicates?: string[]; taskStatus?: string; ffGrouped?: boolean; ffContainerCount?: number };
 type PreviewQuality = 'low' | 'std' | 'high';
 type PreviewPrefs = { enabled: boolean; width: number; quality: PreviewQuality; hoverOnly: boolean };
 type SplitSettings = { enabled: boolean; groups: string[] };
@@ -12,6 +12,7 @@ const api = {
     copyAccountField: (id: string, field: string) => invoke('browsers:copy-account-field', id, field),
     setCopyButtons: (enabled: boolean) => invoke('browsers:set-copy-buttons', enabled),
     setWrapColumns: (enabled: boolean) => invoke('browsers:set-wrap-columns', enabled),
+    setMiniDisplay: (patch: { rowsPerColumn?: number; showFirefoxContainers?: boolean }) => invoke('browsers:set-mini-display', patch),
     listBrowserWindows: () => invoke('browsers:list'),
     activateBrowserWindow: (id: string) => invoke('browsers:activate', id),
     closeBrowserWindows: (ids: string[]) => invoke('browsers:close-windows', ids),
@@ -22,7 +23,7 @@ const api = {
     showMainWindow: () => invoke('browsers:show-main'),
     setInteractiveBounds: (rectangles: Array<{ x: number; y: number; width: number; height: number }>) => invoke('browsers:interactive-bounds', rectangles),
     dragMove: (delta: { dx: number; dy: number }) => invoke('browsers:drag-move', delta),
-    resizeBrowserSwitcher: (layout: { count: number; expanded: boolean; orientation: 'horizontal' | 'vertical'; preview: { mode: 'off' | 'inline' | 'hover'; width: number }; showCopyButtons: boolean; wrapColumns: boolean }) => invoke('browsers:resize', layout),
+    resizeBrowserSwitcher: (layout: { count: number; expanded: boolean; orientation: 'horizontal' | 'vertical'; preview: { mode: 'off' | 'inline' | 'hover'; width: number }; showCopyButtons: boolean; wrapColumns: boolean; rowsPerColumn: number }) => invoke('browsers:resize', layout),
     setPreview: (patch: Partial<PreviewPrefs>) => invoke('browsers:set-preview', patch),
     setSplit: (split: Partial<SplitSettings>) => invoke('browsers:set-split', split),
     setSystemCapture: (enabled: boolean) => invoke('browsers:set-system-capture', enabled),
@@ -81,6 +82,8 @@ export default function BrowserSwitcher() {
     const [systemCapture, setSystemCaptureState] = useState(false);
     const [showCopyButtons, setShowCopyButtons] = useState(false);
     const [wrapColumns, setWrapColumns] = useState(false);
+    const [rowsPerColumn, setRowsPerColumn] = useState(6);
+    const [showFirefoxContainers, setShowFirefoxContainers] = useState(false);
     const [copied, setCopied] = useState('');
     const [screenPermission, setScreenPermission] = useState('granted');
     const [frames, setFrames] = useState<Record<string, PreviewView>>({});
@@ -141,6 +144,8 @@ export default function BrowserSwitcher() {
         setSystemCaptureState(Boolean(layout.systemCapture));
         setShowCopyButtons(Boolean(layout.showCopyButtons));
         setWrapColumns(Boolean(layout.wrapColumns));
+        setRowsPerColumn(Number(layout.rowsPerColumn) || 6);
+        setShowFirefoxContainers(Boolean(layout.showFirefoxContainers));
         if (layout.screenPermission) setScreenPermission(layout.screenPermission);
     }, []);
     const reloadLayout = useCallback(() => api.getBrowserLayout().then(layout => applyLayout(layout, false)).catch(console.error), [applyLayout]);
@@ -211,7 +216,7 @@ export default function BrowserSwitcher() {
             running = true;
             clearTimeout(timer);
             try {
-                const rows = document.visibilityState === 'visible' ? visibleRows().filter(row => row.pid) : [];
+                const rows = document.visibilityState === 'visible' ? visibleRows().filter(row => row.pid && !row.ffGrouped) : [];
                 if (rows.length) {
                     const items = rows.map(row => ({ key: row.id, pid: row.pid, windowId: row.windowId, width: frameWidth(preview.width, preview.quality), fps: preset.fps, quality: preset.quality, seq: seqRef.current[row.id] || 0 }));
                     const result = await api.previewFrames(items);
@@ -299,8 +304,8 @@ export default function BrowserSwitcher() {
     };
     useEffect(() => {
         if (!layoutReady) return;
-        api.resizeBrowserSwitcher({ orientation, count: windows.length, expanded: showTools || needsPermission || Boolean(error) || closing.length > 0, preview: { mode: previewMode, width: previewWidth }, showCopyButtons, wrapColumns }).catch(console.error);
-    }, [windows.length, showTools, needsPermission, trusted, error, closing.length, orientation, layoutReady, previewMode, previewWidth, showCopyButtons, wrapColumns]);
+        api.resizeBrowserSwitcher({ orientation, count: windows.length, expanded: showTools || needsPermission || Boolean(error) || closing.length > 0, preview: { mode: previewMode, width: previewWidth }, showCopyButtons, wrapColumns, rowsPerColumn }).catch(console.error);
+    }, [windows.length, showTools, needsPermission, trusted, error, closing.length, orientation, layoutReady, previewMode, previewWidth, showCopyButtons, wrapColumns, rowsPerColumn]);
     useEffect(() => {
         const update = () => {
             const rectangles = Array.from(document.querySelectorAll('.dock-rail, .dock-panel')).map(element => {
@@ -317,9 +322,10 @@ export default function BrowserSwitcher() {
         document.addEventListener('scroll', update, true);
         return () => { observer.disconnect(); cancelAnimationFrame(frame); window.removeEventListener('resize', update); document.removeEventListener('scroll', update, true); };
     }, [orientation, showTools, needsPermission, error, closing.length, layoutReady, previewMode, previewWidth]);
-    const selectedRows = windows.filter(row => checked[row.id]);
+    const selectedRows = windows.filter(row => !row.ffGrouped && checked[row.id]);
+    const selectableRows = windows.filter(row => !row.ffGrouped);
     const hasSelection = selectedRows.length > 0;
-    const completedRows = windows.filter(row => marks[row.id]);
+    const completedRows = windows.filter(row => !row.ffGrouped && marks[row.id]);
     const openMenu = async (row?: BrowserRow) => {
         setHovered(null);
         try {
@@ -370,6 +376,7 @@ export default function BrowserSwitcher() {
     const next = windows.find((row, i) => !marks[row.id] && i > windows.findIndex(item => item.id === selected)) || windows.find(row => !marks[row.id]);
     const dockTitle = dockGroup || (split.enabled && dockKey === 'main' ? '其他窗口' : '');
     const renderPreviewBody = (row: BrowserRow) => {
+        if (row.ffGrouped) return <div className="preview-placeholder">🦊 {row.name}<br />{row.ffContainerCount} 个容器已合并<br />开启分开展示后查看各容器</div>;
         const view = frames[row.id];
         const badge = row.taskStatus ? TASK_BADGE[row.taskStatus] : undefined;
         return <>
@@ -386,7 +393,7 @@ export default function BrowserSwitcher() {
     const hoverRow = previewMode === 'hover' && hovered ? windows.find(row => row.id === hovered.id) : undefined;
     return <section
         className={`browser-switcher dock-mode ${orientation} ${hasSelection ? 'managing' : ''} ${previewMode === 'inline' ? 'with-previews' : ''} ${showCopyButtons ? 'with-copy-buttons' : ''} ${orientation === 'vertical' && wrapColumns ? 'wrap-columns' : ''}`}
-        style={{ ['--pw' as any]: `${previewWidth}px`, ['--ph' as any]: `${previewHeight}px` }}
+        style={{ ['--pw' as any]: `${previewWidth}px`, ['--ph' as any]: `${previewHeight}px`, ['--rows-per-column' as any]: rowsPerColumn }}
         aria-label="浏览器悬浮 Dock" onContextMenu={event => { event.preventDefault(); openMenu(); }}>
         {hovered && previewMode === 'off' && <div ref={tooltipRef} className="dock-tooltip" role="tooltip">
             <strong>{hovered.email || hovered.name}</strong>
@@ -407,7 +414,9 @@ export default function BrowserSwitcher() {
                 <div className="dock-panel-heading"><strong>{dockGroup ? `「${dockGroup}」窗口管理` : 'Hedra 窗口管理'}</strong><span>{windows.length} 个窗口 · {completedRows.length} 已完成 · {selectedRows.length} 已选</span></div>
                 <div className="dock-orientation" role="group" aria-label="悬浮栏方向"><button aria-pressed={orientation === 'horizontal'} onClick={() => setOrientation('horizontal')}>横向显示</button><button aria-pressed={orientation === 'vertical'} onClick={() => setOrientation('vertical')}>竖向显示</button></div>
                 <label className="dock-setting-check"><input type="checkbox" checked={wrapColumns} onChange={async e => { const enabled = e.target.checked; setWrapColumns(enabled); await api.setWrapColumns(enabled).catch(error => setError(error.message)); }} />竖向放不下时自动向右换列</label>
-                <div className="switcher-batch"><label><input type="checkbox" aria-label="全选浏览器窗口" checked={windows.length > 0 && selectedRows.length === windows.length} onChange={e => setChecked(e.target.checked ? Object.fromEntries(windows.map(row => [row.id, true])) : {})} />全选</label><button disabled={!selectedRows.length || busy} onClick={() => setClosing(selectedRows)}>关闭所选 {selectedRows.length || ''}</button><button disabled={!completedRows.length || busy} onClick={() => setClosing(completedRows)}>关闭已完成</button><button disabled={!selectedRows.length} onClick={() => setChecked({})}>清空选择</button><button disabled={!completedRows.length} onClick={() => setMarks({})}>清空标记</button><button disabled={!selectedRows.length || busy} onClick={() => openMenu()}>快速分组</button></div>
+                {wrapColumns && <label className="dock-setting-check">每列最多 <input aria-label="每列最多窗口数" type="number" min={1} max={30} value={rowsPerColumn} style={{ width: 48, margin: '0 5px' }} onChange={e => { const n = Math.max(1, Math.min(30, Number(e.target.value) || 1)); setRowsPerColumn(n); void api.setMiniDisplay({ rowsPerColumn: n }).catch(error => setError(error.message)); }} /> 个；最多显示 3 列，其余横向滚动</label>}
+                <label className="dock-setting-check"><input type="checkbox" checked={showFirefoxContainers} onChange={async e => { const enabled = e.target.checked; setShowFirefoxContainers(enabled); try { await api.setMiniDisplay({ showFirefoxContainers: enabled }); lastSeenRows.current.clear(); order.current = []; setWindows([]); setChecked({}); setMarks({}); } catch (error) { setError(error.message); } }} />分开展示 Firefox 多容器</label>
+                <div className="switcher-batch"><label><input type="checkbox" aria-label="全选浏览器窗口" checked={selectableRows.length > 0 && selectedRows.length === selectableRows.length} onChange={e => setChecked(e.target.checked ? Object.fromEntries(selectableRows.map(row => [row.id, true])) : {})} />全选</label><button disabled={!selectedRows.length || busy} onClick={() => setClosing(selectedRows)}>关闭所选 {selectedRows.length || ''}</button><button disabled={!completedRows.length || busy} onClick={() => setClosing(completedRows)}>关闭已完成</button><button disabled={!selectedRows.length} onClick={() => setChecked({})}>清空选择</button><button disabled={!completedRows.length} onClick={() => setMarks({})}>清空标记</button><button disabled={!selectedRows.length || busy} onClick={() => openMenu()}>快速分组</button></div>
                 <div className="dock-section" aria-label="浏览器画面设置">
                     <div className="dock-section-title"><strong>浏览器画面</strong><label><input type="checkbox" checked={preview.enabled} onChange={e => updatePreview({ enabled: e.target.checked })} />显示画面</label></div>
                     {preview.enabled && <>
@@ -459,15 +468,15 @@ export default function BrowserSwitcher() {
                 window.addEventListener('mousemove', onMove, true);
                 window.addEventListener('mouseup', onUp, true);
             }}>⠿</div>
-            <div className="switcher-windows" onScroll={() => kickRef.current()} onWheel={event => { if (orientation === 'horizontal' && Math.abs(event.deltaY) > Math.abs(event.deltaX)) event.currentTarget.scrollLeft += event.deltaY; }}>
+            <div className="switcher-windows" onScroll={() => kickRef.current()} onWheel={event => { if ((orientation === 'horizontal' || wrapColumns) && Math.abs(event.deltaY) > Math.abs(event.deltaX)) event.currentTarget.scrollLeft += event.deltaY; }}>
                 {!windows.length && !error && <div className="dock-empty">{orientation === 'vertical' ? '从 Hedra 打开浏览器' : '请从 Hedra 打开浏览器'}</div>}
-                {windows.map((row, index) => <div key={row.id} data-id={row.id} className={`switcher-row ${selected === row.id ? 'selected' : previous === row.id ? 'previous' : ''} ${marks[row.id] ? 'done' : ''} ${checked[row.id] ? 'checked' : ''} ${row.taskStatus === 'waiting_for_action' ? 'needs-action' : ''}`} onMouseEnter={event => { setPointer({ x: event.clientX, y: event.clientY }); setHovered(row); }} onMouseMove={event => setPointer({ x: event.clientX, y: event.clientY })} onMouseLeave={() => { setHovered(null); setPointer(null); if (skipMenuRowId === row.id) setSkipMenuRowId(null); if (skipConfirm?.rowId === row.id) setSkipConfirm(null); }} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); openMenu(row); }}>
-                    {hasSelection && <input className="switcher-select" type="checkbox" aria-label={`选择 ${row.name} 窗口 ${index + 1}`} checked={Boolean(checked[row.id])} onChange={event => setChecked(current => ({ ...current, [row.id]: event.target.checked }))} />}
-                    <button className="switcher-window" aria-disabled={busy} aria-pressed={selected === row.id} aria-label={`切换到 ${row.name} 窗口 ${index + 1}：${row.title}`} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); openMenu(row); }} onFocus={() => setHovered(row)} onBlur={() => setHovered(null)} onClick={event => {
-                        if (event.metaKey || event.ctrlKey || event.shiftKey) { setChecked(current => ({ ...current, [row.id]: !current[row.id] })); }
+                {windows.map((row, index) => <div key={row.id} data-id={row.id} className={`switcher-row ${selected === row.id ? 'selected' : previous === row.id ? 'previous' : ''} ${marks[row.id] ? 'done' : ''} ${checked[row.id] ? 'checked' : ''} ${row.taskStatus === 'waiting_for_action' ? 'needs-action' : ''}`} onMouseEnter={event => { setPointer({ x: event.clientX, y: event.clientY }); setHovered(row); }} onMouseMove={event => setPointer({ x: event.clientX, y: event.clientY })} onMouseLeave={() => { setHovered(null); setPointer(null); if (skipMenuRowId === row.id) setSkipMenuRowId(null); if (skipConfirm?.rowId === row.id) setSkipConfirm(null); }} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); openMenu(row.ffGrouped ? undefined : row); }}>
+                    {hasSelection && !row.ffGrouped && <input className="switcher-select" type="checkbox" aria-label={`选择 ${row.name} 窗口 ${index + 1}`} checked={Boolean(checked[row.id])} onChange={event => setChecked(current => ({ ...current, [row.id]: event.target.checked }))} />}
+                    <button className="switcher-window" aria-disabled={busy} aria-pressed={selected === row.id} aria-label={`切换到 ${row.name} 窗口 ${index + 1}：${row.title}`} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); openMenu(row.ffGrouped ? undefined : row); }} onFocus={() => setHovered(row)} onBlur={() => setHovered(null)} onClick={event => {
+                        if (!row.ffGrouped && (event.metaKey || event.ctrlKey || event.shiftKey)) { setChecked(current => ({ ...current, [row.id]: !current[row.id] })); }
                         else activate(row);
                     }}>
-                        <span className="switcher-icon">{row.icon ? <img src={row.icon} alt="" /> : <span className="dock-fallback-icon">🌐</span>}<b>{index + 1}</b></span>
+                        <span className="switcher-icon">{row.icon ? <img src={row.icon} alt="" /> : <span className="dock-fallback-icon">{row.ffGrouped ? '🦊' : '🌐'}</span>}<b>{row.ffGrouped ? `${row.ffContainerCount}个` : index + 1}</b></span>
                     </button>
                     {showCopyButtons && row.email && <div className="switcher-copy-actions">{([['email', '账号'], ['password', '密码'], ['totp', '验证码']] as const).map(([field, label]) => <button key={field} title={`复制${label}`} aria-label={`复制 ${row.email || row.name} 的${label}`} onClick={async event => {
                         event.stopPropagation();
@@ -478,10 +487,10 @@ export default function BrowserSwitcher() {
                         } catch (error) { setError(error.message); }
                     }}>{copied === `${row.id}:${field}` ? '已复制' : label}</button>)}</div>}
                     {previewMode === 'inline' && <div className="switcher-preview" role="button" tabIndex={-1} title={`单击切换到浏览器，双击在大预览中操作（右键可跳过/管理）\n${row.title || ''}`}
-                        onClick={event => { if (event.metaKey || event.ctrlKey || event.shiftKey) setChecked(current => ({ ...current, [row.id]: !current[row.id] })); else if (event.detail === 1) activate(row); }}
-                        onDoubleClick={() => openViewer(row)}>
+                        onClick={event => { if (!row.ffGrouped && (event.metaKey || event.ctrlKey || event.shiftKey)) setChecked(current => ({ ...current, [row.id]: !current[row.id] })); else if (event.detail === 1) activate(row); }}
+                        onDoubleClick={() => { if (!row.ffGrouped) openViewer(row); }}>
                         {renderPreviewBody(row)}
-                        <div className="preview-top-right-bar" onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}>
+                        {!row.ffGrouped && <div className="preview-top-right-bar" onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}>
                             <div className={`preview-quick-actions ${skipMenuRowId === row.id ? 'expanded' : ''}`}>
                                 {skipMenuRowId !== row.id ? (
                                     <button
@@ -552,10 +561,10 @@ export default function BrowserSwitcher() {
                                     </>
                                 )}
                             </div>
-                        </div>
+                        </div>}
                     </div>}
-                    <button className="switcher-mark" aria-label={`${marks[row.id] ? '取消完成' : '标记完成'}：${row.name} 窗口 ${index + 1}`} aria-pressed={Boolean(marks[row.id])} title={marks[row.id] ? '取消完成标记' : '标记完成'} onClick={() => setMarks(current => ({ ...current, [row.id]: !current[row.id] }))}>{marks[row.id] ? '✓' : '○'}</button>
-                    {hasSelection && <button className="switcher-close-one" title="关闭这个浏览器窗口" aria-label={`关闭 ${row.name} 窗口 ${index + 1}`} disabled={busy} onClick={() => setClosing([row])}>×</button>}
+                    {!row.ffGrouped && <button className="switcher-mark" aria-label={`${marks[row.id] ? '取消完成' : '标记完成'}：${row.name} 窗口 ${index + 1}`} aria-pressed={Boolean(marks[row.id])} title={marks[row.id] ? '取消完成标记' : '标记完成'} onClick={() => setMarks(current => ({ ...current, [row.id]: !current[row.id] }))}>{marks[row.id] ? '✓' : '○'}</button>}
+                    {hasSelection && !row.ffGrouped && <button className="switcher-close-one" title="关闭这个浏览器窗口" aria-label={`关闭 ${row.name} 窗口 ${index + 1}`} disabled={busy} onClick={() => setClosing([row])}>×</button>}
                     <span className="dock-active-dot" />
                 </div>)}
             </div>

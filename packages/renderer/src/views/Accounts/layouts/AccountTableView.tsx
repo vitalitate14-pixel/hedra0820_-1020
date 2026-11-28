@@ -16,7 +16,9 @@ import type { FirefoxAccountBinding } from '@mainTypes';
 import type { FbBanCheckRecord } from '@main/modules/FbBanEmailChecker';
 import type { MuseWorkerCard } from '@main/musePool/types';
 import type { MuseCloudLinkRecord } from '@main/modules/MuseCloudLinkStore';
+import type { FlowPoolAccountSnapshot, FlowPoolState } from '@main/flowPool/types';
 import { formatQuotaDisplay } from '@renderer/utils/museQuota';
+import { buildFlowAccountDisplayMap, extractFlowAccountSnapshot, type FlowAccountDisplayInfo } from '@renderer/utils/flowPoolAccountDisplay';
 
 const MIN_TABLE_PAGE_SIZE = 1;
 // 表格使用虚拟滚动，只渲染可见行，每页条数不再实际限制
@@ -42,12 +44,16 @@ type ColumnVisibility = {
     runStatus: boolean; openStatus: boolean; lastRunTime: boolean;
     openButton: boolean; closeButton: boolean; menu: boolean;
     badges: boolean; actions: boolean; ext: boolean; fbBanStatus: boolean; gmailLoginStatus: boolean; employeeNumber: boolean; firefoxInstance: boolean; museSync: boolean; museQuota: boolean; museCloudLink: boolean; googleMuseLink: boolean;
+    flowPoints: boolean; flowResetTime: boolean; flowLastUsed: boolean;
 };
 
 const COL_LABELS: Record<string, string> = {
     actions: '操作',
     lastRunTime: '最新打开时间',
     email: '邮箱',
+    flowPoints: 'Flow 积分',
+    flowResetTime: 'Flow 每日更新点数时间',
+    flowLastUsed: 'Flow 最近使用(轮换池)',
     firefoxInstance: '火狐实例',
     museSync: 'Muse 同步登录',
     museQuota: 'Muse 额度',
@@ -69,6 +75,9 @@ const COL_WIDTHS = {
     actions: 192,
     lastRunTime: 168,
     email: 210,
+    flowPoints: 140,
+    flowResetTime: 196,
+    flowLastUsed: 206,
     firefoxInstance: 190,
     museSync: 158,
     museQuota: 162,
@@ -86,7 +95,7 @@ const COL_WIDTHS = {
 } as const;
 
 const isColumnVisible = (vis: ColumnVisibility, key: string): boolean =>
-    (key === 'museQuota' || key === 'museCloudLink' || key === 'googleMuseLink' || key === 'fbBanStatus' || key === 'gmailLoginStatus')
+    (key === 'flowPoints' || key === 'flowResetTime' || key === 'flowLastUsed' || key === 'museQuota' || key === 'museCloudLink' || key === 'googleMuseLink' || key === 'fbBanStatus' || key === 'gmailLoginStatus')
         ? vis[key] !== false
         : !!vis[key as keyof ColumnVisibility];
 
@@ -95,6 +104,9 @@ type FilterColKey =
     | 'actions'
     | 'lastRunTime'
     | 'email'
+    | 'flowPoints'
+    | 'flowResetTime'
+    | 'flowLastUsed'
     | 'firefoxInstance'
     | 'museSync'
     | 'museQuota'
@@ -112,7 +124,8 @@ type FilterColKey =
     | 'groupTags';
 
 const ALL_FILTER_COL_KEYS: FilterColKey[] = [
-    'actions', 'lastRunTime', 'email', 'firefoxInstance', 'museSync', 'museQuota',
+    'actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed',
+    'firefoxInstance', 'museSync', 'museQuota',
     'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext',
     'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags',
 ];
@@ -888,13 +901,14 @@ const TableRow = ({
     extensions, extensionsCollapsed, extensionLoading, historyCount, historyLastVisit, historyLoading, onShowHistory, loginStatus,
     presetsMap, onEditBadges,
     badgeEditId, setBadgeEditId, badgePresets, handleToggleBadge, handleAddThumbnails, handleRemoveThumbnail, addBadgePreset, setBadgeManagerOpen,
-    columnOrder, IPC, firefoxBinding, firefoxStatusBinding, firefoxInstanceNames, tagOrderMode, customTagOrder, fbCheckRecord, employeeNumber, museQuota, cloudLink, visibleTagFilter,
+    columnOrder, IPC, firefoxBinding, firefoxStatusBinding, firefoxInstanceNames, tagOrderMode, customTagOrder, fbCheckRecord, employeeNumber, museQuota, cloudLink, flowInfo, visibleTagFilter,
 }: {
     rec: any; meta: any; isSelected: boolean; isOpen: boolean; isChromeOpen: boolean; isFirefoxOpen: boolean;
     fbCheckRecord?: FbBanCheckRecord;
     employeeNumber?: string;
     museQuota?: MuseWorkerCard['quota'];
     cloudLink?: MuseCloudLinkRecord;
+    flowInfo?: FlowAccountDisplayInfo;
     visibleTagFilter?: Set<string>;
     tagOrderMode: TagOrderMode; customTagOrder: string[];
     onToggle: (id: number, checked: boolean) => void;
@@ -982,6 +996,8 @@ const TableRow = ({
         onNoteEditingChange(false);
     }, [meta?.note, onNoteEditingChange]);
 
+    const actionsVisible = isColumnVisible(colVis, 'actions');
+
     return (
         <div className={`nv-row ${isSelected ? 'nv-row--sel' : ''} ${isOpen ? 'nv-row--open' : ''}`}
             style={{ minWidth: tableMinWidth, height: 'var(--row-height-compact)' }}
@@ -989,58 +1005,57 @@ const TableRow = ({
                 onToggle(rec.id, !isSelected);
                 IPC?.send('toggleNoteWidget', { email: rec.email, systemDir: rec.directory, onlySwitchIfOpen: true });
             }}>
-            <div className="nv-col nv-col--check" onClick={e => e.stopPropagation()}>
+            <div className={`nv-col nv-col--check nv-col--sticky-left ${!actionsVisible ? 'nv-col--sticky-edge' : ''}`} onClick={e => e.stopPropagation()}>
                 <Checkbox checked={isSelected} onChange={e => onToggle(rec.id, e.target.checked)} />
             </div>
+            {actionsVisible && (
+                <div key="actions" className="nv-col nv-col--actions nv-col--sticky-left nv-col--sticky-edge" onClick={e => e.stopPropagation()}>
+                    <Tooltip title={isOpen ? '浏览器已打开' : '浏览器未打开'}>
+                        <span className={`nv-open-dot ${isOpen ? 'nv-open-dot--on' : ''}`} />
+                    </Tooltip>
+                    <Tooltip title={isChromeOpen ? '谷歌浏览器已打开（点击置顶/打开）' : '打开谷歌浏览器'}>
+                        <Button type="text" size="small" className="nv-action-btn"
+                            icon={isChromeOpen ? <ChromeColorIcon size={16} /> : <Icon icon="mdi:google-chrome" width={16} />}
+                            onClick={() => onOpenBrowser([rec.id])} />
+                    </Tooltip>
+                    <Tooltip
+                        title={
+                            firefoxStatusBinding
+                                ? `${isFirefoxOpen ? '火狐容器已打开' : '打开火狐对应容器'}：${firefoxInstanceNames?.[firefoxStatusBinding.ffInstanceId] || firefoxStatusBinding.ffInstanceId} / ${firefoxStatusBinding.containerName}（无论火狐是否已开启均可直接启动）`
+                                : '尚未绑定火狐容器（可先在「🦊 火狐容器」中分配）'
+                        }
+                    >
+                        <Button
+                            type="text"
+                            size="small"
+                            className="nv-action-btn"
+                            disabled={!firefoxStatusBinding}
+                            style={{ opacity: firefoxStatusBinding ? 1 : 0.35 }}
+                            icon={isFirefoxOpen ? <FirefoxColorIcon size={16} /> : <Icon icon="mdi:firefox" width={16} />}
+                            onClick={() => onOpenBrowser([rec.id], 'firefox')}
+                        />
+                    </Tooltip>
+                    <Tooltip title="关闭浏览器">
+                        <Button type="text" size="small" danger className="nv-action-btn"
+                            icon={<Icon icon="mdi:close-circle-outline" width={16} />} onClick={() => onCloseBrowser([rec.id])} />
+                    </Tooltip>
+                    <Tooltip title="打开/关闭置顶备注">
+                        <Button type="text" size="small" className="nv-action-btn"
+                            icon={<Icon icon="mdi:note-text-outline" width={16} />}
+                            onClick={() => IPC?.send('toggleNoteWidget', { email: rec.email, systemDir: rec.directory })} />
+                    </Tooltip>
+                    <Dropdown menu={{ items: runOrder.map(type => ({ key: type, label: runConfig[type]?.tooltip || type, onClick: () => onRun(type, [Number(rec.id)]), disabled: !runFlag })) }} trigger={['click']}>
+                        <Tooltip title="运行任务">
+                            <Button type="text" size="small" className="nv-action-btn nv-action-btn--run"
+                                icon={<Icon icon="mdi:play-circle-outline" width={16} />} />
+                        </Tooltip>
+                    </Dropdown>
+                </div>
+            )}
             {columnOrder.map(colKey => {
-                if (!isColumnVisible(colVis, colKey)) return null;
+                if (colKey === 'actions' || !isColumnVisible(colVis, colKey)) return null;
 
                 switch (colKey) {
-                    case 'actions':
-                        return (
-                            <div key="actions" className="nv-col nv-col--actions" onClick={e => e.stopPropagation()}>
-                                <Tooltip title={isOpen ? '浏览器已打开' : '浏览器未打开'}>
-                                    <span className={`nv-open-dot ${isOpen ? 'nv-open-dot--on' : ''}`} />
-                                </Tooltip>
-                                <Tooltip title={isChromeOpen ? '谷歌浏览器已打开（点击置顶/打开）' : '打开谷歌浏览器'}>
-                                    <Button type="text" size="small" className="nv-action-btn"
-                                        icon={isChromeOpen ? <ChromeColorIcon size={16} /> : <Icon icon="mdi:google-chrome" width={16} />}
-                                        onClick={() => onOpenBrowser([rec.id])} />
-                                </Tooltip>
-                                <Tooltip
-                                    title={
-                                        firefoxStatusBinding
-                                            ? `${isFirefoxOpen ? '火狐容器已打开' : '打开火狐对应容器'}：${firefoxInstanceNames?.[firefoxStatusBinding.ffInstanceId] || firefoxStatusBinding.ffInstanceId} / ${firefoxStatusBinding.containerName}（无论火狐是否已开启均可直接启动）`
-                                            : '尚未绑定火狐容器（可先在「🦊 火狐容器」中分配）'
-                                    }
-                                >
-                                    <Button
-                                        type="text"
-                                        size="small"
-                                        className="nv-action-btn"
-                                        disabled={!firefoxStatusBinding}
-                                        style={{ opacity: firefoxStatusBinding ? 1 : 0.35 }}
-                                        icon={isFirefoxOpen ? <FirefoxColorIcon size={16} /> : <Icon icon="mdi:firefox" width={16} />}
-                                        onClick={() => onOpenBrowser([rec.id], 'firefox')}
-                                    />
-                                </Tooltip>
-                                <Tooltip title="打开/关闭置顶备注">
-                                    <Button type="text" size="small" className="nv-action-btn"
-                                        icon={<Icon icon="mdi:note-text-outline" width={16} />}
-                                        onClick={() => IPC?.send('toggleNoteWidget', { email: rec.email, systemDir: rec.directory })} />
-                                </Tooltip>
-                                <Tooltip title="关闭浏览器">
-                                    <Button type="text" size="small" danger className="nv-action-btn"
-                                        icon={<Icon icon="mdi:close-circle-outline" width={16} />} onClick={() => onCloseBrowser([rec.id])} />
-                                </Tooltip>
-                                <Dropdown menu={{ items: runOrder.map(type => ({ key: type, label: runConfig[type]?.tooltip || type, onClick: () => onRun(type, [Number(rec.id)]), disabled: !runFlag })) }} trigger={['click']}>
-                                    <Tooltip title="运行任务">
-                                        <Button type="text" size="small" className="nv-action-btn nv-action-btn--run"
-                                            icon={<Icon icon="mdi:play-circle-outline" width={16} />} />
-                                    </Tooltip>
-                                </Dropdown>
-                            </div>
-                        );
                     case 'lastRunTime':
                         return (
                             <div key="lastRunTime" className="nv-col nv-col--time">
@@ -1102,6 +1117,52 @@ const TableRow = ({
                                 </Tooltip>
                             </div>
                         );
+                    }
+                    case 'flowPoints': {
+                        const v = flowInfo?.points;
+                        const content =
+                            v == null ? (
+                                <span style={{ color: '#94a3b8' }}>-</span>
+                            ) : flowInfo?.refreshedSinceUse && v < 50 ? (
+                                <Tooltip title={flowInfo.pointsTip}>
+                                    <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新 (原{v})</Tag>
+                                </Tooltip>
+                            ) : v > 50 ? (
+                                <Tooltip title={flowInfo?.pointsTip}>
+                                    <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>💎 {v}</Tag>
+                                </Tooltip>
+                            ) : (
+                                <span>{v}</span>
+                            );
+                        return <div key="flowPoints" className="nv-col" style={{ width: COL_WIDTHS.flowPoints, flex: `0 0 ${COL_WIDTHS.flowPoints}px` }}>{content}</div>;
+                    }
+                    case 'flowResetTime': {
+                        const rt = flowInfo?.resetTime || '';
+                        const content = !rt ? (
+                            <Tooltip title="下次运行该账号读积分时会自动记录每日重置时间（24h制）">
+                                <span style={{ color: '#94a3b8' }}>-</span>
+                            </Tooltip>
+                        ) : (
+                            <Tooltip title={flowInfo?.resetTimeTip}>
+                                {flowInfo?.refreshedSinceUse
+                                    ? <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 {rt} · 已刷新</Tag>
+                                    : <Tag color="green" style={{ margin: 0 }}>{rt}</Tag>}
+                            </Tooltip>
+                        );
+                        return <div key="flowResetTime" className="nv-col" style={{ width: COL_WIDTHS.flowResetTime, flex: `0 0 ${COL_WIDTHS.flowResetTime}px` }}>{content}</div>;
+                    }
+                    case 'flowLastUsed': {
+                        const poolTs = flowInfo?.poolTs || 0;
+                        const content = !poolTs ? (
+                            <span style={{ color: '#94a3b8', fontSize: 12 }}>从未用过</span>
+                        ) : (
+                            <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{flowInfo?.lastUsedTip}</div>}>
+                                {flowInfo?.isToday
+                                    ? <Tag color="orange" style={{ margin: 0 }}>{flowInfo.relText} · 今天{flowInfo.hm}{flowInfo.dayGenerated ? ` (${flowInfo.dayGenerated}条)` : ''}</Tag>
+                                    : <span style={{ color: '#64748b', fontSize: 12, whiteSpace: 'nowrap' }}>{flowInfo?.relText} · {flowInfo?.monthDay} {flowInfo?.hm}</span>}
+                            </Tooltip>
+                        );
+                        return <div key="flowLastUsed" className="nv-col" style={{ width: COL_WIDTHS.flowLastUsed, flex: `0 0 ${COL_WIDTHS.flowLastUsed}px` }}>{content}</div>;
                     }
                     case 'firefoxInstance':
                         return <div key="firefoxInstance" className="nv-col" style={{ width: COL_WIDTHS.firefoxInstance, flex: `0 0 ${COL_WIDTHS.firefoxInstance}px` }}><Tooltip title={firefoxStatusBinding ? `${firefoxStatusBinding.ffInstanceId} / ${firefoxStatusBinding.containerName}` : '尚未分配到火狐实例'}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{firefoxStatusBinding ? `🦊 ${firefoxInstanceNames?.[firefoxStatusBinding.ffInstanceId] || firefoxStatusBinding.ffInstanceId} (${firefoxStatusBinding.ffInstanceId})` : '未分配'}</span></Tooltip></div>;
@@ -1371,6 +1432,61 @@ export default function AccountTableView({
     const rememberedAccountIds = useMemo(() => new Set(employees.filter(w => w.accountId).map(w => Number(w.accountId))), [employees]);
     const [fbHistory, setFbHistory] = useState<FbBanCheckRecord[]>([]);
     const [cloudLinkMap, setCloudLinkMap] = useState<Record<string, MuseCloudLinkRecord>>({});
+    const [flowSnapshot, setFlowSnapshot] = useState<FlowPoolAccountSnapshot | null>(null);
+    const [flowNowTick, setFlowNowTick] = useState(0);
+    useEffect(() => {
+        let active = true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let pendingState: FlowPoolState | null = null;
+        const refresh = async () => {
+            try {
+                const snap = await IPC?.send('flowPoolGetAccountSnapshot');
+                if (active && snap) {
+                    setFlowSnapshot(extractFlowAccountSnapshot(snap));
+                    return;
+                }
+            } catch {
+                // 兼容尚未重启主进程的场景，回退到 flowPoolGetState
+            }
+            try {
+                const full = await IPC?.send('flowPoolGetState');
+                if (active && full) setFlowSnapshot(extractFlowAccountSnapshot(full));
+            } catch { }
+        };
+        void refresh();
+        const unsubscribe = IPC?.on('flowPoolStateChange', (st: FlowPoolState) => {
+            pendingState = st;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+                if (active && pendingState) {
+                    setFlowSnapshot(extractFlowAccountSnapshot(pendingState));
+                }
+            }, 400);
+        });
+        const iv = setInterval(() => {
+            if (active) setFlowNowTick((t) => t + 1);
+        }, 60_000);
+        return () => {
+            active = false;
+            if (timer) clearTimeout(timer);
+            clearInterval(iv);
+            unsubscribe?.();
+        };
+    }, [IPC]);
+    const accountOpenedAtById = useMemo(() => {
+        const map = new Map<number, number>();
+        for (const r of allData) {
+            const id = Number(r?.id);
+            if (!Number.isFinite(id)) continue;
+            const opened = Math.max(Number(r?.lastOpenedTimestamp || 0), Number(historyMap?.[r?.email]?.lastVisit || 0));
+            if (opened > 0) map.set(id, opened);
+        }
+        return map;
+    }, [allData, historyMap]);
+    const flowDisplayByAccount = useMemo(() => {
+        void flowNowTick;
+        return buildFlowAccountDisplayMap(flowSnapshot, accountOpenedAtById, Date.now());
+    }, [flowSnapshot, accountOpenedAtById, flowNowTick]);
     useEffect(() => {
         let active = true;
         const refresh = () => {
@@ -1433,7 +1549,7 @@ export default function AccountTableView({
         return Array.from(names).sort(tagNameCollator.compare).map(value => ({ value, label: value }));
     }, [metaMap, tagOrder.custom]);
     const [columnOrder, setColumnOrder] = useState<string[]>(() => {
-        const defaultCols = ['actions', 'lastRunTime', 'email', 'firefoxInstance', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
+        const defaultCols = ['actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed', 'firefoxInstance', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
         try {
             const saved = localStorage.getItem('__COLUMN_ORDER__');
             if (saved) {
@@ -1450,7 +1566,10 @@ export default function AccountTableView({
                 const merged = Array.from(new Set(expanded)).filter((c: string) => defaultCols.includes(c));
                 defaultCols.forEach(c => {
                     if (!merged.includes(c)) {
-                        if (c === 'firefoxInstance') merged.splice(merged.indexOf('email') + 1, 0, c);
+                        if (c === 'flowPoints') merged.splice(merged.indexOf('email') + 1, 0, c);
+                        else if (c === 'flowResetTime') merged.splice(merged.indexOf('flowPoints') + 1, 0, c);
+                        else if (c === 'flowLastUsed') merged.splice(merged.indexOf('flowResetTime') + 1, 0, c);
+                        else if (c === 'firefoxInstance') merged.splice(merged.indexOf('flowLastUsed') + 1, 0, c);
                         else if (c === 'museSync') merged.splice(merged.indexOf('firefoxInstance') + 1, 0, c);
                         else if (c === 'museQuota') merged.splice(merged.indexOf('museSync') + 1, 0, c);
                         else if (c === 'museCloudLink') merged.splice(merged.indexOf('museQuota') + 1, 0, c);
@@ -1460,15 +1579,16 @@ export default function AccountTableView({
                         else merged.push(c);
                     }
                 });
-                return merged;
+                return ['actions', ...merged.filter((c: string) => c !== 'actions')];
             }
         } catch (e) {}
         return defaultCols;
     });
     useEffect(() => {
         const hasLegacy = columnOrder.includes('fbCheckResult');
-        const missing = ['museQuota', 'museCloudLink', 'googleMuseLink', 'fbBanStatus', 'gmailLoginStatus'].filter((c) => !columnOrder.includes(c));
-        if (hasLegacy || missing.length > 0) {
+        const missing = ['flowPoints', 'flowResetTime', 'flowLastUsed', 'museQuota', 'museCloudLink', 'googleMuseLink', 'fbBanStatus', 'gmailLoginStatus'].filter((c) => !columnOrder.includes(c));
+        const actionsNotFirst = columnOrder[0] !== 'actions';
+        if (hasLegacy || missing.length > 0 || actionsNotFirst) {
             setColumnOrder((prev) => {
                 const expanded: string[] = [];
                 for (const c of prev) {
@@ -1476,6 +1596,18 @@ export default function AccountTableView({
                     else expanded.push(c);
                 }
                 const next = Array.from(new Set(expanded));
+                if (!next.includes('flowPoints')) {
+                    const idx = next.indexOf('email');
+                    next.splice(idx >= 0 ? idx + 1 : 0, 0, 'flowPoints');
+                }
+                if (!next.includes('flowResetTime')) {
+                    const idx = next.indexOf('flowPoints');
+                    next.splice(idx >= 0 ? idx + 1 : 0, 0, 'flowResetTime');
+                }
+                if (!next.includes('flowLastUsed')) {
+                    const idx = next.indexOf('flowResetTime');
+                    next.splice(idx >= 0 ? idx + 1 : 0, 0, 'flowLastUsed');
+                }
                 if (!next.includes('museQuota')) {
                     const idx = next.indexOf('museSync');
                     next.splice(idx >= 0 ? idx + 1 : 0, 0, 'museQuota');
@@ -1496,8 +1628,9 @@ export default function AccountTableView({
                     const idx = next.indexOf('fbBanStatus');
                     next.splice(idx >= 0 ? idx + 1 : next.length, 0, 'gmailLoginStatus');
                 }
-                try { localStorage.setItem('__COLUMN_ORDER__', JSON.stringify(next)); } catch {}
-                return next;
+                const normalized = ['actions', ...next.filter((c) => c !== 'actions')];
+                try { localStorage.setItem('__COLUMN_ORDER__', JSON.stringify(normalized)); } catch {}
+                return normalized;
             });
         }
     }, [columnOrder]);
@@ -1505,14 +1638,21 @@ export default function AccountTableView({
     const [draggingColKey, setDraggingColKey] = useState<string | null>(null);
     const [dragOverCol, setDragOverCol] = useState<{ key: string; side: 'before' | 'after' } | null>(null);
     const moveColumnByDrag = useCallback((sourceKey: string, targetKey: string, side: 'before' | 'after') => {
-        if (!sourceKey || !targetKey || sourceKey === targetKey) return;
+        if (!sourceKey || !targetKey || sourceKey === targetKey || sourceKey === 'actions') return;
         setColumnOrder((prev) => {
             const fromIdx = prev.indexOf(sourceKey);
             if (fromIdx < 0) return prev;
             const next = prev.filter((c) => c !== sourceKey);
-            const targetIdx = next.indexOf(targetKey);
-            if (targetIdx < 0) return prev;
-            next.splice(side === 'before' ? targetIdx : targetIdx + 1, 0, sourceKey);
+            const actionsIdx = next.indexOf('actions');
+            const minInsertIdx = actionsIdx >= 0 ? actionsIdx + 1 : 0;
+            if (targetKey === 'actions') {
+                next.splice(minInsertIdx, 0, sourceKey);
+            } else {
+                const targetIdx = next.indexOf(targetKey);
+                if (targetIdx < 0) return prev;
+                const insertIdx = Math.max(minInsertIdx, side === 'before' ? targetIdx : targetIdx + 1);
+                next.splice(insertIdx, 0, sourceKey);
+            }
             try { localStorage.setItem('__COLUMN_ORDER__', JSON.stringify(next)); } catch { }
             return next;
         });
@@ -1723,6 +1863,43 @@ export default function AccountTableView({
                         : '其他邮箱';
                 return { values: email ? [provider, email] : ['(空)'], searchText: `${provider} ${email}` };
             }
+            case 'flowPoints': {
+                const info = accountType === 'auto' ? flowDisplayByAccount.get(Number(rec.id)) : undefined;
+                const v = info?.points;
+                if (v == null) return { values: ['未记录'], searchText: '未记录 -' };
+                if (info?.refreshedSinceUse && v < 50) {
+                    return { values: ['已刷新', `原${v}分`], searchText: `已刷新 原${v} ${v} ${info.resetTime}` };
+                }
+                if (v > 50) {
+                    return { values: ['>50分', `${v}分`], searchText: `>50 ${v} ${v}分 💎` };
+                }
+                if (v === 50) {
+                    return { values: ['50分'], searchText: '50 50分' };
+                }
+                if (v > 0) {
+                    return { values: ['1~49分', `${v}分`], searchText: `1~49分 ${v} ${v}分` };
+                }
+                return { values: ['0分'], searchText: '0 0分 用完' };
+            }
+            case 'flowResetTime': {
+                const info = accountType === 'auto' ? flowDisplayByAccount.get(Number(rec.id)) : undefined;
+                const rt = info?.resetTime || '';
+                if (!rt) return { values: ['未记录'], searchText: '未记录 -' };
+                const statusLabel = info?.refreshedSinceUse ? '已刷新' : '待刷新';
+                return { values: [statusLabel, rt], searchText: `${rt} ${statusLabel}` };
+            }
+            case 'flowLastUsed': {
+                const info = accountType === 'auto' ? flowDisplayByAccount.get(Number(rec.id)) : undefined;
+                if (!info?.poolTs) return { values: ['从未用过'], searchText: '从未用过' };
+                if (info.isToday) {
+                    const vals = info.dayGenerated > 0 ? ['今天用过', `今日${info.dayGenerated}条`] : ['今天用过'];
+                    return { values: vals, searchText: `今天用过 今天${info.hm} ${info.relText} ${info.dateYmd} ${info.dayGenerated ? `${info.dayGenerated}条` : ''}` };
+                }
+                return {
+                    values: ['非今天用过', info.dateYmd],
+                    searchText: `非今天用过 ${info.dateYmd} ${info.monthDay} ${info.hm} ${info.relText}`,
+                };
+            }
             case 'firefoxInstance': {
                 const b = firefoxStatusBindings?.[String(rec.id)];
                 const label = b
@@ -1818,7 +1995,7 @@ export default function AccountTableView({
         }
     }, [
         openMap, historyMap, firefoxStatusBindings, firefoxInstanceNames, accountType,
-        quotaByAccount, cloudLinkMap, employeesLoaded, rememberedAccountIds, employeeByAccount,
+        quotaByAccount, cloudLinkMap, flowDisplayByAccount, employeesLoaded, rememberedAccountIds, employeeByAccount,
         latestFbResults, getRowExts, metaMap, badgePresetsMap, getRowTags,
     ]);
 
@@ -1830,6 +2007,12 @@ export default function AccountTableView({
                 return Math.max(historyMap?.[rec.email]?.lastVisit || 0, rec.lastOpenedTimestamp || 0);
             case 'email':
                 return String(rec.email || '').toLowerCase();
+            case 'flowPoints':
+                return accountType === 'auto' ? (flowDisplayByAccount.get(Number(rec.id))?.pointsSortValue ?? -1) : -1;
+            case 'flowResetTime':
+                return accountType === 'auto' ? (flowDisplayByAccount.get(Number(rec.id))?.resetTimeSortValue ?? '99:99') : '99:99';
+            case 'flowLastUsed':
+                return accountType === 'auto' ? (flowDisplayByAccount.get(Number(rec.id))?.lastUsedSortValue ?? 0) : 0;
             case 'firefoxInstance': {
                 const b = firefoxStatusBindings?.[String(rec.id)];
                 return b ? `${firefoxInstanceNames?.[b.ffInstanceId] || b.ffInstanceId} (${b.ffInstanceId})` : '';
@@ -1881,7 +2064,7 @@ export default function AccountTableView({
         }
     }, [
         openMap, historyMap, firefoxStatusBindings, firefoxInstanceNames, accountType,
-        quotaByAccount, cloudLinkMap, employeeByAccount, latestFbResults, getRowExts,
+        quotaByAccount, cloudLinkMap, flowDisplayByAccount, employeeByAccount, latestFbResults, getRowExts,
         metaMap, badgePresetsMap,
     ]);
 
@@ -2074,6 +2257,11 @@ export default function AccountTableView({
         totalHeight: virtualTableHeight,
         offsetY: virtualTableOffsetY,
     } = useVirtualScroll(pagedData.length, rowHeight, 8);
+    const handleTableScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+        onTableScroll();
+        e.currentTarget.classList.toggle('nv-table-main--scrolled-x', e.currentTarget.scrollLeft > 0);
+    }, [onTableScroll]);
+    const actionsColumnVisible = isColumnVisible(columnVisibility, 'actions');
     const visiblePagedData = useMemo(
         () => pagedData.slice(visibleStartIndex, visibleEndIndex + 1),
         [pagedData, visibleStartIndex, visibleEndIndex],
@@ -2108,6 +2296,9 @@ export default function AccountTableView({
         if (isColumnVisible(columnVisibility, 'gmailLoginStatus')) w += COL_WIDTHS.gmailLoginStatus;
         if (isColumnVisible(columnVisibility, 'employeeNumber')) w += COL_WIDTHS.employeeNumber;
         if (isColumnVisible(columnVisibility, 'email')) w += COL_WIDTHS.email;
+        if (isColumnVisible(columnVisibility, 'flowPoints')) w += COL_WIDTHS.flowPoints;
+        if (isColumnVisible(columnVisibility, 'flowResetTime')) w += COL_WIDTHS.flowResetTime;
+        if (isColumnVisible(columnVisibility, 'flowLastUsed')) w += COL_WIDTHS.flowLastUsed;
         if (isColumnVisible(columnVisibility, 'firefoxInstance')) w += COL_WIDTHS.firefoxInstance;
         if (isColumnVisible(columnVisibility, 'museSync')) w += COL_WIDTHS.museSync;
         if (isColumnVisible(columnVisibility, 'museQuota')) w += COL_WIDTHS.museQuota;
@@ -2445,6 +2636,7 @@ export default function AccountTableView({
                                         if (!label) return null;
                                         const visible = isColumnVisible(columnVisibility, k);
                                         const filterActive = isColFilterActive(getColFilter(colFilters, k as FilterColKey));
+                                        const isPinnedCol = k === 'actions';
                                         const isDragging = draggingColKey === k;
                                         const isDropTarget = dragOverCol?.key === k && draggingColKey !== k;
                                         const dropShadow = isDropTarget
@@ -2456,11 +2648,15 @@ export default function AccountTableView({
                                             <Tooltip
                                                 key={k}
                                                 open={draggingColKey ? false : undefined}
-                                                title={`${visible ? '点击隐藏' : '点击显示'}「${label}」列 · 拖拽可调整列顺序${filterActive ? '（该列有生效中的筛选）' : ''}`}
+                                                title={`${visible ? '点击隐藏' : '点击显示'}「${label}」列${isPinnedCol ? ' · 固定在左侧' : ' · 拖拽可调整列顺序'}${filterActive ? '（该列有生效中的筛选）' : ''}`}
                                             >
                                                 <button
-                                                    draggable
+                                                    draggable={!isPinnedCol}
                                                     onDragStart={(e) => {
+                                                        if (isPinnedCol) {
+                                                            e.preventDefault();
+                                                            return;
+                                                        }
                                                         setDraggingColKey(k);
                                                         e.dataTransfer.effectAllowed = 'move';
                                                         try { e.dataTransfer.setData('text/plain', k); } catch { }
@@ -2469,8 +2665,9 @@ export default function AccountTableView({
                                                         e.preventDefault();
                                                         e.dataTransfer.dropEffect = 'move';
                                                         const rect = e.currentTarget.getBoundingClientRect();
-                                                        const side: 'before' | 'after' =
-                                                            e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                                                        const side: 'before' | 'after' = isPinnedCol
+                                                            ? 'after'
+                                                            : (e.clientX < rect.left + rect.width / 2 ? 'before' : 'after');
                                                         setDragOverCol((prev) =>
                                                             prev && prev.key === k && prev.side === side ? prev : { key: k, side },
                                                         );
@@ -2484,8 +2681,9 @@ export default function AccountTableView({
                                                         e.preventDefault();
                                                         const sourceKey = draggingColKey || e.dataTransfer.getData('text/plain');
                                                         const rect = e.currentTarget.getBoundingClientRect();
-                                                        const side: 'before' | 'after' =
-                                                            e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                                                        const side: 'before' | 'after' = isPinnedCol
+                                                            ? 'after'
+                                                            : (e.clientX < rect.left + rect.width / 2 ? 'before' : 'after');
                                                         moveColumnByDrag(sourceKey, k, side);
                                                         setDraggingColKey(null);
                                                         setDragOverCol(null);
@@ -2500,7 +2698,7 @@ export default function AccountTableView({
                                                         background: visible ? '#ecfdf5' : '#f1f5f9',
                                                         borderRadius: 4,
                                                         padding: '1px 7px',
-                                                        cursor: isDragging ? 'grabbing' : 'grab',
+                                                        cursor: isPinnedCol ? 'pointer' : (isDragging ? 'grabbing' : 'grab'),
                                                         opacity: isDragging ? 0.45 : 1,
                                                         boxShadow: dropShadow,
                                                         fontSize: 11,
@@ -2525,6 +2723,9 @@ export default function AccountTableView({
                                                 >
                                                     <Icon icon={visible ? 'mdi:eye' : 'mdi:eye-off-outline'} width={12} />
                                                     <span>{label}</span>
+                                                    {isPinnedCol && (
+                                                        <Icon icon="mdi:pin" width={11} style={{ opacity: 0.7 }} />
+                                                    )}
                                                     {filterActive && (
                                                         <Icon icon="mdi:filter" width={11} style={{ color: '#1677ff', marginLeft: 1 }} />
                                                     )}
@@ -2557,7 +2758,7 @@ export default function AccountTableView({
                                     <Tooltip title="恢复所有列的默认排列顺序">
                                         <button
                                             onClick={() => {
-                                                const defaultOrder = ['actions', 'lastRunTime', 'email', 'firefoxInstance', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
+                                                const defaultOrder = ['actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed', 'firefoxInstance', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
                                                 setColumnOrder(defaultOrder);
                                                 try { localStorage.setItem('__COLUMN_ORDER__', JSON.stringify(defaultOrder)); } catch { }
                                             }}
@@ -2582,16 +2783,29 @@ export default function AccountTableView({
                                 </div>
                             );
                         })()}
-                        <div ref={tableScrollRef} onScroll={onTableScroll} className="nv-table-main" style={{ overflow: 'auto' }}>
+                        <div ref={tableScrollRef} onScroll={handleTableScroll} className="nv-table-main" style={{ overflow: 'auto' }}>
                             <div className="nv-table-header" style={{ minWidth: tableMinWidth }}>
-                                <div className="nv-col nv-col--check">
+                                <div className={`nv-col nv-col--check nv-col--sticky-left ${!actionsColumnVisible ? 'nv-col--sticky-edge' : ''}`}>
                                     <Checkbox
                                         indeterminate={pagedData.some((d: any) => selectedRowKeys.includes(d.id)) && !pagedData.every((d: any) => selectedRowKeys.includes(d.id))}
                                         checked={pagedData.length > 0 && pagedData.every((d: any) => selectedRowKeys.includes(d.id))}
                                         onChange={e => e.target.checked ? handleSelectAllFiltered() : setSelectedRowKeys(prev => prev.filter(k => !pagedData.some((d: any) => d.id === k)))} />
                                 </div>
+                                {actionsColumnVisible && (
+                                    <div key="actions" className="nv-col nv-col--actions nv-col--sticky-left nv-col--sticky-edge">
+                                        <ColHeaderToggle
+                                            label={COL_LABELS.actions}
+                                            colKey="actions"
+                                            onToggle={(k: string) => toggleColumnVisibility(k as any)}
+                                            sortField={sortField}
+                                            sortOrder={sortOrder}
+                                            onSortChange={onSortChange}
+                                            filter={renderColFilter('actions')}
+                                        />
+                                    </div>
+                                )}
                                 {columnOrder.map(colKey => {
-                                    if (!isColumnVisible(columnVisibility, colKey)) return null;
+                                    if (colKey === 'actions' || !isColumnVisible(columnVisibility, colKey)) return null;
 
                                     const headerProps = {
                                         label: COL_LABELS[colKey] || colKey,
@@ -2603,12 +2817,16 @@ export default function AccountTableView({
                                     };
 
                                     switch (colKey) {
-                                        case 'actions':
-                                            return <div key="actions" className="nv-col nv-col--actions"><ColHeaderToggle {...headerProps} filter={renderColFilter('actions')} /></div>;
                                         case 'lastRunTime':
                                             return <div key="lastRunTime" className="nv-col nv-col--time"><ColHeaderToggle {...headerProps} filter={renderColFilter('lastRunTime')} /></div>;
                                         case 'email':
                                             return <div key="email" className="nv-col nv-col--email"><ColHeaderToggle {...headerProps} filter={renderColFilter('email')} /></div>;
+                                        case 'flowPoints':
+                                            return <div key="flowPoints" className="nv-col" style={{ width: COL_WIDTHS.flowPoints, flex: `0 0 ${COL_WIDTHS.flowPoints}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('flowPoints')} /></div>;
+                                        case 'flowResetTime':
+                                            return <div key="flowResetTime" className="nv-col" style={{ width: COL_WIDTHS.flowResetTime, flex: `0 0 ${COL_WIDTHS.flowResetTime}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('flowResetTime')} /></div>;
+                                        case 'flowLastUsed':
+                                            return <div key="flowLastUsed" className="nv-col" style={{ width: COL_WIDTHS.flowLastUsed, flex: `0 0 ${COL_WIDTHS.flowLastUsed}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('flowLastUsed')} /></div>;
                                         case 'firefoxInstance':
                                             return <div key="firefoxInstance" className="nv-col" style={{ width: COL_WIDTHS.firefoxInstance, flex: `0 0 ${COL_WIDTHS.firefoxInstance}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('firefoxInstance')} /></div>;
                                         case 'museSync':
@@ -2676,6 +2894,7 @@ export default function AccountTableView({
                                                 employeeNumber={accountType === 'auto' ? employeeByAccount.get(Number(rec.id)) : undefined}
                                                 museQuota={accountType === 'auto' ? quotaByAccount.get(Number(rec.id)) : undefined}
                                                 cloudLink={cloudLinkMap[String(rec.email || '').trim().toLowerCase()]}
+                                                flowInfo={accountType === 'auto' ? flowDisplayByAccount.get(Number(rec.id)) : undefined}
                                                 tagOrderMode={tagOrder.mode}
                                                 customTagOrder={tagOrder.custom}
                                                 visibleTagFilter={visibleTagFilter}
@@ -2801,7 +3020,7 @@ export default function AccountTableView({
                                         <Button
                                             size="small"
                                             className={extraClass}
-                                            danger={type === 'muse_disconnect'}
+                                            danger={type === 'muse_disconnect' || type === 'muse_reset'}
                                             disabled={!runFlag}
                                             icon={iconEl}
                                             onClick={() => onRun(type)}
@@ -2812,9 +3031,9 @@ export default function AccountTableView({
                                 );
                             };
                             const knownTypes = new Set([
-                                'muse', 'muse_invite', 'muse_collect', 'muse_connect', 'muse_disconnect', 'muse_privacy',
+                                'muse', 'muse_invite', 'muse_collect', 'muse_connect', 'muse_disconnect', 'muse_privacy', 'muse_reset',
                                 'gmail', 'outlook', 'google_2fa', 'google_pwd',
-                                'flow', 'heygen', 'google', 'email', 'dreamina', 'dreamina_G', 'hailuo_G',
+                                'flow', 'heygen', 'google', 'email', 'dreamina', 'dreamina_G', 'hailuo_G', 'dola_G', 'runninghub_G',
                             ]);
                             const extraTypes = runOrder.filter((t) => !knownTypes.has(t));
                             return (
@@ -2938,6 +3157,7 @@ export default function AccountTableView({
                                             {renderTaskBtn('muse_disconnect')}
                                             <span className="nv-grp-vsep" />
                                             {renderTaskBtn('muse_privacy')}
+                                            {renderTaskBtn('muse_reset')}
                                             {museAutoCloseControl && (
                                                 <>
                                                     <span className="nv-grp-vsep" />
@@ -2972,6 +3192,9 @@ export default function AccountTableView({
                                             {renderTaskBtn('dreamina_G')}
                                             <span className="nv-grp-vsep" />
                                             {renderTaskBtn('hailuo_G')}
+                                            <span className="nv-grp-vsep" />
+                                            {renderTaskBtn('dola_G')}
+                                            {renderTaskBtn('runninghub_G')}
                                             {extraTypes.map((t) => renderTaskBtn(t))}
                                         </div>
                                     </div>

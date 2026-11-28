@@ -59,6 +59,7 @@ export interface MuseAutoCloseConfig {
   disconnect: boolean;
   collect: boolean;
   privacy: boolean;
+  reset: boolean;
 }
 
 export const MUSE_AUTO_CLOSE_STORAGE_KEYS: Record<keyof MuseAutoCloseConfig, string> = {
@@ -68,6 +69,7 @@ export const MUSE_AUTO_CLOSE_STORAGE_KEYS: Record<keyof MuseAutoCloseConfig, str
   disconnect: '__MUSE_DISCONNECT_AUTO_CLOSE__',
   collect: '__MUSE_COLLECT_AUTO_CLOSE__',
   privacy: '__MUSE_PRIVACY_AUTO_CLOSE__',
+  reset: '__MUSE_RESET_AUTO_CLOSE__',
 };
 
 export function readMuseAutoCloseConfig(): MuseAutoCloseConfig {
@@ -88,6 +90,7 @@ export function readMuseAutoCloseConfig(): MuseAutoCloseConfig {
     disconnect: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.disconnect, true),
     collect: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.collect, true),
     privacy: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.privacy, true),
+    reset: readBool(MUSE_AUTO_CLOSE_STORAGE_KEYS.reset, true),
   };
 }
 

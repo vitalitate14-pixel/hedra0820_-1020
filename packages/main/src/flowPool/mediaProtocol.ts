@@ -33,10 +33,14 @@ export function registerMediaProtocol() {
       const u = new URL(request.url);
       const p = decodeURIComponent(u.pathname.replace(/^\/+/, '/'));
       if (VIDEO_RE.test(p) && existsSync(p) && statSync(p).isFile()) {
+        // 带 ?v= 版本/mtime 参数的资源可安全长缓存，避免切换标签/翻页时重复从磁盘读取解码
+        const hasVersion = u.searchParams.has('v');
         callback({
           path: p,
           headers: {
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Cache-Control': hasVersion
+              ? 'public, max-age=31536000, immutable'
+              : 'no-cache, no-store, must-revalidate',
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, OPTIONS, HEAD',
             'Access-Control-Allow-Headers': '*',

@@ -11,7 +11,7 @@ import { protectBrowserPid } from '@main/helpers/focusGuard';
 const execFileAsync = promisify(execFile);
 
 export const FIREFOX_EXTENSION_ID = 'muse-pool-bridge@flowcue.local';
-export const FIREFOX_EXTENSION_VERSION = '1.4.1';
+export const FIREFOX_EXTENSION_VERSION = '1.4.2';
 
 export function normalizeProfilePath(p: string): string {
   const clean = String(p || '').trim().replace(/[\\/]+$/, '');
@@ -141,11 +141,20 @@ function buildFirefoxUserJsLines(extraPrefs: string[] = []): string[] {
     'user_pref("privacy.userContext.ui.enabled", true);',
     'user_pref("privacy.userContext.new_tab_container_on_left_click.enabled", false);',
     // 禁止后台容器标签页定时器节流、请求拖尾延迟、帧率冻结与 macOS 遮挡降频，解决不点标签页一直转圈的问题
+    // 同时合理限制后台间隔(100ms)、隔离进程数与图片/媒体缓存，避免开 20~35 个号时内存暴涨或 OOM 闪退
     'user_pref("dom.timeout.enable_budget_timer_throttling", false);',
     'user_pref("dom.timeout.throttling_delay", 0);',
-    'user_pref("dom.min_background_timeout_value", 10);',
-    'user_pref("dom.min_background_timeout_value_without_budget_throttling", 10);',
-    'user_pref("browser.tabs.unloadOnLowMemory", false);',
+    'user_pref("dom.min_background_timeout_value", 100);',
+    'user_pref("dom.min_tracking_background_timeout_value", 100);',
+    'user_pref("dom.min_background_timeout_value_without_budget_throttling", 100);',
+    'user_pref("accessibility.force_disabled", 1);',
+    'user_pref("dom.ipc.processCount", 8);',
+    'user_pref("dom.ipc.processCount.webIsolated", 1);',
+    'user_pref("browser.sessionhistory.max_total_viewers", 0);',
+    'user_pref("image.mem.surfacecache.max_size_kb", 262144);',
+    'user_pref("media.memory_cache_max_size", 32768);',
+    // 开启低内存安全阀：允许系统在内存告急时回收真正闲置的标签，正在干活的容器标签由扩展单独设 autoDiscardable:false 保护
+    'user_pref("browser.tabs.unloadOnLowMemory", true);',
     'user_pref("browser.sessionstore.restore_on_demand", false);',
     'user_pref("network.http.tailing.enabled", false);',
     'user_pref("network.http.throttle.enable", false);',

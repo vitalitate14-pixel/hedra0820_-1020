@@ -11,8 +11,9 @@ import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
 import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
 import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
-import { checkFlowProjectReadyExpression, classifyAuthOrBlockedUrl, clickNewProjectExpression, dismissFlowOnboardingExpression, cdpSend, evaluate, extractProjectId, inspectFlowEntryGateExpression, isFlowUrl, isGoogleAuthUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
-import { ensureSilentDownloadPrefs, extractSpokenScriptFromPrompt, findAssets, findDownloadedByName, flipImage, makeUploadCopy, refreshExistingImages, refreshRowImageMeta, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { checkFlowProjectReadyExpression, claimFlowRewardCreditsExpression, classifyAuthOrBlockedUrl, clickNewProjectExpression, dismissFlowOnboardingExpression, cdpSend, evaluate, extractProjectId, inspectFlowEntryGateExpression, isFlowUrl, isGoogleAuthUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
+import { ensureSilentDownloadPrefs, extractSpokenScriptFromPrompt, findAssets, findDownloadedByName, findGeneratedImagePaths, flipImage, makeUploadCopy, refreshExistingImages, refreshRowImageMeta, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, isGeneratedImage, locateDownloaded, moveToOutput, outputFileName } from './assets';
+import { clearFlowMediaOnImagePage, runFlowImageBatchOnSlot, type FlowImageTaskItem } from './imageCdpRunner';
 import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import { VkBridgeService, getHedraSourceId, type VkPushPayload } from './vkBridge';
 import { resolveVkReturnRows, type VkReturnRow, type VkReturnReceipt, type VkReturnMatch } from './vkReturnRouting';
@@ -25,8 +26,8 @@ import {
   upsertRowPromptVersion,
 } from './promptVersions';
 import type {
-  FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
-  FlowRow, FlowSlotPhase, FlowSlotView, FlowTaskTab, FlowTaskTabSummary,
+  FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAccountSnapshot, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
+  FlowRow, FlowSlotPhase, FlowSlotView, FlowTaskTab, FlowTaskTabSummary, FlowWorkbenchKind,
 } from './types';
 
 /**
@@ -43,6 +44,7 @@ import type {
 interface Slot {
   accountId: number;
   email: string;
+  kind?: FlowWorkbenchKind;
   phase: FlowSlotPhase;
   pid?: number;
   port: number;
@@ -92,6 +94,8 @@ interface Slot {
   preferredImageKey?: string;
   /** 启动本 slot 时优先绑定的任务标签 ID */
   preferredTabId?: string;
+  /** 生图模式：本账号本次累计触发「异常活动」提醒次数（累计 20+ 次才换号） */
+  imageAbnormalHits?: number;
 }
 
 const MAX_LOGS = 400;
@@ -489,31 +493,96 @@ export class FlowPoolManager {
     return base;
   }
 
+  private getTabKind(tab?: FlowTaskTab): FlowWorkbenchKind {
+    return tab?.kind === 'image' ? 'image' : 'video';
+  }
+
+  private isRowMissingAssets(r: FlowRow, isImage: boolean): boolean {
+    if (!isImage) {
+      return !r.imagePath || (Boolean(r.endImageName) && !r.endImagePath);
+    }
+    const hasMain = Boolean(String(r.imageName || '').trim());
+    const hasEnd = Boolean(String(r.endImageName || '').trim());
+    const extras = Array.isArray(r.extraImageNames) ? r.extraImageNames.filter((n) => String(n || '').trim()) : [];
+    if (!hasMain && !hasEnd && extras.length === 0) return false; // 0 张参考图纯文生图直接就绪
+    if (hasMain && (!r.imagePath || !existsSync(r.imagePath))) return true;
+    if (hasEnd && (!r.endImagePath || !existsSync(r.endImagePath))) return true;
+    if (extras.length > 0) {
+      const paths = Array.isArray(r.extraImagePaths) ? r.extraImagePaths : [];
+      for (let i = 0; i < extras.length; i++) {
+        if (!paths[i] || !existsSync(paths[i])) return true;
+      }
+    }
+    return false;
+  }
+
+  /** 顶部切换「生视频 / 生图」工作台模式（共享同一套账号池，各自管理独立的任务标签） */
+  switchWorkbenchKind(kind: FlowWorkbenchKind) {
+    this.syncToActiveTab();
+    const targetKind: FlowWorkbenchKind = kind === 'image' ? 'image' : 'video';
+    this.data.settings.workbenchKind = targetKind;
+    const tabs = this.ensureTaskTabs();
+    const sameKindTabs = tabs.filter((t) => this.getTabKind(t) === targetKind);
+    if (sameKindTabs.length > 0) {
+      const curActive = this.getActiveTab();
+      if (this.getTabKind(curActive) !== targetKind) {
+        this.data.activeTaskTabId = sameKindTabs[0].id;
+      }
+    } else {
+      const subdir = this.buildNewBatchSubdir();
+      const fixedOutputDir = subdir && this.settings.outputDir ? join(this.settings.outputDir, subdir) : undefined;
+      if (fixedOutputDir) mkdirSync(fixedOutputDir, { recursive: true });
+      const newTab: FlowTaskTab = {
+        id: `task_tab_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        name: targetKind === 'image' ? '生图任务 1' : '任务 1',
+        kind: targetKind,
+        rows: [],
+        materialDir: this.settings.materialDir || '',
+        currentBatchSubdir: subdir,
+        fixedOutputDir,
+        running: false,
+        paused: false,
+        activeTargetRowIds: null,
+        createdAt: now(),
+      };
+      tabs.push(newTab);
+      this.data.activeTaskTabId = newTab.id;
+    }
+    this.syncFromActiveTab();
+    this.save(true);
+    this.emit(true);
+    return this.getState();
+  }
+
   switchTaskTab(tabId: string) {
     this.syncToActiveTab();
     const tabs = this.ensureTaskTabs();
     const target = tabs.find((t) => t.id === tabId);
     if (!target) throw new Error('未找到对应的任务标签');
     this.data.activeTaskTabId = target.id;
+    this.data.settings.workbenchKind = this.getTabKind(target);
     this.syncFromActiveTab();
     this.save();
     this.emit();
     return this.getState();
   }
 
-  addTaskTab(customName?: string) {
+  addTaskTab(customName?: string, kindOverride?: FlowWorkbenchKind) {
     this.syncToActiveTab();
     const tabs = this.ensureTaskTabs();
-    let idx = tabs.length + 1;
+    const tabKind: FlowWorkbenchKind = kindOverride || this.settings.workbenchKind || 'video';
+    let idx = tabs.filter((t) => this.getTabKind(t) === tabKind).length + 1;
+    const prefix = tabKind === 'image' ? '生图任务' : '任务';
     const existingNames = new Set(tabs.map((t) => t.name));
-    while (existingNames.has(`任务 ${idx}`)) idx++;
+    while (existingNames.has(`${prefix} ${idx}`)) idx++;
     const subdir = this.buildNewBatchSubdir();
     const fixedOutputDir = subdir && this.settings.outputDir ? join(this.settings.outputDir, subdir) : undefined;
     if (fixedOutputDir) mkdirSync(fixedOutputDir, { recursive: true });
-    const name = String(customName || '').trim() || subdir.replaceAll('/', ' · ');
+    const name = String(customName || '').trim() || (tabKind === 'image' ? `生图 · ${subdir.replaceAll('/', ' · ') || idx}` : subdir.replaceAll('/', ' · '));
     const newTab: FlowTaskTab = {
       id: `task_tab_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       name,
+      kind: tabKind,
       rows: [],
       materialDir: this.settings.materialDir || '',
       currentBatchSubdir: subdir,
@@ -525,6 +594,7 @@ export class FlowPoolManager {
     };
     tabs.push(newTab);
     this.data.activeTaskTabId = newTab.id;
+    this.data.settings.workbenchKind = tabKind;
     this.syncFromActiveTab();
     this.save(true);
     this.emit();
@@ -560,15 +630,18 @@ export class FlowPoolManager {
   deleteTaskTab(tabId: string) {
     this.syncToActiveTab();
     const tabs = this.ensureTaskTabs();
-    if (tabs.length <= 1) throw new Error('至少需要保留 1 个任务标签');
     const target = tabs.find((t) => t.id === tabId);
     if (!target) throw new Error('未找到对应的任务标签');
+    const targetKind = this.getTabKind(target);
+    const sameKind = tabs.filter((t) => this.getTabKind(t) === targetKind);
+    if (sameKind.length <= 1) throw new Error(`当前模式至少需要保留 1 个任务标签`);
     if (target.running) {
       throw new Error(`「${target.name}」正在运行中，请先停止该标签任务后再删除`);
     }
     this.data.taskTabs = tabs.filter((t) => t.id !== tabId);
     if (this.data.activeTaskTabId === tabId) {
-      this.data.activeTaskTabId = this.data.taskTabs[0].id;
+      const nextSame = this.data.taskTabs.find((t) => this.getTabKind(t) === targetKind);
+      this.data.activeTaskTabId = (nextSame || this.data.taskTabs[0]).id;
     }
     this.syncFromActiveTab();
     this.recomputeGlobalRunFlags();
@@ -613,6 +686,7 @@ export class FlowPoolManager {
     const activeTab = this.getActiveTab();
     const mapped = new Set(this.clientAccount.keys());
     const taskTabs: FlowTaskTabSummary[] = this.ensureTaskTabs().map((t) => {
+      const isImg = this.getTabKind(t) === 'image';
       let pending = 0, runningCount = 0, done = 0, failed = 0, forceRegen = 0, missing = 0;
       let vkReturnPending = 0, vkReturnRunning = 0;
       for (const r of t.rows) {
@@ -626,7 +700,7 @@ export class FlowPoolManager {
           }
         }
         if (r.status === 'pending') {
-          if (!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) missing++;
+          if (this.isRowMissingAssets(r, isImg)) missing++;
           else if (r.forceRegenerate) forceRegen++;
           else pending++;
         } else if (r.status === 'assigned' || r.status === 'running') {
@@ -640,6 +714,7 @@ export class FlowPoolManager {
       return {
         id: t.id,
         name: t.name,
+        kind: this.getTabKind(t),
         materialDir: t.materialDir || '',
         currentBatchSubdir: t.currentBatchSubdir || '',
         running: Boolean(t.running),
@@ -672,6 +747,7 @@ export class FlowPoolManager {
       slots: [...this.slots.values()].map((s): FlowSlotView => ({
         accountId: s.accountId,
         email: s.email,
+        kind: s.kind || 'video',
         phase: s.phase,
         pid: s.pid,
         debugPort: s.port,
@@ -695,6 +771,20 @@ export class FlowPoolManager {
       logs: this.logs.slice(-200),
       strayClients: [...this.server.clients.keys()].filter((id) => !mapped.has(id)).length,
       lastVkReturnReceipt: this.lastVkReturnReceipt,
+    };
+  }
+
+  getAccountSnapshot(): FlowPoolAccountSnapshot {
+    return {
+      accountRecords: this.data.accountRecords,
+      accountStates: this.accountStates,
+      slots: [...this.slots.values()].map((s) => ({
+        accountId: s.accountId,
+        points: s.points,
+        phase: s.phase,
+      })),
+      costPerTask: this.settings.costPerTask,
+      exhaustedCooldownHours: this.settings.exhaustedCooldownHours,
     };
   }
 
@@ -785,7 +875,19 @@ export class FlowPoolManager {
     return [...new Set(this.getVkBatchesForTab().flatMap((batch) => batch.groups))];
   }
 
-  getVkBatches(): Array<{ path: string; name: string; groups: string[] }> {
+  private vkBatchesCache: { dir: string; ts: number; data: Array<{ path: string; name: string; groups: string[] }> } | null = null;
+
+  private invalidateVkBatchesCache() {
+    this.vkBatchesCache = null;
+  }
+
+  getVkBatches(forceRefresh = false): Array<{ path: string; name: string; groups: string[] }> {
+    const baseDir = String(this.settings.outputDir || '').trim();
+    if (!baseDir) return [];
+    const nowTs = Date.now();
+    if (!forceRefresh && this.vkBatchesCache && this.vkBatchesCache.dir === baseDir && nowTs - this.vkBatchesCache.ts < 5000) {
+      return this.vkBatchesCache.data;
+    }
     const batches: Array<{ path: string; name: string; groups: string[] }> = [];
     const walk = (dir: string) => {
       try {
@@ -803,8 +905,10 @@ export class FlowPoolManager {
         }
       } catch { }
     };
-    if (this.settings.outputDir) walk(this.settings.outputDir);
-    return batches.sort((a, b) => b.name.localeCompare(a.name, 'zh-CN', { numeric: true }));
+    walk(baseDir);
+    const sorted = batches.sort((a, b) => b.name.localeCompare(a.name, 'zh-CN', { numeric: true }));
+    this.vkBatchesCache = { dir: baseDir, ts: nowTs, data: sorted };
+    return sorted;
   }
 
   private indexTodayVideos(): Map<string, string[]> {
@@ -1328,6 +1432,7 @@ export class FlowPoolManager {
     rows: Array<
       Pick<FlowRow, 'imageName' | 'groupName' | 'prompt'> & {
         endImageName?: string;
+        extraImageNames?: string[];
         mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
         spokenScript?: string;
       }
@@ -1336,6 +1441,7 @@ export class FlowPoolManager {
     opts?: { keepOldVideo?: boolean; preserveSpokenScript?: boolean; promptNote?: string },
   ) {
     const activeTab = this.getActiveTab();
+    const isImageTab = this.getTabKind(activeTab) === 'image';
     if (activeTab.running && mode === 'replace') {
       throw new Error(`当前标签「${activeTab.name}」正在运行中不能覆盖表格，请先停止本标签，或点上方「+ 新建任务」在新的任务标签中粘贴`);
     }
@@ -1369,6 +1475,9 @@ export class FlowPoolManager {
       const explicitScript = String(r.spokenScript || '').trim();
       const nextImgName = String(r.imageName || '').trim();
       const nextEndImgName = String(r.endImageName || '').trim();
+      const nextExtraImgNames = Array.isArray(r.extraImageNames)
+        ? r.extraImageNames.map((n) => String(n || '').trim()).filter(Boolean)
+        : [];
       const nextGroupName = String(r.groupName || '').trim();
       const nextPrompt = String(r.prompt || '').trim();
       const nextRowMode = r.mode === 'VIDEO_FRAMES' || r.mode === 'VIDEO_REFERENCES' ? r.mode : undefined;
@@ -1377,6 +1486,7 @@ export class FlowPoolManager {
         tabId: activeTab.id,
         imageName: nextImgName,
         ...(nextEndImgName ? { endImageName: nextEndImgName } : {}),
+        ...(nextExtraImgNames.length ? { extraImageNames: nextExtraImgNames } : {}),
         ...(nextRowMode ? { mode: nextRowMode } : {}),
         groupName: nextGroupName,
         prompt: nextPrompt,
@@ -1460,7 +1570,7 @@ export class FlowPoolManager {
     });
     this.data.rows = mode === 'replace' ? fresh : [...this.data.rows, ...fresh];
     activeTab.rows = this.data.rows;
-    findAssets(fresh, this.settings.materialDir);
+    findAssets(fresh, this.settings.materialDir, isImageTab);
     if (mode !== 'replace' || this.getBatchMode() === 'none' || this.settings.currentBatchSubdir) {
       this.refreshGenerated(fresh);
     }
@@ -1480,7 +1590,8 @@ export class FlowPoolManager {
 
   findAssets() {
     const dir = this.settings.materialDir?.trim() || '';
-    const res = findAssets(this.data.rows, dir);
+    const isImageTab = this.getTabKind(this.getActiveTab()) === 'image';
+    const res = findAssets(this.data.rows, dir, isImageTab);
     this.save();
     this.log(`🔍 查找素材（${dir || '仅刷新已匹配图片'}）：共扫描 ${res.indexed} 张图片，匹配成功 ${res.found} 行，未找到 ${res.missing} 行`, res.missing ? 'warn' : 'success');
     this.emit();
@@ -1530,18 +1641,41 @@ export class FlowPoolManager {
     for (const r of rows) {
       if (r.status === 'assigned' || r.status === 'running') continue;
       const ownerTab = r.tabId ? tabs.find((t) => t.id === r.tabId) : undefined;
+      const isImgTab = this.getTabKind(ownerTab || this.getActiveTab()) === 'image';
       const waitingMoreRounds =
         Boolean(ownerTab?.running) &&
         (r.roundTarget || 1) > 1 &&
         (r.roundDone || 0) < (r.roundTarget || 1);
-      // 已标记「重新生成」或正在等待下一轮生成的行保持待生成，不因为旧视频还在就改回「已生成」（手动点「检测已生成」时除外）
+      // 已标记「重新生成」或正在等待下一轮生成的行保持待生成，不因为旧成片还在就改回「已生成」（手动点「检测已生成」时除外）
       if (!clearForceOnFound && (r.forceRegenerate || waitingMoreRounds) && r.status === 'pending') {
-        const rowOutDir = (ownerTab ? this.getEffectiveOutputDirForTab(ownerTab, false) : outDir) || outDir;
-        const rejClip = this.findRejectedClipForRow(rowOutDir, r);
-        if (rejClip) r.rejectedOutputPath = rejClip;
+        if (!isImgTab) {
+          const rowOutDir = (ownerTab ? this.getEffectiveOutputDirForTab(ownerTab, false) : outDir) || outDir;
+          const rejClip = this.findRejectedClipForRow(rowOutDir, r);
+          if (rejClip) r.rejectedOutputPath = rejClip;
+        }
         continue;
       }
       const rowOutDir = (ownerTab ? this.getEffectiveOutputDirForTab(ownerTab, false) : outDir) || outDir;
+      if (isImgTab) {
+        const foundImgs = rowOutDir ? findGeneratedImagePaths(rowOutDir, r.groupName) : [];
+        const pImg =
+          (r.outputPath && existsSync(r.outputPath))
+            ? r.outputPath
+            : foundImgs[0] || (rowOutDir ? isGeneratedImage(rowOutDir, r.groupName) : null);
+        if (pImg) {
+          if (r.status !== 'done') r.status = 'generated';
+          r.outputPath = pImg;
+          r.outputPaths = foundImgs.length ? foundImgs : [pImg];
+          r.forceRegenerate = false;
+          if (r.message && /已标记重新生成|已手动停止|生成失败/.test(r.message)) r.message = '';
+          n++;
+        } else if (r.status === 'generated' || r.status === 'done') {
+          r.status = 'pending';
+          r.outputPath = undefined;
+          r.outputPaths = undefined;
+        }
+        continue;
+      }
       // 找回：插件已经下载完、但还没移到保存目录的视频（比如中途重启了 Hedra）
       const existingOut =
         (r.outputPath && existsSync(r.outputPath) && !r.outputPath.replace(/\\/g, '/').includes('/不合格/'))
@@ -2062,7 +2196,8 @@ export class FlowPoolManager {
       throw new Error('请先选择有效的「视频保存到」文件夹');
     }
 
-    const VIDEO_RE = /\.(mp4|mov|mkv|webm|avi|m4v)$/i;
+    const isImgTab = this.getTabKind(this.getActiveTab()) === 'image';
+    const VIDEO_RE = isImgTab ? /\.(jpe?g|png|webp|gif|bmp|avif)$/i : /\.(mp4|mov|mkv|webm|avi|m4v)$/i;
     const EXCLUDED_DIRS = new Set([
       '_auto_edit',
       'backup_clips',
@@ -2220,11 +2355,48 @@ export class FlowPoolManager {
     const taskCatalog = this.getTaskMediaCatalog([rootDir]);
     if (onlyCurrentTasks) {
       allFiles.length = 0;
-      for (const video of taskCatalog.videos) {
-        const row = this.data.rows.find((r) => video.rowIds.includes(r.id));
-        if (!row) continue;
-        const name = basename(video.path);
-        allFiles.push({ path: video.path, name, relativePath: `${groupFolderName(row.groupName)}/${name}`, suiteName: groupFolderName(row.groupName), segmentKey: normalizeSegmentKey(name), mtimeMs: video.mtimeMs, size: video.size, inSelectedFolder: video.path.split(/[/\\]/).includes('已选素材'), matchesCurrentTask: true });
+      if (isImgTab) {
+        const seenImg = new Set<string>();
+        const tabDir = this.getEffectiveOutputDir(false) || rootDir;
+        for (const row of this.data.rows) {
+          const candPaths = [
+            ...(tabDir ? findGeneratedImagePaths(tabDir, row.groupName) : []),
+            ...(row.outputPaths || []),
+            ...(row.outputPath ? [row.outputPath] : []),
+          ];
+          for (const p of candPaths) {
+            if (!p || !VIDEO_RE.test(p) || !existsSync(p)) continue;
+            const norm = p.replace(/\\/g, '/');
+            if (norm.includes('/不合格/') || norm.includes('/不合格淘汰/')) continue;
+            const nfc = p.normalize('NFC');
+            if (seenImg.has(nfc)) continue;
+            seenImg.add(nfc);
+            try {
+              const st = statSync(p);
+              if (!st.isFile() || st.size <= 0) continue;
+              const name = basename(p);
+              allFiles.push({
+                path: p,
+                name,
+                relativePath: `${groupFolderName(row.groupName)}/${name}`,
+                suiteName: groupFolderName(row.groupName),
+                segmentKey: normalizeSegmentKey(row.groupName),
+                mtimeMs: st.mtimeMs,
+                size: st.size,
+                inSelectedFolder: norm.includes('/已选素材/'),
+                matchesCurrentTask: true,
+              });
+            } catch { }
+          }
+        }
+        this.reviewPathsByTab.set(this.getActiveTab().id, new Set(allFiles.map((f) => f.path)));
+      } else {
+        for (const video of taskCatalog.videos) {
+          const row = this.data.rows.find((r) => video.rowIds.includes(r.id));
+          if (!row) continue;
+          const name = basename(video.path);
+          allFiles.push({ path: video.path, name, relativePath: `${groupFolderName(row.groupName)}/${name}`, suiteName: groupFolderName(row.groupName), segmentKey: normalizeSegmentKey(name), mtimeMs: video.mtimeMs, size: video.size, inSelectedFolder: video.path.split(/[/\\]/).includes('已选素材'), matchesCurrentTask: true });
+        }
       }
     }
 
@@ -2390,17 +2562,26 @@ export class FlowPoolManager {
     const rank = { pass: 3, usable: 2, reject: 1 } as const;
     const bySuiteSeg = new Map<string, 'pass' | 'usable' | 'reject'>();
     const bySeg = new Map<string, 'pass' | 'usable' | 'reject'>();
-    const validPaths = knownPaths ?? new Set(this.getTaskMediaCatalog().videos.map((video) => video.path));
+    const isImgTab = this.getTabKind(this.getActiveTab()) === 'image';
+    const validPaths =
+      knownPaths ??
+      new Set([
+        ...this.getTaskMediaCatalog().videos.map((video) => video.path),
+        ...(isImgTab
+          ? this.data.rows.flatMap((r) => [...(r.outputPaths || []), ...(r.outputPath ? [r.outputPath] : [])])
+          : []),
+      ]);
 
     for (const [filePath, st] of Object.entries(statuses)) {
       if (!validPaths.has(filePath)) continue;
       if (st !== 'pass' && st !== 'usable' && st !== 'reject') continue;
-      const ssk = normalizeSuiteSegmentKey(filePath);
+      const matchKeyPath = isImgTab ? filePath.replace(/_\d+(?=\.[^./\\]+$)/, '') : filePath;
+      const ssk = normalizeSuiteSegmentKey(matchKeyPath);
       if (ssk) {
         const prev = bySuiteSeg.get(ssk);
         if (!prev || rank[st] > rank[prev]) bySuiteSeg.set(ssk, st);
       }
-      const sk = normalizeSegmentKey(filePath);
+      const sk = normalizeSegmentKey(matchKeyPath);
       if (sk) {
         const prev = bySeg.get(sk);
         if (!prev || rank[st] > rank[prev]) bySeg.set(sk, st);
@@ -2636,6 +2817,15 @@ export class FlowPoolManager {
     let movedCount = 0;
     const movedPairs: Array<{ from: string; to: string }> = [];
 
+    const isImgTab = this.getTabKind(this.getActiveTab()) === 'image';
+    const findTaskForFile = (fp: string) =>
+      this.data.rows.find(
+        (r) =>
+          r.outputPath === fp ||
+          (Array.isArray(r.outputPaths) && r.outputPaths.includes(fp)) ||
+          mediaKey(r.groupName) === mediaKey(fp) ||
+          (isImgTab && mediaKey(r.groupName) === mediaKey(fp.replace(/_\d+(?=\.[^./\\]+$)/, ''))),
+      );
     for (const [filePath, st] of Object.entries({ ...nextStatuses })) {
       if (!existsSync(filePath)) continue;
       if (payload.mode === 'selected') {
@@ -2643,7 +2833,7 @@ export class FlowPoolManager {
         const rel = relative(rootDir, filePath).replace(/\\/g, '/');
         const parts = rel.split('/').filter(Boolean);
         if (parts.includes('已选素材')) continue;
-        const task = this.data.rows.find((r) => mediaKey(r.groupName) === mediaKey(filePath));
+        const task = findTaskForFile(filePath);
         if (!task) continue;
         if (payload?.groupKey && groupFolderName(task.groupName) !== payload.groupKey) continue;
         const targetDir = join(this.ensureActiveBatchDir(), groupFolderName(task.groupName), '已选素材');
@@ -2661,7 +2851,7 @@ export class FlowPoolManager {
         const rel = relative(rootDir, filePath).replace(/\\/g, '/');
         const parts = rel.split('/').filter(Boolean);
         if (parts.includes('不合格')) continue;
-        const task = this.data.rows.find((r) => mediaKey(r.groupName) === mediaKey(filePath));
+        const task = findTaskForFile(filePath);
         if (!task) continue;
         if (payload?.groupKey && groupFolderName(task.groupName) !== payload.groupKey) continue;
         const targetDir = join(this.ensureActiveBatchDir(), '审核批次_统一记录', '不合格', groupFolderName(task.groupName));
@@ -2681,7 +2871,7 @@ export class FlowPoolManager {
           }
           migrateVideoPromptPath(task, filePath, dst);
           task.rejectedOutputPath = dst;
-          const alt = isGenerated(rootDir, task.groupName);
+          const alt = isImgTab ? isGeneratedImage(rootDir, task.groupName) : isGenerated(rootDir, task.groupName);
           task.outputPath = alt || undefined;
           if (!task.outputPath) {
             task.reviewStatus = 'reject';
@@ -3026,6 +3216,7 @@ export class FlowPoolManager {
           batchDir = join(parent, label);
           for (let suffix = 2; existsSync(batchDir); suffix++) batchDir = join(parent, `${label}_${suffix}`);
           mkdirSync(batchDir);
+          this.invalidateVkBatchesCache();
           this.settings.vkPushBatchDirs = { ...this.settings.vkPushBatchDirs, [batchKey]: batchDir };
           this.save(true);
         } else if (!existsSync(batchDir)) {
@@ -3734,8 +3925,9 @@ export class FlowPoolManager {
     if (!cleanIds.length) throw new Error('请先勾选要生成的任务（默认全选）');
     const targetSet = new Set(cleanIds);
     const activeOutDir = this.ensureActiveBatchDir();
-    // regenerate 模式只需要检查目标行自身是否已有视频，无需全盘扫描所有目录
-    const todayVideos = mode === 'supplement' ? this.indexTodayVideos() : null;
+    const isImageTab = this.getTabKind(this.getActiveTab()) === 'image';
+    // regenerate 模式只需要检查目标行自身是否已有成片，无需全盘扫描所有目录
+    const todayVideos = !isImageTab && mode === 'supplement' ? this.indexTodayVideos() : null;
 
     let count = 0;
     for (const r of this.data.rows) {
@@ -3755,25 +3947,28 @@ export class FlowPoolManager {
           ? r.outputPath
           : (todayMatches.length === 1
             ? todayMatches[0]
-            : (activeOutDir ? isGenerated(activeOutDir, r.groupName) : null));
+            : (activeOutDir ? (isImageTab ? isGeneratedImage(activeOutDir, r.groupName) : isGenerated(activeOutDir, r.groupName)) : null));
 
       if (mode === 'supplement') {
         const targetRounds = Math.max(1, Math.min(10, Math.floor(Number(this.settings.generateRounds) || 1)));
-        const validPaths = this.getValidRowOutputPaths(r, activeOutDir);
-        // 补生成：只要已经有足够遍数的成片（且当前不是失败态、也未被标记强制重新生成），就恢复/保持为已完成，绝不重跑已成功的视频
-        if (!r.forceRegenerate && existingVideo && r.status !== 'failed' && validPaths.length >= targetRounds) {
+        const validPaths = isImageTab
+          ? (activeOutDir ? findGeneratedImagePaths(activeOutDir, r.groupName) : [])
+          : this.getValidRowOutputPaths(r, activeOutDir);
+        const doneRounds = isImageTab ? (validPaths.length > 0 ? 1 : 0) : validPaths.length;
+        // 补生成：只要已经有足够遍数的成片（且当前不是失败态、也未被标记强制重新生成），就恢复/保持为已完成
+        if (!r.forceRegenerate && existingVideo && r.status !== 'failed' && doneRounds >= targetRounds) {
           if (r.status !== 'done') r.status = 'generated';
           r.outputPath = existingVideo;
           r.outputPaths = validPaths;
           r.roundTarget = targetRounds;
-          r.roundDone = validPaths.length;
+          r.roundDone = doneRounds;
           r.forceRegenerate = false;
           r.message = '';
           continue;
         }
         r.outputPaths = validPaths;
         r.roundTarget = targetRounds;
-        r.roundDone = r.forceRegenerate && r.replaceOld !== false ? 0 : validPaths.length;
+        r.roundDone = r.forceRegenerate && r.replaceOld !== false ? 0 : doneRounds;
         const wasFailed = r.status === 'failed';
         r.status = 'pending';
         r.forceRegenerate = Boolean(r.forceRegenerate);
@@ -3848,9 +4043,11 @@ export class FlowPoolManager {
       return { ok: true };
     }
     const wasAnyTabRunning = this.ensureTaskTabs().some((t) => Boolean(t.running));
+    const activeKind = this.getTabKind(activeTab);
+    const isImageTab = activeKind === 'image';
     const s = this.settings;
     if (!this.data.rows.length) throw new Error('当前任务标签表格是空的，请先粘贴任务');
-    if (!s.outputDir) throw new Error('请先选择视频保存文件夹');
+    if (!s.outputDir) throw new Error(isImageTab ? '请先选择图片保存文件夹' : '请先选择视频保存文件夹');
     if (!s.accountIds.length) throw new Error('请先勾选参与轮换的账号');
     const settings = await db.Settings.getSettings().catch(() => null as any);
     const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
@@ -3863,14 +4060,14 @@ export class FlowPoolManager {
     activeTab.currentBatchSubdir = this.settings.currentBatchSubdir || '';
 
     refreshExistingImages(this.data.rows);
-    const missingRows = this.data.rows.filter((r) => !r.imagePath || !existsSync(r.imagePath));
-    if (missingRows.length && s.materialDir) findAssets(missingRows, s.materialDir);
+    const missingRows = this.data.rows.filter((r) => this.isRowMissingAssets(r, isImageTab));
+    if (missingRows.length && s.materialDir) findAssets(missingRows, s.materialDir, isImageTab);
     for (const r of this.data.rows) {
       r.tabId = activeTab.id;
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
     }
     this.refreshGenerated();
-    const versionMap = this.syncTabMultiRoundVersions(activeTab, activeOutDir);
+    const versionMap = isImageTab ? new Map<string, string[]>() : this.syncTabMultiRoundVersions(activeTab, activeOutDir);
     const targetRounds = Math.max(1, Math.min(10, Math.floor(Number(s.generateRounds) || 1)));
     const roundMode = s.multiRoundMode === 'by_clip' ? 'by_clip' : 'by_round';
     activeTab.targetRounds = targetRounds;
@@ -3881,13 +4078,15 @@ export class FlowPoolManager {
       if (r.status === 'generated' || r.status === 'done') {
         r.forceRegenerate = false;
       }
-      const validPaths = versionMap.get(r.id) || this.getValidRowOutputPaths(r, activeOutDir);
+      const validPaths = isImageTab
+        ? findGeneratedImagePaths(activeOutDir, r.groupName)
+        : (versionMap.get(r.id) || this.getValidRowOutputPaths(r, activeOutDir));
       r.outputPaths = validPaths;
       if (!r.forceRegenerate) {
         const p =
           (r.outputPath && existsSync(r.outputPath) && !r.outputPath.split(/[/\\]/).some((part) => excludedMediaDirs.has(part)))
             ? r.outputPath
-            : validPaths[0] || isGenerated(activeOutDir, r.groupName);
+            : validPaths[0] || (isImageTab ? isGeneratedImage(activeOutDir, r.groupName) : isGenerated(activeOutDir, r.groupName));
         if (p && r.status !== 'done') {
           r.status = 'generated';
           r.outputPath = p;
@@ -3896,7 +4095,7 @@ export class FlowPoolManager {
       const inScope = !this.activeTargetRowIds || this.activeTargetRowIds.has(r.id);
       if (!inScope) continue;
       r.roundTarget = targetRounds;
-      r.roundDone = r.forceRegenerate && r.replaceOld !== false ? 0 : validPaths.length;
+      r.roundDone = r.forceRegenerate && r.replaceOld !== false ? 0 : (isImageTab ? (validPaths.length > 0 ? 1 : 0) : validPaths.length);
     }
 
     if (targetRounds <= 1) {
@@ -3906,7 +4105,7 @@ export class FlowPoolManager {
       for (const r of this.data.rows) {
         const inScope = !this.activeTargetRowIds || this.activeTargetRowIds.has(r.id);
         if (!inScope || r.forceRegenerate || r.status === 'failed') continue;
-        if (r.imagePath && r.prompt && r.groupName && (r.roundDone || 0) < targetRounds) {
+        if (!this.isRowMissingAssets(r, isImageTab) && r.prompt && r.groupName && (r.roundDone || 0) < targetRounds) {
           r.status = 'pending';
           r.attempts = 0;
           r.uploadAttempts = 0;
@@ -3921,7 +4120,7 @@ export class FlowPoolManager {
     } else {
       const scopedCandidates = this.data.rows.filter((r) => {
         const inScope = !this.activeTargetRowIds || this.activeTargetRowIds.has(r.id);
-        return inScope && r.status !== 'failed' && Boolean(r.imagePath && r.prompt && r.groupName) && (r.forceRegenerate || (r.roundDone || 0) < targetRounds);
+        return inScope && r.status !== 'failed' && Boolean(!this.isRowMissingAssets(r, isImageTab) && r.prompt && r.groupName) && (r.forceRegenerate || (r.roundDone || 0) < targetRounds);
       });
       const minDone = scopedCandidates.length > 0
         ? Math.min(...scopedCandidates.map((r) => (r.forceRegenerate ? 0 : (r.roundDone || 0))))
@@ -3956,15 +4155,18 @@ export class FlowPoolManager {
       throw new Error('选中的任务中没有可生成的行（都已生成 / 失败 / 未找到素材）');
     }
 
-    const res = await this.server.start();
-    if (!res.ok) {
-      activeTab.running = false;
-      this.recomputeGlobalRunFlags();
-      this.serverError = res.error;
-      this.emit();
-      throw new Error(res.error);
+    // 生图模式采用原生 Chrome CDP 直控，不强制依赖 FlowCue 插件 18188 端口；仅生视频标签需要启动插件通信服务
+    if (!isImageTab) {
+      const res = await this.server.start();
+      if (!res.ok) {
+        activeTab.running = false;
+        this.recomputeGlobalRunFlags();
+        this.serverError = res.error;
+        this.emit();
+        throw new Error(res.error);
+      }
+      this.serverError = undefined;
     }
-    this.serverError = undefined;
 
     const resetToStart = fromStart !== undefined ? fromStart : s.startOrderMode === 'from_start';
     if (!wasAnyTabRunning) {
@@ -3980,9 +4182,10 @@ export class FlowPoolManager {
     for (const id of s.accountIds) {
       if (this.slots.has(id)) continue;
       if (wasAnyTabRunning && (this.accountStates[id]?.state === 'error' || this.accountStates[id]?.state === 'exhausted')) continue;
-      const cd = this.getAccountCooldownStatus(id);
+      const cd = this.getAccountCooldownStatus(id, activeKind);
       if (cd.refreshedSinceExhausted) {
-        this.record(id).exhaustedAt = undefined;
+        if (activeKind === 'image') this.record(id).imageExhaustedAt = undefined;
+        else this.record(id).exhaustedAt = undefined;
       }
       if (cd.inCooldown) {
         this.accountStates[id] = { state: 'cooldown', message: cd.message };
@@ -3997,13 +4200,16 @@ export class FlowPoolManager {
       this.lastBatchLaunchAt = 0;
     }
     this.save(true);
-    const missing = this.data.rows.filter((r) => r.status === 'pending' && !r.imagePath).length;
+    const missing = this.data.rows.filter((r) => r.status === 'pending' && this.isRowMissingAssets(r, isImageTab)).length;
     const modeLabel = resetToStart || !this.lastLaunchedAccountId ? '从第 1 个账号开始' : '接着上次选号进度继续';
     const roundLabel =
       targetRounds > 1
         ? `，多轮生成：共 ${targetRounds} 遍（${roundMode === 'by_clip' ? '单片完成直接下一遍' : `整批按轮 · 当前第 ${activeTab.currentRound || 1}/${targetRounds} 轮`}）`
         : '';
-    this.log(`🚀 【${activeTab.name}】开始（${modeLabel}${roundLabel}）：${ready} 行待生成${missing ? `（另有 ${missing} 行没找到素材，会跳过）` : ''}，共 ${s.accountIds.length} 个账号参与共享轮换（总上限同时 ${s.maxConcurrent} 个浏览器）`, 'success');
+    const imgSummary = isImageTab
+      ? ` · 🖼生图(${s.imageModel || 'nano_banana_2_1'} / ${s.imageAspectRatio || '9:16'} / x${s.imageCount || 2} / ${s.imageDownloadRes || '2K'} / 单号并发${s.imagePerAccountConcurrency || 3})`
+      : '';
+    this.log(`🚀 【${activeTab.name}】开始（${modeLabel}${roundLabel}${imgSummary}）：${ready} 行待生成${missing ? `（另有 ${missing} 行没找到素材，会跳过）` : ''}，共 ${s.accountIds.length} 个账号参与共享轮换（总上限同时 ${s.maxConcurrent} 个浏览器）`, 'success');
     if (!this.tickTimer) this.tickTimer = setInterval(() => this.tick(), 2000);
     this.tick();
     return { ok: true };
@@ -4248,6 +4454,7 @@ export class FlowPoolManager {
       const numId = Number(id);
       const rec = this.record(numId);
       rec.exhaustedAt = undefined;
+      rec.imageExhaustedAt = undefined;
       const cd = this.getAccountCooldownStatus(numId);
       if (this.accountStates[numId]?.state === 'cooldown' || this.accountStates[numId]?.state === 'exhausted') {
         this.accountStates[numId] = cd.inCooldown
@@ -4370,7 +4577,8 @@ export class FlowPoolManager {
       const preferInProgress = t.multiRoundMode === 'by_clip';
       for (const r of t.rows) {
         r.tabId = t.id;
-        if (r.status !== 'pending' || !r.imagePath || (Boolean(r.endImageName) && !r.endImagePath) || !r.prompt || !r.groupName) continue;
+        const isImg = this.getTabKind(t) === 'image';
+        if (r.status !== 'pending' || this.isRowMissingAssets(r, isImg) || !r.prompt || !r.groupName) continue;
         if (targetSet && !targetSet.has(r.id)) continue;
         if (inFlight.has(r.id)) continue;
         if (forAccountId != null && this.isRowBlockedForAccount(r, forAccountId)) continue;
@@ -5403,22 +5611,27 @@ export class FlowPoolManager {
     if (!chrome) throw new Error('没有找到 Chrome');
 
     const rec = this.record(accountId);
-    const url = toChineseFlowUrl(rec.lastProjectUrl);
+    const firstPending = this.dispatchable(accountId)[0];
+    const slotKind: FlowWorkbenchKind = firstPending
+      ? this.getTabKind(this.getTabOfRow(firstPending.id))
+      : (this.settings.workbenchKind || 'video');
+    const url = toChineseFlowUrl(slotKind === 'image' ? (rec.lastImageProjectUrl || rec.lastProjectUrl) : rec.lastProjectUrl);
     const port = await getPort();
     const autoPopups = Boolean(this.settings.autoDismissPopups);
     const bgLaunch = Boolean(this.settings.backgroundLaunch);
     ensureSilentDownloadPrefs(profileRoot, autoPopups);
     const slot: Slot = {
-      accountId, email, phase: 'launching', port, profileRoot,
+      accountId, email, kind: slotKind, phase: 'launching', port, profileRoot,
       downloadDir: getProfileDownloadDir(profileRoot),
       points: null, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [], assignedTotal: 0, chunkRowIds: [], chunkPaths: {}, chunkEndPaths: {},
       chunkSuccess: 0, chunkFail: 0, finalizing: new Map(), startedAt: now(), lastProgressAt: now(), busy: false,
-      triedLastUrl: !!rec.lastProjectUrl, newProjectTries: 0, worked: false,
+      triedLastUrl: Boolean(slotKind === 'image' ? (rec.lastImageProjectUrl || rec.lastProjectUrl) : rec.lastProjectUrl), newProjectTries: 0, worked: false,
     };
     this.slots.set(accountId, slot);
     this.accountStates[accountId] = { state: 'active', assignedCount: 0, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [] };
     rec.lastRunAt = now();
-    this.log(`🌐 启动 ${email}${rec.lastProjectUrl ? '（打开上次的项目）' : (this.settings.autoCreateFirstProject ? '（首次运行，将自动新建项目）' : '（首次运行，等待手动进入项目）')}${bgLaunch ? ' [后台静默]' : ''}`);
+    const kindBadge = slotKind === 'image' ? ' [🖼生图·CDP直控]' : '';
+    this.log(`🌐 启动 ${email}${kindBadge}${slot.triedLastUrl ? '（打开上次的项目）' : (this.settings.autoCreateFirstProject ? '（首次运行，将自动新建项目）' : '（首次运行，等待手动进入项目）')}${bgLaunch ? ' [后台静默]' : ''}`);
 
     const disabledFeatures = [
       'CalculateNativeWinOcclusion',
@@ -5435,6 +5648,8 @@ export class FlowPoolManager {
       background: bgLaunch,
       extraArgs: [
         '--lang=zh-CN',
+        // 生图模式使用 CDP 原生直控，临时屏蔽扩展注入（不卸载 FlowCue，不影响视频模式），避免扩展篡改页面触发 Google Flow「异常活动」风控
+        ...(slotKind === 'image' ? ['--disable-extensions'] : []),
         // 多个窗口互相遮挡时也要保持运行，否则插件的定时器与 Angular 渲染会被降速导致卡住
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
@@ -5457,8 +5672,13 @@ export class FlowPoolManager {
     if (this.settings.showSwitcher === true) {
       import('@main/helpers/browserSwitcherManager').then((m) => m.openBrowserSwitcher()).catch(() => { });
     }
-    slot.phase = 'waiting_plugin';
-    slot.message = '等待插件连接（请确认这个浏览器已安装 FlowCue 插件）';
+    if (slot.kind === 'image') {
+      slot.phase = 'probing';
+      slot.message = '正在打开 Flow 生图项目页（CDP 原生直控，无需 FlowCue 插件）…';
+    } else {
+      slot.phase = 'waiting_plugin';
+      slot.message = '等待插件连接（请确认这个浏览器已安装 FlowCue 插件）';
+    }
     this.emit();
     return true;
   }
@@ -5510,8 +5730,8 @@ export class FlowPoolManager {
     slot.busy = true;
     const pid = slot.pid || singletonPid(slot.profileRoot) || undefined;
     const actuallyWorked = slot.worked && slot.assignedTotal > 0;
-    // 关闭浏览器前，先确保本槽位正在落盘、浏览器活动下载以及磁盘 .crdownload 临时文件全部完成（仅在真正提交过任务、非手动停止且浏览器存活时执行）
-    if (this.running && actuallyWorked && pid && isPidAlive(pid)) {
+    // 关闭浏览器前，先确保本槽位正在落盘、浏览器活动下载以及磁盘 .crdownload 临时文件全部完成（仅视频模式或非手动停止且浏览器存活时执行）
+    if (slot.kind !== 'image' && this.running && actuallyWorked && pid && isPidAlive(pid)) {
       if (slot.finalizing.size > 0) {
         slot.message = '⏳ 正在等待视频保存完成后再关闭浏览器…';
         this.emit();
@@ -5531,8 +5751,8 @@ export class FlowPoolManager {
         }
       }
     }
-    // 关闭浏览器前，再读取一次最终剩余积分与每日更新时间（若刚在几秒内强制读过最新积分则直接复用，避免重复点开菜单）
-    if (this.running && actuallyWorked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
+    // 关闭浏览器前，再读取一次最终剩余积分与每日更新时间（生图模式无积分可读，直接跳过）
+    if (slot.kind !== 'image' && this.running && actuallyWorked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
       const freshReadAt = Number((slot as any)._freshPointsReadAt) || 0;
       if (freshReadAt > 0 && now() - freshReadAt < 8_000 && slot.points != null) {
         const rec = this.record(slot.accountId);
@@ -5638,6 +5858,26 @@ export class FlowPoolManager {
       for (const slot of [...this.slots.values()]) {
         await this.checkSlotHealth(slot);
       }
+      // 自愈兜底：若存在已被标记为 running/assigned、但没有任何活跃浏览器槽位认领的孤儿行，自动退回 pending，杜绝窗口已关但界面一直显示「生成中」
+      const ownedIds = this.getInFlightRowIds();
+      let recoveredOrphans = 0;
+      for (const t of this.ensureTaskTabs()) {
+        if (!t.running || t.paused) continue;
+        for (const r of t.rows) {
+          if ((r.status === 'running' || r.status === 'assigned') && !ownedIds.has(r.id)) {
+            r.status = 'pending';
+            r.accountId = undefined;
+            r.accountEmail = undefined;
+            r.dispatchedPrompt = undefined;
+            r.message = '🔄 原窗口已关闭，已自动退回队列等待重新分配';
+            recoveredOrphans++;
+          }
+        }
+      }
+      if (recoveredOrphans > 0) {
+        this.log(`♻️ 检测到 ${recoveredOrphans} 条孤儿「生成中」任务（原窗口已关闭），已自动退回队列继续生成`, 'warn');
+        this.save();
+      }
       for (const slot of [...this.slots.values()]) {
         if (!slot.busy && this.slots.has(slot.accountId)) {
           slot.busy = true;
@@ -5673,8 +5913,14 @@ export class FlowPoolManager {
         pages[0];
       slot.currentUrl = flow.url;
       slot.pageWsUrl = flow.webSocketDebuggerUrl;
-      if (this.settings.autoDismissPopups && slot.pageWsUrl && isFlowUrl(flow.url)) {
-        await evaluate(slot.pageWsUrl, dismissFlowOnboardingExpression, 3000).catch(() => { });
+      if (slot.pageWsUrl && isFlowUrl(flow.url)) {
+        const claimRes = await evaluate(slot.pageWsUrl, claimFlowRewardCreditsExpression, 3000).catch(() => null);
+        if (claimRes?.claimed) {
+          slot.lastProgressAt = now();
+          this.log(`🎁 ${slot.email} 检测到奖励点数弹窗，已自动点击「${claimRes.text || '领取奖励点数'}」`, 'success');
+        } else if (this.settings.autoDismissPopups) {
+          await evaluate(slot.pageWsUrl, dismissFlowOnboardingExpression, 3000).catch(() => { });
+        }
       }
       const pid = extractProjectId(flow.url);
       if (pid) {
@@ -5770,7 +6016,7 @@ export class FlowPoolManager {
         let detail = '页面未能进入就绪状态';
         if (isGoogleAuthUrl(url)) {
           detail = '停留在谷歌账号验证/登录页';
-        } else if (!slot.clientId) {
+        } else if (slot.kind !== 'image' && !slot.clientId) {
           detail = '插件未连接或页面未进入 Flow';
         } else if (!this.onProjectPage(slot)) {
           detail =
@@ -5789,7 +6035,7 @@ export class FlowPoolManager {
       }
     }
     // 兜底守护：如果本批所有任务都已落盘完成（无任何 running/assigned 行、finalizing 为空且无进行中下载），但插件未发回 hosted_batch_finished（例如连接闪断或页面卡在收尾），超过 12 秒自动触发收尾关窗
-    if (slot.phase === 'running' && slot.chunkRowIds.length > 0 && slot.finalizing.size === 0) {
+    if (slot.kind !== 'image' && slot.phase === 'running' && slot.chunkRowIds.length > 0 && slot.finalizing.size === 0) {
       const allSettled = slot.chunkRowIds.every((id) => {
         const r = this.rowById(id);
         return !r || (r.status !== 'running' && r.status !== 'assigned');
@@ -5922,6 +6168,11 @@ export class FlowPoolManager {
     if (this.paused) {
       slot.phase = 'idle';
       slot.message = '已暂停';
+      return;
+    }
+
+    if (slot.kind === 'image') {
+      await this.advanceImageSlot(slot);
       return;
     }
 
@@ -6633,7 +6884,412 @@ export class FlowPoolManager {
    * 2. 次要根据「最近使用时间 (lastUsedAt) / 耗尽时间 (exhaustedAt) + 冷却小时数 (exhaustedCooldownHours)」兜底：
    *    - 当账号尚未记录到 pointsResetTime 时，按实际最后一次使用/耗尽时间 + 冷却小时数计算剩余冷却时间。
    */
-  private getAccountCooldownStatus(id: number): {
+  /**
+   * 原生 Chrome CDP 生图槽位执行流（零 FlowCue 插件依赖）：
+   * - 支持 0 张（纯文生图）/ 1 张 / 多张参考图
+   * - 无积分可读：持续按单号页内并发（1～6）流水线生图，直到任务全部完成、达到自定义上限或页面报错额度耗尽后自动冷却换号
+   * - 多张输出（x1~x4）按与视频完全一致的 groupFolderName 目录平铺落盘，不额外建子文件夹
+   */
+  private async advanceImageSlot(slot: Slot) {
+    this.syncToActiveTab();
+    const s = this.settings;
+    const perAccCap = Math.max(0, Math.floor(Number(s.imageMaxPerAccount ?? 0) || 0));
+    if (perAccCap > 0 && slot.assignedTotal + slot.failCount >= perAccCap) {
+      this.log(`✅ ${slot.email} 已达单账号生图上限 ${perAccCap} 条，关闭浏览器换下一个账号`, 'success');
+      await this.closeSlot(slot, 'finished', `已达本次生图上限 ${perAccCap} 条`);
+      return;
+    }
+
+    const allPending = this.dispatchable().filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'image');
+    const pendingForSlot = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'image');
+    if (!pendingForSlot.length) {
+      if (!allPending.length) {
+        await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', '生图任务已全部完成');
+      } else {
+        this.log(`🔄 ${slot.email} 剩余 ${allPending.length} 条待重试生图任务需换其他账号，关闭当前浏览器切换新账号`);
+        await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', '剩余重试生图任务需换其他账号');
+      }
+      return;
+    }
+
+    // 1) 必须拿到 pageWsUrl 并进入 Flow 项目页
+    if (!slot.pageWsUrl) {
+      await this.refreshPages().catch(() => {});
+    }
+    if (!slot.pageWsUrl) {
+      slot.phase = 'probing';
+      slot.message = '等待 Chrome 页面就绪…';
+      return;
+    }
+    if (slot.currentUrl && !isFlowUrl(slot.currentUrl) && !isGoogleAuthUrl(slot.currentUrl) && now() - slot.startedAt > 12_000) {
+      const recNav = this.record(slot.accountId);
+      await navigate(slot.pageWsUrl, toChineseFlowUrl(recNav.lastImageProjectUrl || recNav.lastProjectUrl)).catch(() => {});
+      return;
+    }
+    if (!this.onProjectPage(slot)) {
+      await this.ensureProject(slot);
+      return;
+    }
+
+    const uiReady = await this.waitForProjectUiReady(slot, 25_000);
+    if (!uiReady) {
+      if (!this.onProjectPage(slot)) await this.ensureProject(slot);
+      return;
+    }
+
+    const rec = this.record(slot.accountId);
+    if (slot.currentUrl && extractProjectId(slot.currentUrl)) {
+      const normUrl = toChineseFlowUrl(slot.currentUrl);
+      if (rec.lastImageProjectUrl !== normUrl) {
+        const prevPid = extractProjectId(rec.lastImageProjectUrl);
+        const curPid = extractProjectId(normUrl);
+        rec.lastImageProjectUrl = normUrl;
+        if (prevPid && curPid && prevPid !== curPid) {
+          rec.imageProjectUploadedImages = [];
+        }
+      }
+    }
+
+    // 2) 预选本批生图任务（先检查是否可以复用已上传参考图，否则按「每批前清空项目旧内容」先清旧媒体；清空后再重算最终 chunk，杜绝多窗口并发抢同一行）
+    const inPageConc = Math.max(1, Math.min(6, Math.floor(Number(s.imagePerAccountConcurrency) || 3)));
+    const roundBatchSize = Math.max(4, inPageConc * 3);
+    const remainCap = perAccCap > 0 ? Math.max(0, perAccCap - slot.assignedTotal) : roundBatchSize;
+    const targetTabId = pendingForSlot[0].tabId;
+    const preSameTab = pendingForSlot.filter((r) => r.tabId === targetTabId);
+    const preIdleSlots = [...this.slots.values()].filter(
+      (x) => x.kind === 'image' && x.phase !== 'closing' && !(x as any)._closing && !x.chunkRowIds.length,
+    ).length;
+    const preFairCap = preIdleSlots > 1 ? Math.max(1, Math.ceil(preSameTab.length / preIdleSlots)) : roundBatchSize;
+    const preWant = Math.min(roundBatchSize, preFairCap, remainCap, preSameTab.length);
+    if (preWant <= 0) {
+      slot.phase = 'idle';
+      return;
+    }
+    const preChunk = preSameTab.slice(0, preWant);
+
+    // 2.5) 照搬视频模式「每批前清空项目旧内容（clearBeforeBatch）」：
+    // 若本批任务所需的参考图已全部存在于当前项目内，智能跳过清空直接复用；否则进入项目先清空旧媒体，防止老项目堆满旧图变卡
+    const imgUploadedSet = new Set(
+      (Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : [])
+        .map((k) => String(k || '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const chunkRefKeys = [...new Set(preChunk.flatMap((r) => this.getRowUploadKeys(r)))];
+    const canReuseImgRefs = chunkRefKeys.length > 0 && chunkRefKeys.every((k) => imgUploadedSet.has(k));
+    if (canReuseImgRefs) {
+      this.log(`♻️ ${slot.email} 当前项目已存有本批参考图（${chunkRefKeys.join('、')}），跳过清空项目直接复用！`, 'info');
+    } else if (this.settings.clearBeforeBatch) {
+      slot.phase = 'probing';
+      slot.message = '🧹 正在清空项目里的旧图片/旧媒体…';
+      this.emit();
+      let clearRemain = 0;
+      try {
+        const cr = await clearFlowMediaOnImagePage(slot.pageWsUrl);
+        clearRemain = cr.after;
+        if (cr.before > 0) {
+          this.log(
+            `🧹 ${slot.email} 生图前已清空项目旧内容（${cr.before} → ${cr.after} 个）${cr.ok ? '' : `，${cr.note || '部分未删掉'}`}`,
+            cr.ok ? 'info' : 'warn',
+          );
+        }
+      } catch (e: any) {
+        clearRemain = 1;
+        this.log(`⚠️ ${slot.email} 清空项目旧内容失败：${e?.message || e}（继续生成）`, 'warn');
+      }
+      if (!this.slots.has(slot.accountId) || !this.running) return;
+      if (clearRemain === 0) {
+        rec.imageProjectUploadedImages = [];
+        this.save();
+      } else if (slot.worked && slot.newProjectTries < 3) {
+        // 已跑过上一轮且未能清干净，自动新建干净项目隔离批次
+        this.log(`🗂 ${slot.email} 上一批旧媒体未能清空（剩 ${clearRemain} 个），自动新建干净项目继续生图…`, 'warn');
+        rec.lastImageProjectUrl = undefined;
+        rec.imageProjectUploadedImages = [];
+        slot.readyProjectId = undefined;
+        this.save();
+        await this.ensureProject(slot);
+        return;
+      }
+    }
+
+    // 清空完成后重新实时领取仍处于 pending 的任务，杜绝多窗口同时清空时重复抢走同一行！
+    const freshPendingForSlot = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'image');
+    if (!freshPendingForSlot.length) {
+      slot.phase = 'idle';
+      return;
+    }
+    const finalTabId = freshPendingForSlot[0].tabId;
+    const sameTabPending = freshPendingForSlot.filter((r) => r.tabId === finalTabId);
+    const idleImageSlots = [...this.slots.values()].filter(
+      (x) => x.kind === 'image' && x.phase !== 'closing' && !(x as any)._closing && !x.chunkRowIds.length,
+    ).length;
+    const fairCap = idleImageSlots > 1 ? Math.max(1, Math.ceil(sameTabPending.length / idleImageSlots)) : roundBatchSize;
+    const want = Math.min(roundBatchSize, fairCap, remainCap, sameTabPending.length);
+    if (want <= 0) {
+      slot.phase = 'idle';
+      return;
+    }
+    const chunk = sameTabPending.slice(0, want);
+    const ownerTab = (finalTabId ? this.ensureTaskTabs().find((t) => t.id === finalTabId) : undefined) || this.getActiveTab();
+    const outDir = this.getEffectiveOutputDirForTab(ownerTab, true) || this.ensureActiveBatchDir();
+
+    const chunkId = `himg_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    slot.chunkId = chunkId;
+    slot.chunkRowIds = chunk.map((r) => r.id);
+    slot.chunkPaths = {};
+    slot.chunkEndPaths = {};
+    slot.chunkSuccess = 0;
+    slot.chunkFail = 0;
+    slot.worked = true;
+    slot.assignedTotal += chunk.length;
+    slot.phase = 'running';
+    slot.lastProgressAt = now();
+
+    const taskItems: FlowImageTaskItem[] = [];
+    for (const r of chunk) {
+      r.status = 'running';
+      r.accountId = slot.accountId;
+      r.accountEmail = slot.email;
+      r.dispatchedPrompt = r.prompt;
+      r.dispatchedPromptVersion = r.activePromptVersion || 1;
+      const mDir = ownerTab.materialDir || s.materialDir;
+      if (this.isRowMissingAssets(r, true) && mDir) {
+        findAssets([r], mDir, true);
+      }
+      const refPaths: string[] = [];
+      const addRef = (p?: string, flipped?: string): string | undefined => {
+        const src = flipped && existsSync(flipped) ? flipped : p;
+        if (!src || !existsSync(src)) return undefined;
+        try {
+          const copy = makeUploadCopy(src, getFlowPoolDir());
+          refPaths.push(copy);
+          return copy;
+        } catch {
+          refPaths.push(src);
+          return src;
+        }
+      };
+      if (r.imagePath) {
+        const c1 = addRef(r.imagePath, r.flippedPath);
+        if (c1) { slot.chunkPaths[r.id] = c1; r.uploadName = basename(c1); }
+      }
+      if (r.endImagePath) {
+        const c2 = addRef(r.endImagePath, r.endFlippedPath);
+        if (c2) { slot.chunkEndPaths[r.id] = c2; r.endUploadName = basename(c2); }
+      }
+      if (Array.isArray(r.extraImagePaths) && r.extraImagePaths.length) {
+        const extraUploads: string[] = [];
+        for (const ep of r.extraImagePaths) {
+          const ce = addRef(ep);
+          if (ce) extraUploads.push(basename(ce));
+        }
+        r.extraUploadNames = extraUploads;
+      }
+      r.message = refPaths.length > 0 ? `🖼 排队生图（${refPaths.length} 张参考图 · ${slot.email}）…` : `🖼 排队纯文生图（${slot.email}）…`;
+      taskItems.push({
+        row: r,
+        refUploadPaths: refPaths,
+        outputDir: outDir,
+        keepOld: r.replaceOld === false,
+      });
+    }
+    this.syncSlotProgress(slot);
+    this.save();
+    this.emit(true);
+
+    const knownUploaded = new Set<string>(
+      (Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : [])
+        .map((k) => String(k || '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const slotDownloadDir = join(getFlowPoolDir(), 'image_downloads', `acc_${slot.accountId}`);
+
+    const batchRes = await runFlowImageBatchOnSlot(
+      slot.pageWsUrl,
+      taskItems,
+      {
+        model: s.imageModel || 'nano_banana_2_1',
+        thinkingLevel: s.imageThinkingLevel || 'low',
+        aspectRatio: s.imageAspectRatio || '9:16',
+        count: (s.imageCount || 1) as 1 | 2 | 3 | 4,
+        downloadRes: s.imageDownloadRes || '2K',
+        fallback1k: Boolean(s.imageFallback1k ?? false),
+        perAccountConcurrency: inPageConc,
+        submitDelaySec: s.imageSubmitDelaySec ?? 20,
+        autoFlipOnReject: Boolean(s.autoFlipOnReject),
+      },
+      {
+        accountEmail: slot.email,
+        projectUrl: toChineseFlowUrl(slot.currentUrl || rec.lastImageProjectUrl),
+        slotDownloadDir,
+        knownUploadedNames: knownUploaded,
+        initialAbnormalHits: slot.imageAbnormalHits || 0,
+        abnormalSwitchThreshold: 20,
+        onAbnormalHit: (hits) => {
+          slot.imageAbnormalHits = hits;
+        },
+        isAborted: () => !this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || Boolean((slot as any)._closing),
+        onLog: (msg, level) => this.log(msg, level || 'info'),
+        onProgress: (msg) => {
+          slot.message = msg;
+          slot.lastProgressAt = now();
+          this.emit();
+        },
+        onUploadedNames: (names) => {
+          const cur = Array.isArray(rec.imageProjectUploadedImages) ? [...rec.imageProjectUploadedImages] : [];
+          for (const n of names) {
+            const k = n.toLowerCase();
+            if (!cur.includes(k)) cur.push(k);
+          }
+          rec.imageProjectUploadedImages = cur.slice(-80);
+          this.save();
+        },
+        onRowStarted: (rowId, msg) => {
+          const r = this.rowById(rowId);
+          if (r) {
+            r.message = msg;
+            slot.lastProgressAt = now();
+            this.emit();
+          }
+        },
+        onRowProgress: (rowId, msg) => {
+          const r = this.rowById(rowId);
+          if (r) {
+            r.message = msg;
+            slot.lastProgressAt = now();
+            this.emit();
+          }
+        },
+        onRowSettled: (res) => {
+          const r = this.rowById(res.rowId);
+          slot.lastProgressAt = now();
+          if (!r) return;
+          if (res.ok && res.savedPaths.length > 0) {
+            slot.doneCount++;
+            slot.chunkSuccess++;
+            this.consecutiveFailures = 0;
+            const tk = todayKey();
+            if (rec.imageDayKey !== tk) {
+              rec.imageDayKey = tk;
+              rec.imageDayGenerated = 0;
+            }
+            rec.imageDayGenerated = (rec.imageDayGenerated || 0) + 1;
+            rec.imageTotalGenerated = (rec.imageTotalGenerated || 0) + 1;
+
+            const allImgs = findGeneratedImagePaths(outDir, r.groupName);
+            r.status = 'done';
+            r.outputPath = res.savedPaths[0];
+            r.outputPaths = allImgs.length ? allImgs : res.savedPaths;
+            r.forceRegenerate = false;
+            r.dispatchedPrompt = undefined;
+            r.roundDone = (r.roundDone || 0) + 1;
+            r.updatedAt = now();
+            r.message = `✅ 已保存 ${res.savedPaths.length} 张（${s.imageDownloadRes || '2K'} · ${slot.email}）`;
+            this.log(`✅ ${r.groupName} 生图完成：已保存 ${res.savedPaths.length} 张（${slot.email} · 今日累计 ${rec.imageDayGenerated} 条）`, 'success');
+          } else if (res.notSubmitted) {
+            // 账号限额/异常/中断导致未提交，无损退回队列换号重试
+            slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+            r.status = 'pending';
+            r.accountId = undefined;
+            r.accountEmail = undefined;
+            r.dispatchedPrompt = undefined;
+            r.message = res.error ? `🔄 ${res.error}（正自动换号继续）` : '🔄 正自动换号继续…';
+          } else if (res.errorKind === 'upload_policy') {
+            slot.failCount++;
+            slot.chunkFail++;
+            if (s.autoFlipOnReject && r.imagePath && !r.flippedPath) {
+              flipImage(r.imagePath, getFlowPoolDir())
+                .then((fp) => { if (fp) r.flippedPath = fp; })
+                .catch(() => {});
+            }
+            this.failUploadRow(r, slot.accountId, res.error || '参考图上传被拒');
+          } else {
+            slot.failCount++;
+            slot.chunkFail++;
+            this.failRow(r, res.error || '生图失败', true, slot.accountId);
+          }
+          this.syncSlotProgress(slot);
+          this.save();
+          this.emit();
+        },
+      },
+    );
+
+    // 兜底防卡死：若本批仍有尚未结算的 running/assigned 行（例如设置面板或 CDP 提前报错中断），立即无损退回 pending 队列
+    for (const r of chunk) {
+      if (r.status === 'running' || r.status === 'assigned') {
+        slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+        r.status = 'pending';
+        r.accountId = undefined;
+        r.accountEmail = undefined;
+        r.dispatchedPrompt = undefined;
+        r.message = batchRes.stopMessage ? `🔄 ${batchRes.stopMessage}（正自动换号重试）` : '🔄 本号中断，已退回队列换号重试';
+      }
+    }
+
+    // 清理本批状态，准备进入下一轮或换号关闭
+    slot.chunkRowIds = [];
+    slot.chunkPaths = {};
+    slot.chunkEndPaths = {};
+    slot.chunkId = undefined;
+    slot.phase = 'idle';
+    slot.busy = false;
+    slot.lastProgressAt = now();
+    this.syncSlotProgress(slot);
+    this.save();
+
+    if (!this.slots.has(slot.accountId) || !this.running) return;
+
+    if (batchRes.stopReason === 'abnormal') {
+      this.markAbnormal(slot.accountId, 'inc', 0);
+      this.log(`🚨 ${slot.email} 生图累计触发 ${slot.imageAbnormalHits || 20} 次异常提醒（已达 20 次上限），本号已生成的图片已全部下载完成，关闭浏览器自动换下一个账号`, 'error');
+      await this.closeSlot(slot, 'cooldown', batchRes.stopMessage || `🚨 累计异常 ${slot.imageAbnormalHits || 20} 次`);
+      return;
+    }
+    if (batchRes.stopReason === 'res_locked') {
+      rec.imageExhaustedAt = now();
+      this.log(`🔒 ${slot.email} 当前账号方案不支持 ${s.imageDownloadRes || '2K'} 且已关闭 1K 兜底，今日生图跳过此号并自动换下一个账号`, 'warn');
+      this.save(true);
+      await this.closeSlot(slot, 'skipped', batchRes.stopMessage || `不支持 ${s.imageDownloadRes || '2K'}（未开 1K 兜底）`);
+      return;
+    }
+    if (batchRes.stopReason === 'quota_exhausted') {
+      rec.imageExhaustedAt = now();
+      const todayGen = rec.imageDayKey === todayKey() ? (rec.imageDayGenerated || 0) : slot.doneCount;
+      this.log(`🪫 ${slot.email} 今日生图额度已耗尽（实测本次完成 ${slot.doneCount} 条 / 今日共 ${todayGen} 条），冷却并自动换下一个账号`, 'warn');
+      this.save(true);
+      await this.closeSlot(slot, 'exhausted', `生图额度耗尽（今日共 ${todayGen} 条）`);
+      return;
+    }
+    if (batchRes.stopReason === 'cdp_lost') {
+      await this.failAccount(slot, batchRes.stopMessage || '生图页面连接中断');
+      return;
+    }
+
+    // 本轮顺利结束且未耗尽额度：如果还有待生图且未到上限，tick() 下一次（2秒内）会自动无缝续领下一批！
+    const nextPending = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'image');
+    if (!nextPending.length || (perAccCap > 0 && slot.assignedTotal + slot.failCount >= perAccCap)) {
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', nextPending.length ? `已达单号上限 ${perAccCap} 条` : '生图任务已全部完成');
+    }
+  }
+
+  private getActiveDispatchKind(onlyTabId?: string): FlowWorkbenchKind {
+    if (onlyTabId) {
+      const t = this.ensureTaskTabs().find((x) => x.id === onlyTabId);
+      if (t) return this.getTabKind(t);
+    }
+    const runningTabs = this.ensureTaskTabs().filter((t) => t.running && !t.paused);
+    if (runningTabs.length > 0) {
+      if (runningTabs.every((t) => this.getTabKind(t) === 'image')) return 'image';
+      if (runningTabs.every((t) => this.getTabKind(t) === 'video')) return 'video';
+    }
+    return this.settings.workbenchKind === 'image' ? 'image' : 'video';
+  }
+
+  /**
+   * 账号冷却与刷新状态判定（视频按积分/重置时间；生图无积分，按 imageExhaustedAt 冷却时间）
+   */
+  private getAccountCooldownStatus(id: number, forKind?: FlowWorkbenchKind): {
     inCooldown: boolean;
     untilTs: number;
     leftMs: number;
@@ -6641,6 +7297,7 @@ export class FlowPoolManager {
     refreshedSinceExhausted: boolean;
     message: string;
   } {
+    const kind = forKind || this.getActiveDispatchKind();
     const rec = this.record(id);
     const nowTs = now();
     const tk = todayKey(nowTs);
@@ -6659,6 +7316,36 @@ export class FlowPoolManager {
         refreshedSinceExhausted: false,
         message: `🚨 今日触发异常限制，当天暂停使用（次日自动复测）`,
       };
+    }
+
+    // 生图模式：不受视频积分耗尽影响，只看该号专属的 imageExhaustedAt 冷却
+    if (kind === 'image') {
+      const imgExhaustTs = rec.imageExhaustedAt || 0;
+      const cooldownMs = Math.max(0, this.settings.exhaustedCooldownHours) * 3600_000;
+      if (imgExhaustTs > 0 && cooldownMs > 0) {
+        if (nowTs - imgExhaustTs < cooldownMs) {
+          const untilTs = imgExhaustTs + cooldownMs;
+          const leftMs = untilTs - nowTs;
+          const leftH = Math.floor(leftMs / 3600_000);
+          const leftM = Math.max(1, Math.ceil((leftMs % 3600_000) / 60_000));
+          const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后再用` : `约 ${leftM} 分钟后再用`;
+          return {
+            inCooldown: true,
+            untilTs,
+            leftMs,
+            refreshedSinceExhausted: false,
+            message: `生图额度已用完，${timeDesc}`,
+          };
+        }
+        return {
+          inCooldown: false,
+          untilTs: 0,
+          leftMs: 0,
+          refreshedSinceExhausted: true,
+          message: '生图冷却已结束',
+        };
+      }
+      return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: false, message: '' };
     }
 
     const rt = normalizeResetTime24h(rec.pointsResetTime);
@@ -6747,11 +7434,15 @@ export class FlowPoolManager {
 
   /** 运行过程中实时检查冷却中的账号是否已跨过每日更新时间或冷却到期，自动转回 queued */
   private refreshCooldownAccounts() {
+    const kind = this.getActiveDispatchKind();
     for (const id of this.settings.accountIds) {
       if (this.accountStates[id]?.state === 'cooldown') {
-        const cd = this.getAccountCooldownStatus(id);
+        const cd = this.getAccountCooldownStatus(id, kind);
         if (!cd.inCooldown) {
-          if (cd.refreshedSinceExhausted) this.record(id).exhaustedAt = undefined;
+          if (cd.refreshedSinceExhausted) {
+            if (kind === 'image') this.record(id).imageExhaustedAt = undefined;
+            else this.record(id).exhaustedAt = undefined;
+          }
           this.accountStates[id] = { state: 'queued', message: cd.message || undefined };
         } else {
           this.accountStates[id].message = cd.message;
@@ -6760,9 +7451,13 @@ export class FlowPoolManager {
     }
   }
 
-  private hasAccountEnoughPoints(id: number): boolean {
-    const cost = Math.max(1, this.settings.costPerTask || 12);
+  private hasAccountEnoughPoints(id: number, forKind?: FlowWorkbenchKind): boolean {
+    const kind = forKind || this.getActiveDispatchKind();
     const rec = this.record(id);
+    if (kind === 'image') {
+      return !this.getAccountCooldownStatus(id, 'image').inCooldown;
+    }
+    const cost = Math.max(1, this.settings.costPerTask || 12);
     if (rec.lastPoints != null) return rec.lastPoints >= cost;
     return !rec.exhaustedAt;
   }
@@ -6820,9 +7515,10 @@ export class FlowPoolManager {
         Array.isArray(t.activeTargetRowIds) && t.activeTargetRowIds.length > 0
           ? new Set(t.activeTargetRowIds)
           : null;
+      const isImg = this.getTabKind(t) === 'image';
       const candidates = t.rows.filter((r) => {
         if (targetSet && !targetSet.has(r.id)) return false;
-        if (!r.imagePath || !r.prompt || !r.groupName) return false;
+        if (this.isRowMissingAssets(r, isImg) || !r.prompt || !r.groupName) return false;
         if (((r.uploadAttempts || 0) >= 5 || (r.uploadTimeoutAttempts || 0) >= 5) && (r.roundDone || 0) === 0) return false;
         return (r.roundDone || 0) < nextRound;
       });

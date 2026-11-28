@@ -598,20 +598,78 @@ export function claimInviteCodeForAccount(
     }
   }
 
+  // 建立 codeKey -> ownerEmailKey 映射，用于防止自兑（A -> A）以及互兑（A <-> B，Muse 会报“推荐码无效”）
+  const ownerEmailByCodeKey = new Map<string, string>();
+  for (const col of store.collectedInvites) {
+    const cKey = normalizeInviteCodeKey(col.code);
+    const oEmail = normalizeInviteEmail(col.email);
+    if (cKey && oEmail && !ownerEmailByCodeKey.has(cKey)) {
+      ownerEmailByCodeKey.set(cKey, oEmail);
+    }
+  }
+  for (const item of store.codes) {
+    const cKey = normalizeInviteCodeKey(item.code);
+    const oEmail = normalizeInviteEmail(item.ownerEmail || '');
+    if (cKey && oEmail) {
+      ownerEmailByCodeKey.set(cKey, oEmail);
+    }
+  }
+
   // 避免账号兑现自己生成的专属邀请码
   const selfOwnedCodeKeys = new Set<string>();
-  for (const col of store.collectedInvites) {
-    if (normalizeInviteEmail(col.email) === emailKey) {
-      selfOwnedCodeKeys.add(normalizeInviteCodeKey(col.code));
+  for (const [cKey, oEmail] of ownerEmailByCodeKey.entries()) {
+    if (oEmail === emailKey) {
+      selfOwnedCodeKeys.add(cKey);
+    }
+  }
+
+  // 统计每个账号已兑现/正在兑现的邀请码归属关系，禁止 A <-> B 互相兑现
+  const redeemedOrInFlightByEmail = new Map<string, Set<string>>();
+  const addRedeemedRelation = (redeemerEmail: string, usedCodeKey: string) => {
+    const rEmail = normalizeInviteEmail(redeemerEmail);
+    if (!rEmail || !usedCodeKey) return;
+    let set = redeemedOrInFlightByEmail.get(rEmail);
+    if (!set) {
+      set = new Set<string>();
+      redeemedOrInFlightByEmail.set(rEmail, set);
+    }
+    set.add(usedCodeKey);
+  };
+
+  for (const [rKey, rec] of Object.entries(store.redeemedAccounts)) {
+    addRedeemedRelation(rec.email || rKey, normalizeInviteCodeKey(rec.code));
+  }
+  for (const item of store.codes) {
+    const cKey = normalizeInviteCodeKey(item.code);
+    if (!cKey) continue;
+    for (const uEmail of item.usedEmails) {
+      addRedeemedRelation(uEmail, cKey);
+    }
+  }
+  for (const [rEmail, entry] of inFlightByEmail.entries()) {
+    addRedeemedRelation(rEmail, entry.codeKey);
+  }
+
+  // 若对方（otherEmail）已经兑现或正在兑现当前账号（emailKey）名下的任意邀请码，则当前账号不能再兑现对方的邀请码
+  const reciprocalBlockedOwners = new Set<string>();
+  for (const [otherEmail, usedCodeKeys] of redeemedOrInFlightByEmail.entries()) {
+    if (otherEmail === emailKey) continue;
+    for (const usedKey of usedCodeKeys) {
+      if (selfOwnedCodeKeys.has(usedKey)) {
+        reciprocalBlockedOwners.add(otherEmail);
+        break;
+      }
     }
   }
 
   // 收集全部符合本轮条件的可用候选码，并按「累计已用 + 当前并发占用」从少到多排序（优先使用次数少的邀请码）
+  // 在同负载下优先拆解潜在互兑风险（优先消耗会被其他尚未兑现账号互兑拦截的码，其次延伸单向环），避免批量互兑卡死
   interface CandidateCode {
     code: string;
     codeKey: string;
     totalLoad: number;
     batchLoad: number;
+    antiCyclePriority: number;
     origIndex: number;
   }
   const candidates: CandidateCode[] = [];
@@ -622,7 +680,10 @@ export function claimInviteCodeForAccount(
     if (allowedSet && !allowedSet.has(codeKey)) continue;
     if (options?.excludeCodeKeys?.has(codeKey)) continue;
     if (selfOwnedCodeKeys.has(codeKey)) continue;
-    if (item.ownerEmail && normalizeInviteEmail(item.ownerEmail) === emailKey) continue;
+
+    const ownerKey = ownerEmailByCodeKey.get(codeKey) || normalizeInviteEmail(item.ownerEmail || '');
+    if (ownerKey && ownerKey === emailKey) continue;
+    if (ownerKey && reciprocalBlockedOwners.has(ownerKey)) continue;
 
     const stats = resolveCodeStats(codeKey, ctx);
     if (stats.isHardExhausted) continue;
@@ -644,11 +705,31 @@ export function claimInviteCodeForAccount(
     const effectiveRemaining = Math.max(0, effectiveCap - totalLoad);
 
     if (effectiveRemaining > 0) {
+      let antiCyclePriority = 2;
+      if (ownerKey) {
+        const ownerUsedCodes = redeemedOrInFlightByEmail.get(ownerKey);
+        if (ownerUsedCodes && ownerUsedCodes.size > 0) {
+          antiCyclePriority = 1;
+          for (const usedKey of ownerUsedCodes) {
+            const targetOwner = ownerEmailByCodeKey.get(usedKey);
+            if (
+              targetOwner &&
+              targetOwner !== emailKey &&
+              !redeemedOrInFlightByEmail.has(targetOwner)
+            ) {
+              // 该码会因互兑限制被尚未兑现的 targetOwner 禁用，当前账号优先把它消耗掉，防止最后一人落单
+              antiCyclePriority = 0;
+              break;
+            }
+          }
+        }
+      }
       candidates.push({
         code: item.code,
         codeKey,
         totalLoad,
         batchLoad,
+        antiCyclePriority,
         origIndex: i,
       });
     }
@@ -658,6 +739,9 @@ export function claimInviteCodeForAccount(
     candidates.sort((a, b) => {
       if (a.totalLoad !== b.totalLoad) return a.totalLoad - b.totalLoad;
       if (a.batchLoad !== b.batchLoad) return a.batchLoad - b.batchLoad;
+      if (a.antiCyclePriority !== b.antiCyclePriority) {
+        return a.antiCyclePriority - b.antiCyclePriority;
+      }
       return a.origIndex - b.origIndex;
     });
     const best = candidates[0];

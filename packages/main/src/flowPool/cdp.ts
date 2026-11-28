@@ -219,14 +219,99 @@ export function toChineseFlowUrl(url?: string): string {
   return 'https://flow.google.com/?hl=zh-CN';
 }
 
-/** 自动关闭 Flow 页面上的更新宣传/欢迎引导弹窗及图片使用权确认框（如「Introducing Omni 1.2!」的「开始使用 / Get started」或「此图片的使用权」的「我同意 / I agree」按钮） */
+const FLOW_DIALOG_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], mat-dialog-container, .mat-mdc-dialog-container, .cdk-overlay-pane';
+const FLOW_OWN_OVERLAY_SELECTOR = '#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-fab';
+
+/**
+ * 页面内脚本片段：检测并自动点击 Flow 连续创作/奖励点数弹窗（如「领取 20 Flow 点数」里的「领取奖励点数」按钮），
+ * 以及领取后的确认弹窗（如「继续创作 / 知道了 / Done」）。
+ * 注意：优先点击领取按钮，避免误点左侧的「不用了 / No thanks / Dismiss」。
+ */
+const FLOW_CLAIM_REWARD_FN_SRC = `
+  const _isVisibleEl = (el) => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+  };
+  const _btnLabel = (b) => {
+    try {
+      const clone = b.cloneNode(true);
+      clone.querySelectorAll('mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, svg').forEach(el => el.remove());
+      const cleaned = (clone.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (cleaned) return cleaned;
+    } catch {}
+    return (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+  };
+  const _isActionableBtn = (b) =>
+    _isVisibleEl(b) &&
+    !b.disabled &&
+    b.getAttribute('aria-disabled') !== 'true' &&
+    !b.closest('${FLOW_OWN_OVERLAY_SELECTOR}');
+  const _CLAIM_EXACT_RE = /^(领取奖励点数|領取獎勵點數|领取点数|領取點數|领取奖励积分|領取獎勵積分|领取积分|領取積分|领取奖励|領取獎勵|立即领取|立即領取|领取\\s*\\d+\\s*(?:个|個)?\\s*(?:Flow\\s*)?(?:点数|點數|积分|積分)|Claim\\s+(?:reward|bonus)?\\s*credits|Claim\\s+rewards?|Claim\\s+points|Claim\\s+now|Claim\\s+\\d+\\s*(?:Flow\\s*)?credits)$/i;
+  const _REWARD_CTX_RE = /领取.*(?:Flow|点数|积分|奖励)|領取.*(?:Flow|點數|積分|獎勵)|连续创作|連續創作|解锁.*(?:奖励|点数|积分)|解鎖.*(?:獎勵|點數|積分)|Flow\\s*(?:点数|點數|credits)|Claim.*(?:Flow|credits|reward)|unlocked.*(?:reward|credits)|reward\\s*credits/i;
+  const _CLAIM_SHORT_RE = /^(领取|領取|Claim)$/i;
+  const _CLAIMED_CTX_RE = /(?:已领取|已領取|领取成功|領取成功|已发放|已發放|已到账|已到帳|credited|claimed).*(?:点数|點數|积分|積分|奖励|獎勵|credits|reward)|(?:点数|點數|积分|積分|奖励|獎勵|credits|reward).*(?:已领取|已領取|领取成功|領取成功|已发放|已發放|已到账|已到帳|credited|claimed)/i;
+  const _CLAIMED_ACK_RE = /^(继续创作|繼續創作|开始创作|開始創作|知道了|好的|确定|確定|完成|关闭|關閉|Continue\\s*creating|Start\\s*creating|Got\\s*it|Done|OK|Close)$/i;
+  const _tryClaimRewardDialog = () => {
+    const dialogs = Array.from(document.querySelectorAll('${FLOW_DIALOG_SELECTOR}'))
+      .filter((d) => _isVisibleEl(d) && !d.closest('${FLOW_OWN_OVERLAY_SELECTOR}'));
+    for (const dlg of dialogs) {
+      const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(_isActionableBtn);
+      const exactBtn = btns.find((b) => _CLAIM_EXACT_RE.test(_btnLabel(b)));
+      if (exactBtn) {
+        const text = _btnLabel(exactBtn);
+        exactBtn.click();
+        return { claimed: true, text };
+      }
+      const dlgText = (dlg.innerText || dlg.textContent || '').replace(/\\s+/g, ' ');
+      if (_REWARD_CTX_RE.test(dlgText)) {
+        const shortBtn = btns.find((b) => _CLAIM_SHORT_RE.test(_btnLabel(b)));
+        if (shortBtn) {
+          const text = _btnLabel(shortBtn);
+          shortBtn.click();
+          return { claimed: true, text };
+        }
+      }
+      if (_CLAIMED_CTX_RE.test(dlgText)) {
+        const ackBtn = btns.find((b) => _CLAIMED_ACK_RE.test(_btnLabel(b)));
+        if (ackBtn) {
+          const text = _btnLabel(ackBtn);
+          ackBtn.click();
+          return { claimed: true, text };
+        }
+      }
+    }
+    // 兜底：若该弹窗未标注标准 dialog role，直接按明确的「领取奖励点数」按钮文案匹配
+    const allBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(_isActionableBtn);
+    const fallbackBtn = allBtns.find((b) => _CLAIM_EXACT_RE.test(_btnLabel(b)));
+    if (fallbackBtn) {
+      const text = _btnLabel(fallbackBtn);
+      fallbackBtn.click();
+      return { claimed: true, text };
+    }
+    return { claimed: false };
+  };
+`;
+
+/** 自动点击 Flow 页面上的「领取奖励点数」弹窗（如连续创作 3 天解锁 20 Flow 点数），避免阻塞上传和生成 */
+export const claimFlowRewardCreditsExpression = `(() => {
+${FLOW_CLAIM_REWARD_FN_SRC}
+  return _tryClaimRewardDialog();
+})()`;
+
+/** 自动关闭 Flow 页面上的更新宣传/欢迎引导弹窗、奖励点数领取弹窗及图片使用权确认框（如「领取 20 Flow 点数」的「领取奖励点数」、「Introducing Omni 1.2!」的「开始使用 / Get started」或「此图片的使用权」的「我同意 / I agree」按钮） */
 export const dismissFlowOnboardingExpression = `(() => {
-  const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .mat-mdc-dialog-container, .cdk-overlay-pane')).filter(visible);
+${FLOW_CLAIM_REWARD_FN_SRC}
+  const claimed = _tryClaimRewardDialog();
+  if (claimed.claimed) return 'claimed';
+  const dialogs = Array.from(document.querySelectorAll('${FLOW_DIALOG_SELECTOR}'))
+    .filter((d) => _isVisibleEl(d) && !d.closest('${FLOW_OWN_OVERLAY_SELECTOR}'));
   for (const dlg of dialogs) {
-    const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(visible);
+    const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(_isActionableBtn);
     const btn = btns.find(b => {
-      const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      const t = _btnLabel(b);
       return /^(我同意|同意|我接受|接受|开始使用|開始使用|立即体验|立即體驗|知道了|我明白了|继续|繼續|I\\s*agree|Agree|Accept|Get started|Got it|Try it out|Dismiss)$/i.test(t);
     });
     if (btn) { btn.click(); return 'dismissed'; }
@@ -248,14 +333,19 @@ export const checkFlowProjectReadyExpression = `(() => {
     const st = getComputedStyle(el);
     return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
   };
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .mat-mdc-dialog-container, .cdk-overlay-pane')).filter(visible);
-  for (const dlg of dialogs) {
-    const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(visible);
-    const btn = btns.find(b => {
-      const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
-      return /^(我同意|同意|我接受|接受|开始使用|開始使用|立即体验|立即體驗|知道了|我明白了|继续|繼續|I\\s*agree|Agree|Accept|Get started|Got it|Try it out|Dismiss)$/i.test(t);
-    });
-    if (btn) { try { btn.click(); } catch {} }
+${FLOW_CLAIM_REWARD_FN_SRC}
+  const claimedReward = _tryClaimRewardDialog();
+  if (!claimedReward.claimed) {
+    const dialogs = Array.from(document.querySelectorAll('${FLOW_DIALOG_SELECTOR}'))
+      .filter((d) => visible(d) && !d.closest('${FLOW_OWN_OVERLAY_SELECTOR}'));
+    for (const dlg of dialogs) {
+      const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(_isActionableBtn);
+      const btn = btns.find(b => {
+        const t = _btnLabel(b);
+        return /^(我同意|同意|我接受|接受|开始使用|開始使用|立即体验|立即體驗|知道了|我明白了|继续|繼續|I\\s*agree|Agree|Accept|Get started|Got it|Try it out|Dismiss)$/i.test(t);
+      });
+      if (btn) { try { btn.click(); } catch {} }
+    }
   }
   const href = location.href || '';
   const inProject = /\\/project\\/[A-Za-z0-9_-]+/.test(href);
@@ -313,15 +403,19 @@ export const checkFlowProjectReadyExpression = `(() => {
   };
 })()`;
 
-/** 自动点击 Flow 首页的「新建项目」按钮（优先认 add 图标，其次认文字；若有宣传弹窗先顺手关掉） */
+/** 自动点击 Flow 首页的「新建项目」按钮（优先认 add 图标，其次认文字；若有奖励点数或宣传弹窗先顺手处理） */
 export const clickNewProjectExpression = `(async () => {
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+${FLOW_CLAIM_REWARD_FN_SRC}
   for (let i = 0; i < 40; i++) {
     if (location.pathname.includes('/project/')) return 'already';
-    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')).filter(visible);
+    const claimed = _tryClaimRewardDialog();
+    if (claimed.claimed) { await new Promise(r => setTimeout(r, 400)); continue; }
+    const dialogs = Array.from(document.querySelectorAll('${FLOW_DIALOG_SELECTOR}'))
+      .filter((d) => visible(d) && !d.closest('${FLOW_OWN_OVERLAY_SELECTOR}'));
     for (const dlg of dialogs) {
-      const dBtns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(visible);
-      const dBtn = dBtns.find(b => /^(开始使用|開始使用|立即体验|立即體驗|知道了|Get started|Got it|Try it out)$/i.test((b.innerText || b.textContent || '').trim()));
+      const dBtns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(_isActionableBtn);
+      const dBtn = dBtns.find(b => /^(开始使用|開始使用|立即体验|立即體驗|知道了|Get started|Got it|Try it out)$/i.test(_btnLabel(b)));
       if (dBtn) { dBtn.click(); await new Promise(r => setTimeout(r, 400)); }
     }
     const cands = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(visible);

@@ -50,15 +50,18 @@ const VALID_RUN_TYPES = new Set<TaskRunType>([
   'dreamina',
   'dreamina_G',
   'hailuo_G',
+  'dola_G',
+  'runninghub_G',
   'muse',
   'muse_invite',
   'muse_connect',
   'muse_disconnect',
   'muse_collect',
   'muse_privacy',
+  'muse_reset',
 ]);
 
-const HIGH_RISK_RUN_TYPES = new Set<TaskRunType>(['google_2fa', 'google_pwd', 'muse_disconnect']);
+const HIGH_RISK_RUN_TYPES = new Set<TaskRunType>(['google_2fa', 'google_pwd', 'muse_disconnect', 'muse_reset']);
 
 function normIdList(raw: unknown): number[] {
   if (!Array.isArray(raw)) return [];
@@ -448,7 +451,7 @@ export function createAccountHandlers(): Record<string, (body: any) => Promise<a
           throw new Error(`不支持的任务类型：${type}（可选：${Array.from(VALID_RUN_TYPES).join(', ')}）`);
         }
         if (HIGH_RISK_RUN_TYPES.has(type) && !body?.confirm) {
-          throw new Error(`任务 ${type} 会修改 Google 账号安全设置或解绑授权，请先向用户确认并传 confirm:true`);
+          throw new Error(`任务 ${type} 会修改账号安全设置、解绑授权或永久清空 Muse 数据，请先向用户确认并传 confirm:true`);
         }
         const ids = await resolveAccountIds(body);
         if (!ids.length) throw new Error('请指定 accountIds 或 emails');

@@ -1022,13 +1022,30 @@ export class FirefoxPoolManager {
     };
   }
 
-  async execInSpecificTab(ffInstanceId: string, tabId: number, code: string, timeoutMs = 15_000): Promise<any> {
+  async execInSpecificTab(
+    ffInstanceId: string,
+    tabId: number,
+    code: string,
+    timeoutMs = 15_000,
+    opts?: { fallbackUrl?: string },
+  ): Promise<any> {
     if (!this.server) throw new Error('通信服务未就绪');
     const ctrlId = this.controllerClientIdByInst.get(ffInstanceId);
     if (!ctrlId || !this.server.clients.has(ctrlId)) {
       throw new Error('Firefox 控制器未连接');
     }
-    const res = await this.server.call(ctrlId, 'ff_exec_in_tab', { tabId, code }, timeoutMs);
+    const wakeTimeoutMs = Math.max(2_000, Math.min(10_000, timeoutMs - 2_000));
+    const res = await this.server.call(
+      ctrlId,
+      'ff_exec_in_tab',
+      {
+        tabId,
+        code,
+        wakeTimeoutMs,
+        ...(opts?.fallbackUrl ? { fallbackUrl: opts.fallbackUrl } : {}),
+      },
+      timeoutMs,
+    );
     if (!res?.ok) {
       throw new Error(String(res?.error || 'Firefox 标签页脚本执行失败'));
     }
@@ -1669,13 +1686,46 @@ export class FirefoxPoolManager {
     return [];
   }
 
-  async execInAccountTab(accountId: number, code: string): Promise<any> {
+  async execInAccountTab(accountId: number, code: string, fallbackUrl = 'https://muse.ai/'): Promise<any> {
     if (!this.server) throw new Error('通信服务未就绪');
     const live = this.findLiveTabForAccount(accountId);
     if (!live?.tab?.tabId) throw new Error('该账号 Firefox 容器标签页尚未打开');
     const ctrlId = this.controllerClientIdByInst.get(live.ffInstanceId);
     if (!ctrlId) throw new Error('Firefox 控制器未连接');
-    return this.server.call(ctrlId, 'ff_exec_in_tab', { tabId: live.tab.tabId, code }, 15_000);
+    return this.server.call(
+      ctrlId,
+      'ff_exec_in_tab',
+      { tabId: live.tab.tabId, code, fallbackUrl, wakeTimeoutMs: 10_000 },
+      20_000,
+    );
+  }
+
+  /** 主动休眠指定闲置账号的后台容器标签以释放内存（再次使用时会自动刷新唤醒） */
+  async discardAccountTabs(accountIds: number[]): Promise<number> {
+    if (!this.server) return 0;
+    const byInst = new Map<string, { cookieStoreIds: string[]; containerNames: string[] }>();
+    for (const accId of accountIds) {
+      const b = this.getBinding(accId);
+      if (!b) continue;
+      if (!byInst.has(b.ffInstanceId)) {
+        byInst.set(b.ffInstanceId, { cookieStoreIds: [], containerNames: [] });
+      }
+      const bucket = byInst.get(b.ffInstanceId)!;
+      if (b.cookieStoreId) bucket.cookieStoreIds.push(b.cookieStoreId);
+      if (b.containerName) bucket.containerNames.push(b.containerName);
+    }
+    let discardedTotal = 0;
+    for (const [instId, bucket] of byInst.entries()) {
+      const ctrlId = this.controllerClientIdByInst.get(instId);
+      if (!ctrlId || !this.server.clients.has(ctrlId)) continue;
+      const res = await this.server
+        .call(ctrlId, 'ff_discard_tabs', bucket, 8_000)
+        .catch(() => null);
+      if (res?.ok) {
+        discardedTotal += Number(res.discardedCount) || 0;
+      }
+    }
+    return discardedTotal;
   }
 
   /**

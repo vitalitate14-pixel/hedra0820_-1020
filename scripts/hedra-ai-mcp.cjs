@@ -772,7 +772,7 @@ const TOOLS = [
   {
     name: 'hedra_account_tasks',
     description:
-      '账号批量任务与浏览器控制：启动任意账号任务(run：gmail/outlook/google/email/flow/heygen/dreamina/dreamina_G/hailuo_G/muse/muse_invite/muse_connect/muse_disconnect/muse_collect/muse_privacy/google_2fa/google_pwd)、停止运行中任务(stop)、重置状态(reset_status)、打开 Chrome 或火狐容器并支持一次打开多链接(open_browsers)、关闭 Chrome/火狐/全部(close_browsers)、批量开启 Chrome 开发者模式(enable_dev_mode)、账号情况检测(fb_ban_check_start/stop/status/history，支持自由勾选 FB封号/邮箱登录/Muse额度)。google_2fa / google_pwd / muse_disconnect 需先问用户确认并传 confirm:true。',
+      '账号批量任务与浏览器控制：启动任意账号任务(run：gmail/outlook/google/email/flow/heygen/dreamina/dreamina_G/hailuo_G/muse/muse_invite/muse_connect/muse_disconnect/muse_collect/muse_privacy/muse_reset/google_2fa/google_pwd)、停止运行中任务(stop)、重置状态(reset_status)、打开 Chrome 或火狐容器并支持一次打开多链接(open_browsers)、关闭 Chrome/火狐/全部(close_browsers)、批量开启 Chrome 开发者模式(enable_dev_mode)、账号情况检测(fb_ban_check_start/stop/status/history，支持自由勾选 FB封号/邮箱登录/Muse额度)。google_2fa / google_pwd / muse_disconnect / muse_reset 需先问用户确认并传 confirm:true。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -811,6 +811,7 @@ const TOOLS = [
             'muse_disconnect',
             'muse_collect',
             'muse_privacy',
+            'muse_reset',
           ],
           description: 'run 的任务类型',
         },
@@ -830,7 +831,7 @@ const TOOLS = [
         checkGmailLogin: { type: 'boolean', description: 'fb_ban_check_start 是否检测邮箱未登录/需验证（默认 true）' },
         checkMuseQuota: { type: 'boolean', description: 'fb_ban_check_start 是否同时检测 Muse 额度（默认 false）' },
         limit: { type: 'number', description: 'fb_ban_check_history 返回条数' },
-        confirm: { type: 'boolean', description: '高风险任务（google_2fa / google_pwd / muse_disconnect）需传 true' },
+        confirm: { type: 'boolean', description: '高风险任务（google_2fa / google_pwd / muse_disconnect / muse_reset）需传 true' },
       },
       required: ['action'],
     },

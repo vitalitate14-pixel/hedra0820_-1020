@@ -15,6 +15,8 @@ import { loginWithFlow } from './LoginWithFlow';
 import { loginWithHeygen } from './LoginWithHeygen';
 import { loginWithDreamina } from './LoginWithDreamina';
 import { loginWithHailuo } from './LoginWithHailuo';
+import { loginWithDola } from './LoginWithDola';
+import { loginWithRunningHub } from './LoginWithRunningHub';
 import {
   loginWithMuse,
   loginWithMuseCollect,
@@ -22,6 +24,7 @@ import {
   loginWithMuseDisableAiImprove,
   loginWithMuseDisconnect,
   loginWithMuseInvite,
+  loginWithMuseReset,
   type MuseBrowserSession,
   type MuseRunOptions,
 } from './LoginWithMuse';
@@ -32,7 +35,7 @@ import { BrowserSession } from '@main/modules/LoginCommon';
 import { loginWithEmail } from './LoginWithEmail';
 import { spawnFallbackOpen, isPidAlive, closeChromeProcess } from '@main/helpers/chromeOperator';
 import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
-import type { FirefoxVirtualBrowserSession } from '@main/firefoxPool/taskRunner';
+import { launchFirefoxContainerTask, type FirefoxVirtualBrowserSession } from '@main/firefoxPool/taskRunner';
 
 const DELETED_ACCOUNT_NOTE = '账号已注销';
 const QR_VERIFY_MARKER = '需要二维码验证';
@@ -104,12 +107,15 @@ export type TaskRunType =
   | 'dreamina'
   | 'dreamina_G'
   | 'hailuo_G'
+  | 'dola_G'
+  | 'runninghub_G'
   | 'muse'
   | 'muse_invite'
   | 'muse_connect'
   | 'muse_disconnect'
   | 'muse_collect'
-  | 'muse_privacy';
+  | 'muse_privacy'
+  | 'muse_reset';
 
 function isMuseTaskType(type?: TaskRunType): boolean {
   return (
@@ -118,7 +124,8 @@ function isMuseTaskType(type?: TaskRunType): boolean {
     type === 'muse_connect' ||
     type === 'muse_disconnect' ||
     type === 'muse_collect' ||
-    type === 'muse_privacy'
+    type === 'muse_privacy' ||
+    type === 'muse_reset'
   );
 }
 
@@ -469,6 +476,10 @@ export class TaskManager {
         loginExecutor = (acc, cb) => loginWithDreamina(acc, cb, 'google');
       } else if (type === 'hailuo_G') {
         loginExecutor = loginWithHailuo;
+      } else if (type === 'dola_G') {
+        loginExecutor = loginWithDola;
+      } else if (type === 'runninghub_G') {
+        loginExecutor = loginWithRunningHub;
       } else if (type === 'muse') {
         loginExecutor = (acc, cb) => loginWithMuse(acc, cb, runOptions);
       } else if (type === 'muse_invite') {
@@ -481,6 +492,11 @@ export class TaskManager {
         loginExecutor = (acc, cb) => loginWithMuseCollect(acc, cb, runOptions);
       } else if (type === 'muse_privacy') {
         loginExecutor = (acc, cb) => loginWithMuseDisableAiImprove(acc, cb, runOptions);
+      } else if (type === 'muse_reset') {
+        loginExecutor = (acc, cb) =>
+          runOptions?.resetBrowserEngine === 'firefox'
+            ? Promise.resolve(launchFirefoxContainerTask(acc, 'muse_reset', cb, runOptions))
+            : loginWithMuseReset(acc, cb, runOptions);
       } else {
         loginExecutor = loginWithEmail;
       }
@@ -545,7 +561,8 @@ export class TaskManager {
             (type === 'muse_connect' && runOptions?.autoCloseAfterConnect === true) ||
             (type === 'muse_disconnect' && runOptions?.autoCloseAfterDisconnect === true) ||
             (type === 'muse_collect' && runOptions?.autoCloseAfterCollect !== false) ||
-            (type === 'muse_privacy' && runOptions?.autoCloseAfterPrivacy !== false);
+            (type === 'muse_privacy' && runOptions?.autoCloseAfterPrivacy !== false) ||
+            (type === 'muse_reset' && runOptions?.autoCloseAfterReset !== false);
 
           if ((settings.autoCloseBrowserOnSuccess && !isMuseTask) || shouldCloseAfterMuseStep) {
             renderLog(`[TaskManager] ${account.email} (${type}) 触发完成后自动关窗`, 'info');

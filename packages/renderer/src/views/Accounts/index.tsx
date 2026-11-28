@@ -9,7 +9,7 @@ dayjs.locale('zh-cn');
 import { useDBSWR } from '@renderer/hooks/useDBSWR';
 import {
   Table, Input, InputNumber, Flex, Space, Tag, Spin, message, Button, Modal, Switch, Checkbox,
-  Tooltip, Divider, Select, Typography, Popover, Dropdown, App, Avatar, List, Slider, Pagination
+  Tooltip, Divider, Select, Typography, Popover, Dropdown, App, Avatar, List, Slider, Pagination, Radio
 } from 'antd';
 import type { ColumnsType, TableRowSelection } from 'antd/es/table/interface';
 import AddAccountsModal from './AddAccountsModal';
@@ -101,6 +101,9 @@ type ColumnVisibility = {
   museQuota: boolean;
   museCloudLink: boolean;
   googleMuseLink: boolean;
+  flowPoints: boolean;
+  flowResetTime: boolean;
+  flowLastUsed: boolean;
 };
 
 const DEFAULT_COLUMN_VISIBILITY: ColumnVisibility = {
@@ -127,6 +130,9 @@ const DEFAULT_COLUMN_VISIBILITY: ColumnVisibility = {
   museQuota: true,
   museCloudLink: true,
   googleMuseLink: true,
+  flowPoints: true,
+  flowResetTime: true,
+  flowLastUsed: true,
 };
 
 const heygenIconUrl = new URL('../../assets/icons/heygen.ico', import.meta.url).href;
@@ -196,6 +202,18 @@ const RUN_CONFIG = {
     tooltip: 'Hailuo 谷歌登录',
     icon: { type: 'image', src: hailuoIconUrl, alt: 'Hailuo' } as RunIconSource,
   },
+  dola_G: {
+    label: 'Dola - 谷歌一键登录/开通',
+    shortLabel: 'Dola·谷歌',
+    tooltip: '使用 Chrome 批量用 Google 账号自动登录/开通 Dola（自动确认 18+ 年龄弹窗，支持 Seedance 2.5 / 2.0）',
+    icon: { type: 'iconify', name: 'mdi:movie-open-star-outline', color: '#7c3aed' } as RunIconSource,
+  },
+  runninghub_G: {
+    label: 'RunningHub - 谷歌一键登录/开通',
+    shortLabel: 'RH·谷歌',
+    tooltip: '使用 Chrome 批量用 Google 账号自动登录/开通 RunningHub（自动勾选协议并顺手领取每日登录赠送积分）',
+    icon: { type: 'iconify', name: 'mdi:hub-outline', color: '#059669' } as RunIconSource,
+  },
   muse: {
     label: 'Muse - Chrome 批量注册（Gmail / Outlook）',
     shortLabel: 'Chrome注册',
@@ -252,6 +270,16 @@ const RUN_CONFIG = {
       alt: 'Muse Privacy',
     } as RunIconSource,
   },
+  muse_reset: {
+    label: 'Muse - 批量重置 Muse',
+    shortLabel: '重置Muse',
+    tooltip: 'Muse 设置 → 数据控制 → 点击「重置Muse」并输入智能体名称（默认 Muse）确认永久清空聊天记录、文件与任务（支持 Chrome 与 Firefox）',
+    icon: {
+      type: 'image',
+      src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="%23DC2626"/><path d="M12 5a7 7 0 1 1-6.2 10.2l1.6-.9A5.2 5.2 0 1 0 12 6.8v2.4L8.2 6 12 2.8V5z" fill="white"/></svg>',
+      alt: 'Muse Reset',
+    } as RunIconSource,
+  },
   google_2fa: {
     label: 'Google - 换2FA（二步验证）',
     shortLabel: '换2FA',
@@ -281,6 +309,7 @@ const ROW_RUN_ORDER: RunType[] = [
   'muse_disconnect',
   'muse_collect',
   'muse_privacy',
+  'muse_reset',
   'google_2fa',
   'google_pwd',
   'heygen',
@@ -292,6 +321,8 @@ const ROW_RUN_ORDER: RunType[] = [
   'dreamina',
   'dreamina_G',
   'hailuo_G',
+  'dola_G',
+  'runninghub_G',
 ];
 const renderRunIcon = (icon: RunIconSource, size: number) => {
   if (icon.type === 'iconify') {
@@ -332,6 +363,9 @@ const ColumnSettings = React.memo(({ columnVisibility, toggleColumnVisibility, o
   const items = useMemo(() => {
     const list = [
       { key: 'email', label: '邮箱' },
+      { key: 'flowPoints', label: 'Flow 积分' },
+      { key: 'flowResetTime', label: 'Flow 每日更新点数时间' },
+      { key: 'flowLastUsed', label: 'Flow 最近使用(轮换池)' },
       { key: 'password', label: '密码' },
       { key: 'twoFactor', label: '二步验证码' },
       { key: 'groupTags', label: '分组标签' },
@@ -4037,10 +4071,10 @@ export default function Accounts() {
   const handleMuseAutoClosePreset = useCallback((mode: 'all_close' | 'all_keep' | 'default') => {
     const next: MuseAutoCloseConfig =
       mode === 'all_close'
-        ? { signup: true, redeem: true, connect: true, disconnect: true, collect: true, privacy: true }
+        ? { signup: true, redeem: true, connect: true, disconnect: true, collect: true, privacy: true, reset: true }
         : mode === 'all_keep'
-          ? { signup: false, redeem: false, connect: false, disconnect: false, collect: false, privacy: false }
-          : { signup: false, redeem: false, connect: false, disconnect: false, collect: true, privacy: true };
+          ? { signup: false, redeem: false, connect: false, disconnect: false, collect: false, privacy: false, reset: false }
+          : { signup: false, redeem: false, connect: false, disconnect: false, collect: true, privacy: true, reset: true };
     (Object.keys(next) as Array<keyof MuseAutoCloseConfig>).forEach((k) => {
       writeMuseAutoCloseItem(k, next[k]);
     });
@@ -4074,6 +4108,10 @@ export default function Accounts() {
         ...RUN_CONFIG.muse_privacy,
         tooltip: `Muse 设置 → 数据控制 → 批量关闭「帮助改进我们的 AI 模型」开关（已关闭自动跳过，当前：${museAutoClose.privacy ? '运行完自动关窗' : '运行完不关闭'}）`,
       },
+      muse_reset: {
+        ...RUN_CONFIG.muse_reset,
+        tooltip: `Muse 设置 → 数据控制 → 批量「重置Muse」（输入智能体名称 Muse 永久清空数据，支持 Chrome / Firefox，当前：${museAutoClose.reset ? '运行完自动关窗' : '运行完不关闭'}）`,
+      },
     }),
     [museAutoClose],
   );
@@ -4092,6 +4130,7 @@ export default function Accounts() {
         { key: 'disconnect', badge: '断开', badgeColor: '#EF4444', title: '断开谷歌云端' },
         { key: 'collect', badge: '刮码', badgeColor: '#A855F7', title: '刮邀请码' },
         { key: 'privacy', badge: '隐私', badgeColor: '#0F766E', title: '关AI训练（数据控制）' },
+        { key: 'reset', badge: '重置', badgeColor: '#DC2626', title: '重置 Muse（数据控制）' },
       ];
       const enabledCount = items.filter((it) => museAutoClose[it.key]).length;
       return (
@@ -4235,6 +4274,18 @@ export default function Accounts() {
     open: false,
     tab: 'redeem',
     targetIds: [],
+  });
+
+  const [museResetModalState, setMuseResetModalState] = useState<{
+    open: boolean;
+    targetIds: number[];
+    agentName: string;
+    browserEngine: 'chrome' | 'firefox';
+  }>({
+    open: false,
+    targetIds: [],
+    agentName: 'Muse',
+    browserEngine: 'chrome',
   });
   const [batchPasswordModalState, setBatchPasswordModalState] = useState<{
     open: boolean;
@@ -4533,6 +4584,9 @@ export default function Accounts() {
       forceReCollect?: boolean;
       autoCloseAfterCollect?: boolean;
       autoCloseAfterPrivacy?: boolean;
+      autoCloseAfterReset?: boolean;
+      resetAgentName?: string;
+      resetBrowserEngine?: 'chrome' | 'firefox';
     },
   ) {
     if (!accountIDs.length) return;
@@ -4557,7 +4611,8 @@ export default function Accounts() {
         type === 'muse_connect' ||
         type === 'muse_disconnect' ||
         type === 'muse_collect' ||
-        type === 'muse_privacy'
+        type === 'muse_privacy' ||
+        type === 'muse_reset'
       ) {
         return undefined;
       }
@@ -4603,6 +4658,12 @@ export default function Accounts() {
           autoCloseAfterPrivacy: runOptions?.autoCloseAfterPrivacy ?? museAutoClose.privacy,
         };
       }
+      if (type === 'muse_reset') {
+        return {
+          ...runOptions,
+          autoCloseAfterReset: runOptions?.autoCloseAfterReset ?? museAutoClose.reset,
+        };
+      }
       return runOptions;
     })();
 
@@ -4631,6 +4692,16 @@ export default function Accounts() {
     }
     if (type === 'muse_collect') {
       setMuseInviteModalState({ open: true, tab: 'collect', targetIds: accountIDs });
+      return;
+    }
+    if (type === 'muse_reset') {
+      const boundFirefoxCount = accountIDs.filter((id) => Boolean(ffBindings[id])).length;
+      setMuseResetModalState({
+        open: true,
+        targetIds: accountIDs,
+        agentName: 'Muse',
+        browserEngine: boundFirefoxCount === accountIDs.length && boundFirefoxCount > 0 ? 'firefox' : 'chrome',
+      });
       return;
     }
     if (type === 'google_2fa') {
@@ -6290,6 +6361,101 @@ export default function Accounts() {
         onPresetLinksChange={setPresetLinks}
         appMessage={appMessage}
       />
+
+      <Modal
+        open={museResetModalState.open}
+        title={`确认批量重置 Muse（已选 ${museResetModalState.targetIds.length} 个账号）`}
+        okText="确认批量重置"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        width={500}
+        onCancel={() => setMuseResetModalState((prev) => ({ ...prev, open: false }))}
+        onOk={async () => {
+          const { targetIds, agentName, browserEngine } = museResetModalState;
+          setMuseResetModalState((prev) => ({ ...prev, open: false }));
+          await dispatchRunAccounts('muse_reset', targetIds, {
+            autoCloseAfterReset: museAutoClose.reset,
+            resetAgentName: agentName.trim() || undefined,
+            resetBrowserEngine: browserEngine,
+          });
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14, fontSize: 13, lineHeight: 1.65 }}>
+          <div
+            style={{
+              padding: '10px 12px',
+              borderRadius: 8,
+              background: '#fef2f2',
+              border: '1px solid #fecaca',
+              color: '#991b1b',
+            }}
+          >
+            <div>
+              <strong>高风险操作警告：</strong>将为所选账号自动进入 Muse <strong>设置 → 数据控制 → 重置Muse</strong>，输入智能体名称并点击红色「重置」。
+            </div>
+            <div style={{ marginTop: 4 }}>
+              这将<strong>永久删除</strong>这些账号的 Muse 数据（聊天记录、文件、空间和正在进行的任务），操作无法撤销。
+            </div>
+          </div>
+
+          <div>
+            <div style={{ fontWeight: 500, marginBottom: 6 }}>执行浏览器引擎</div>
+            <Radio.Group
+              value={museResetModalState.browserEngine}
+              onChange={(e) =>
+                setMuseResetModalState((prev) => ({ ...prev, browserEngine: e.target.value }))
+              }
+            >
+              <Space direction="vertical" size={6}>
+                <Radio value="chrome">
+                  Chrome 浏览器（默认，使用账号独立 Chrome 环境）
+                </Radio>
+                <Radio value="firefox">
+                  Firefox 多容器（使用已绑定的 Firefox 容器执行，当前已选中有{' '}
+                  <strong>
+                    {museResetModalState.targetIds.filter((id) => Boolean(ffBindings[id])).length}
+                  </strong>{' '}
+                  / {museResetModalState.targetIds.length} 个已绑定）
+                </Radio>
+              </Space>
+            </Radio.Group>
+          </div>
+
+          <div>
+            <div style={{ fontWeight: 500, marginBottom: 6 }}>
+              智能体名称（留空自动识别弹窗标题，默认填入 <code>Muse</code>）
+            </div>
+            <Input
+              value={museResetModalState.agentName}
+              placeholder="默认 Muse（若改过智能体名可留空自动识别，或手动填写）"
+              allowClear
+              onChange={(e) =>
+                setMuseResetModalState((prev) => ({ ...prev, agentName: e.target.value }))
+              }
+            />
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '8px 10px',
+              borderRadius: 6,
+              background: 'rgba(0,0,0,0.03)',
+            }}
+          >
+            <span>单个账号重置完成后自动关闭窗口 / 标签页</span>
+            <Switch
+              size="small"
+              checked={museAutoClose.reset}
+              checkedChildren="自动关"
+              unCheckedChildren="保留窗口"
+              onChange={(val) => handleMuseAutoCloseChange('reset', val)}
+            />
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={editTagsOpen}

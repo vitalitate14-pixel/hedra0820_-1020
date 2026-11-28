@@ -25,6 +25,11 @@ import {
 
 export type ReviewStatus = 'pass' | 'usable' | 'reject';
 
+const IMAGE_MEDIA_RE = /\.(jpe?g|png|webp|gif|bmp|avif|heic)$/i;
+function isImageMediaPath(filePath?: string): boolean {
+  return IMAGE_MEDIA_RE.test(String(filePath || '').trim());
+}
+
 export interface ScannedVideoFile {
   path: string;
   name: string;
@@ -113,8 +118,12 @@ function visualReviewGroupKey(
   fileName: string,
   numericSuffix = false,
 ): { label: string; segNum: number | null } {
+  const isImg = isImageMediaPath(fileName);
   const stem = String(fileName || '').replace(/\.[^.]+$/, '');
-  const withoutCopySuffix = stem.replace(/(?:\s+[(（]\s*\d+\s*[)）])+\s*$/u, '').trim();
+  const withoutCopySuffix = stem
+    .replace(/(?:\s+[(（]\s*\d+\s*[)）])+\s*$/u, '')
+    .replace(isImg ? /_\d+$/u : /(?!)/, '')
+    .trim();
   const explicitSeg = withoutCopySuffix.match(
     /(?:片段|镜头|分镜|段落|part|seg|clip|scene|shot)[-_—\s#]*(\d{1,4})(?:[(（](\d{1,3})[)）])?/i,
   );
@@ -707,49 +716,76 @@ const VKVideoCard = React.memo(function VKVideoCard({
         )}
       </div>
 
-      {/* 9:16 视频画面区域 */}
+      {/* 9:16 画面区域（自动兼容视频与生成图片） */}
       {inView ? (
-        <video
-          key={src}
-          ref={videoRef}
-          src={src}
-          preload="auto"
-          muted
-          playsInline
-          onMouseEnter={handleVideoMouseEnter}
-          onMouseLeave={handleVideoMouseLeave}
-          onDoubleClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onOpenPreview(file);
-          }}
-          onLoadedMetadata={(e) => {
-            const v = e.currentTarget;
-            if (v.videoWidth && v.videoHeight) {
-              setResolution(`${v.videoWidth}×${v.videoHeight}`);
-            }
-            // 确保首帧立刻解码显示出来，绝不黑屏
-            if (v.paused && v.currentTime === 0) {
-              try {
-                v.currentTime = 0.05;
-              } catch {}
-            }
-          }}
-          onTimeUpdate={(e) => {
-            const v = e.currentTarget;
-            if (Number.isFinite(v.duration) && v.duration > 0) {
-              setProgress(v.currentTime / v.duration);
-            }
-          }}
-          style={{
-            display: 'block',
-            width: '100%',
-            aspectRatio: '9 / 16',
-            objectFit: 'cover',
-            background: '#000',
-            cursor: 'pointer',
-          }}
-        />
+        isImageMediaPath(file.path) ? (
+          <img
+            key={src}
+            src={src}
+            alt={file.name}
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth && img.naturalHeight) {
+                setResolution(`${img.naturalWidth}×${img.naturalHeight}`);
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenPreview(file);
+            }}
+            style={{
+              display: 'block',
+              width: '100%',
+              aspectRatio: '9 / 16',
+              objectFit: 'contain',
+              background: '#000',
+              cursor: 'pointer',
+            }}
+          />
+        ) : (
+          <video
+            key={src}
+            ref={videoRef}
+            src={src}
+            preload="auto"
+            muted
+            playsInline
+            onMouseEnter={handleVideoMouseEnter}
+            onMouseLeave={handleVideoMouseLeave}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenPreview(file);
+            }}
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              if (v.videoWidth && v.videoHeight) {
+                setResolution(`${v.videoWidth}×${v.videoHeight}`);
+              }
+              // 确保首帧立刻解码显示出来，绝不黑屏
+              if (v.paused && v.currentTime === 0) {
+                try {
+                  v.currentTime = 0.05;
+                } catch {}
+              }
+            }}
+            onTimeUpdate={(e) => {
+              const v = e.currentTarget;
+              if (Number.isFinite(v.duration) && v.duration > 0) {
+                setProgress(v.currentTime / v.duration);
+              }
+            }}
+            style={{
+              display: 'block',
+              width: '100%',
+              aspectRatio: '9 / 16',
+              objectFit: 'cover',
+              background: '#000',
+              cursor: 'pointer',
+            }}
+          />
+        )
       ) : (
         <div
           style={{
@@ -1115,36 +1151,53 @@ const InPlaceProblemCard = React.memo(function InPlaceProblemCard({
             });
           }}
         >
-          <video
-            key={`${rejectedPath}_${row?.updatedAt || 0}`}
-            src={mediaUrl(rejectedPath, row?.updatedAt)}
-            preload="auto"
-            loop
-            playsInline
-            muted={!hoverAudio}
-            onLoadedMetadata={(e) => {
-              const v = e.currentTarget;
-              if (v.paused && v.currentTime === 0) {
-                try {
-                  v.currentTime = 0.05;
-                } catch {}
-              }
-            }}
-            onMouseEnter={(e) => {
-              startHoverVideoPlayback(e.currentTarget, hoverRate, hoverAudio);
-            }}
-            onMouseLeave={(e) => {
-              stopHoverVideoPlayback(e.currentTarget);
-            }}
-            style={{
-              display: 'block',
-              width: '100%',
-              height: '100%',
-              objectFit: 'cover',
-              cursor: 'pointer',
-              opacity: 0.85,
-            }}
-          />
+          {isImageMediaPath(rejectedPath) ? (
+            <img
+              key={`${rejectedPath}_${row?.updatedAt || 0}`}
+              src={mediaUrl(rejectedPath, row?.updatedAt)}
+              alt={rejectedFileName || segmentLabel}
+              style={{
+                display: 'block',
+                width: '100%',
+                height: '100%',
+                objectFit: 'contain',
+                background: '#000',
+                cursor: 'pointer',
+                opacity: 0.85,
+              }}
+            />
+          ) : (
+            <video
+              key={`${rejectedPath}_${row?.updatedAt || 0}`}
+              src={mediaUrl(rejectedPath, row?.updatedAt)}
+              preload="auto"
+              loop
+              playsInline
+              muted={!hoverAudio}
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget;
+                if (v.paused && v.currentTime === 0) {
+                  try {
+                    v.currentTime = 0.05;
+                  } catch {}
+                }
+              }}
+              onMouseEnter={(e) => {
+                startHoverVideoPlayback(e.currentTarget, hoverRate, hoverAudio);
+              }}
+              onMouseLeave={(e) => {
+                stopHoverVideoPlayback(e.currentTarget);
+              }}
+              style={{
+                display: 'block',
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                cursor: 'pointer',
+                opacity: 0.85,
+              }}
+            />
+          )}
           <div
             style={{
               position: 'absolute',
@@ -1591,6 +1644,24 @@ const ReportCandidateThumb: React.FC<{ file: ScannedVideoFile }> = React.memo(({
       cancelled = true;
     };
   }, [inView, file, cacheKey]);
+
+  if (isImageMediaPath(file.path)) {
+    return (
+      <img
+        src={mediaUrl(file.path, file.mtimeMs)}
+        alt={file.name}
+        style={{
+          display: 'block',
+          width: 'auto',
+          height: 50,
+          maxWidth: 118,
+          margin: '0 auto',
+          objectFit: 'contain',
+          background: '#000',
+        }}
+      />
+    );
+  }
 
   if (thumbUrl) {
     return (
@@ -6169,28 +6240,46 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
               boxShadow: '0 8px 32px rgba(0, 0, 0, 0.72)',
             }}
           >
-            <video
-              key={`${reportHoverPreview.file.path}_${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`}
-              ref={reportPreviewVideoRef}
-              src={mediaUrl(
-                reportHoverPreview.file.path,
-                `${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`,
-              )}
-              autoPlay
-              loop
-              playsInline
-              muted={!hoverAudio}
-              onLoadedMetadata={(e) => {
-                startHoverVideoPlayback(e.currentTarget, hoverRate, hoverAudio);
-              }}
-              style={{
-                display: 'block',
-                width: '100%',
-                height: 'min(44vh, 360px)',
-                objectFit: 'contain',
-                background: '#000',
-              }}
-            />
+            {isImageMediaPath(reportHoverPreview.file.path) ? (
+              <img
+                key={`${reportHoverPreview.file.path}_${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`}
+                src={mediaUrl(
+                  reportHoverPreview.file.path,
+                  `${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`,
+                )}
+                alt={reportHoverPreview.file.name}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  height: 'min(44vh, 360px)',
+                  objectFit: 'contain',
+                  background: '#000',
+                }}
+              />
+            ) : (
+              <video
+                key={`${reportHoverPreview.file.path}_${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`}
+                ref={reportPreviewVideoRef}
+                src={mediaUrl(
+                  reportHoverPreview.file.path,
+                  `${reportHoverPreview.file.mtimeMs}_${reportHoverPreview.file.size}`,
+                )}
+                autoPlay
+                loop
+                playsInline
+                muted={!hoverAudio}
+                onLoadedMetadata={(e) => {
+                  startHoverVideoPlayback(e.currentTarget, hoverRate, hoverAudio);
+                }}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  height: 'min(44vh, 360px)',
+                  objectFit: 'contain',
+                  background: '#000',
+                }}
+              />
+            )}
             <div
               style={{
                 color: '#e2e8f0',
@@ -6199,13 +6288,15 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                 paddingTop: 6,
               }}
             >
-              {reportHoverPreview.file.name} · {hoverRate}× · {hoverAudio ? '有声' : '静音'}
+              {isImageMediaPath(reportHoverPreview.file.path)
+                ? reportHoverPreview.file.name
+                : `${reportHoverPreview.file.name} · ${hoverRate}× · ${hoverAudio ? '有声' : '静音'}`}
             </div>
           </div>
         )}
       </Modal>
 
-      {/* 双击视频放大独立原声播放器弹窗 */}
+      {/* 双击视频/成图放大独立预览弹窗 */}
       <Modal
         open={!!previewFile}
         onCancel={() => setPreviewFile(null)}
@@ -6213,18 +6304,27 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
         width={520}
         centered
         destroyOnClose
-        title={previewFile?.name || '视频原声预览'}
+        title={previewFile?.name || '素材大图预览'}
       >
         {previewFile && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
-            <video
-              key={`${previewFile.path}_${previewFile.mtimeMs}_${previewFile.size}`}
-              src={mediaUrl(previewFile.path, `${previewFile.mtimeMs}_${previewFile.size}`)}
-              controls
-              autoPlay
-              loop
-              style={{ width: '100%', maxHeight: '75vh', background: '#000', borderRadius: 8 }}
-            />
+            {isImageMediaPath(previewFile.path) ? (
+              <img
+                key={`${previewFile.path}_${previewFile.mtimeMs}_${previewFile.size}`}
+                src={mediaUrl(previewFile.path, `${previewFile.mtimeMs}_${previewFile.size}`)}
+                alt={previewFile.name}
+                style={{ width: '100%', maxHeight: '75vh', objectFit: 'contain', background: '#000', borderRadius: 8 }}
+              />
+            ) : (
+              <video
+                key={`${previewFile.path}_${previewFile.mtimeMs}_${previewFile.size}`}
+                src={mediaUrl(previewFile.path, `${previewFile.mtimeMs}_${previewFile.size}`)}
+                controls
+                autoPlay
+                loop
+                style={{ width: '100%', maxHeight: '75vh', background: '#000', borderRadius: 8 }}
+              />
+            )}
             <Space size={10}>
               <Button
                 type={statuses[previewFile.path] === 'pass' ? 'primary' : 'default'}

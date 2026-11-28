@@ -1,5 +1,6 @@
 import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FlowAccountRecord, FlowPoolSettings, FlowRow, FlowTaskTab } from './types';
 
@@ -53,6 +54,16 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   generateRounds: 1,
   multiRoundMode: 'by_round',
   lastLaunchedAccountId: 0,
+  workbenchKind: 'video',
+  imageModel: 'nano_banana_2_1',
+  imageThinkingLevel: 'low',
+  imageAspectRatio: '9:16',
+  imageCount: 1,
+  imageDownloadRes: '2K',
+  imageFallback1k: false,
+  imagePerAccountConcurrency: 2,
+  imageSubmitDelaySec: 20,
+  imageMaxPerAccount: 0,
   accountIds: [],
 };
 
@@ -120,6 +131,32 @@ export function loadFlowPoolState(): FlowPoolPersisted {
     settings.autoCloseInvalidAccount = settings.autoCloseInvalidAccount !== false;
     settings.generateRounds = Math.max(1, Math.min(10, Math.floor(Number(settings.generateRounds) || 1)));
     settings.multiRoundMode = settings.multiRoundMode === 'by_clip' ? 'by_clip' : 'by_round';
+    settings.workbenchKind = settings.workbenchKind === 'image' ? 'image' : 'video';
+    settings.imageModel =
+      settings.imageModel === 'nano_banana_pro' || settings.imageModel === 'nano_banana_2_lite'
+        ? settings.imageModel
+        : 'nano_banana_2_1';
+    settings.imageThinkingLevel =
+      settings.imageThinkingLevel === 'medium' || settings.imageThinkingLevel === 'high'
+        ? settings.imageThinkingLevel
+        : 'low';
+    settings.imageAspectRatio =
+      settings.imageAspectRatio === '16:9' ||
+      settings.imageAspectRatio === '1:1' ||
+      settings.imageAspectRatio === '3:4' ||
+      settings.imageAspectRatio === '4:3'
+        ? settings.imageAspectRatio
+        : '9:16';
+    const rawImgCount = Math.floor(Number(settings.imageCount) || 1);
+    settings.imageCount = (rawImgCount >= 1 && rawImgCount <= 4 ? rawImgCount : 1) as 1 | 2 | 3 | 4;
+    settings.imageDownloadRes =
+      settings.imageDownloadRes === '1K' || settings.imageDownloadRes === '4K'
+        ? settings.imageDownloadRes
+        : '2K';
+    settings.imageFallback1k = Boolean(settings.imageFallback1k ?? false);
+    settings.imagePerAccountConcurrency = Math.max(1, Math.min(6, Math.floor(Number(settings.imagePerAccountConcurrency) || 2)));
+    settings.imageSubmitDelaySec = Math.max(0, Math.min(120, Math.floor(Number(settings.imageSubmitDelaySec ?? 20) || 0)));
+    settings.imageMaxPerAccount = Math.max(0, Math.min(500, Math.floor(Number(settings.imageMaxPerAccount ?? 0) || 0)));
     // 自动迁移老的 enabledGroups 到「第一批账号」，并默认准备好「第二批账号」
     if (!Array.isArray(raw?.settings?.accountBatches) || raw.settings.accountBatches.length === 0) {
       const initGroups = Array.isArray(settings.enabledGroups) ? [...settings.enabledGroups] : [];
@@ -137,6 +174,7 @@ export function loadFlowPoolState(): FlowPoolPersisted {
       ? raw.taskTabs.map((t: any, idx: number) => ({
           id: String(t?.id || `task_tab_${idx + 1}`),
           name: String(t?.name || `任务 ${idx + 1}`),
+          kind: t?.kind === 'image' ? 'image' : 'video',
           rows: Array.isArray(t?.rows) ? t.rows : [],
           materialDir: typeof t?.materialDir === 'string' ? t.materialDir : settings.materialDir,
           currentBatchSubdir: typeof t?.currentBatchSubdir === 'string' ? t.currentBatchSubdir : '',
@@ -185,29 +223,99 @@ export function loadFlowPoolState(): FlowPoolPersisted {
 
 let saveTimer: NodeJS.Timeout | null = null;
 let pending: FlowPoolPersisted | null = null;
+let writeInFlight = false;
+let queuedJson: string | null = null;
 
-function writeNow(data: FlowPoolPersisted) {
+function serializeState(data: FlowPoolPersisted): string {
+  // 使用紧凑 JSON：多任务标签/数百条任务时体积缩小 ~40%，显著减少序列化与磁盘写入耗时
+  return JSON.stringify(data);
+}
+
+async function flushAsyncQueue() {
+  if (writeInFlight) return;
+  writeInFlight = true;
+  try {
+    while (queuedJson !== null) {
+      const payload = queuedJson;
+      queuedJson = null;
+      const file = stateFile();
+      const tmp = `${file}.tmp`;
+      await writeFile(tmp, payload, 'utf-8');
+      await rename(tmp, file);
+    }
+  } catch (e) {
+    console.error('[FlowPool] 异步保存状态失败', e);
+  } finally {
+    writeInFlight = false;
+  }
+}
+
+function enqueueAsyncWrite(data: FlowPoolPersisted) {
+  try {
+    queuedJson = serializeState(data);
+    void flushAsyncQueue();
+  } catch (e) {
+    console.error('[FlowPool] 序列化状态失败', e);
+  }
+}
+
+function writeNowSync(data: FlowPoolPersisted) {
   const file = stateFile();
   const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  writeFileSync(tmp, serializeState(data), 'utf-8');
   renameSync(tmp, file);
 }
 
-/** 合并 500ms 内的多次保存 */
+/** 合并 500ms 内的多次保存（默认异步落盘不阻塞主进程事件循环） */
 export function saveFlowPoolState(data: FlowPoolPersisted, immediate = false) {
   pending = data;
   if (immediate) {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
-    try { writeNow(data); } catch (e) { console.error('[FlowPool] 保存状态失败', e); }
     pending = null;
+    if (writeInFlight) {
+      enqueueAsyncWrite(data);
+    } else {
+      // 非退出场景也用异步写入，避免多标签/大任务表切换时卡死主进程
+      enqueueAsyncWrite(data);
+    }
     return;
   }
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
     if (!pending) return;
-    try { writeNow(pending); } catch (e) { console.error('[FlowPool] 保存状态失败', e); }
+    const snap = pending;
     pending = null;
+    enqueueAsyncWrite(snap);
   }, 500);
 }
+
+/** 进程退出前同步刷盘，确保最后一次状态不丢失 */
+export function flushFlowPoolStateSync() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (queuedJson !== null) {
+    const payload = queuedJson;
+    queuedJson = null;
+    try {
+      const file = stateFile();
+      const tmp = `${file}.tmp`;
+      writeFileSync(tmp, payload, 'utf-8');
+      renameSync(tmp, file);
+    } catch (e) { console.error('[FlowPool] 退出队列刷盘失败', e); }
+  }
+  if (pending) {
+    const snap = pending;
+    pending = null;
+    try { writeNowSync(snap); } catch (e) { console.error('[FlowPool] 退出刷盘失败', e); }
+  }
+}
+
+try {
+  app?.on?.('before-quit', () => {
+    flushFlowPoolStateSync();
+  });
+} catch { }

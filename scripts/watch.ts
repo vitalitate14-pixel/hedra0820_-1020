@@ -41,7 +41,7 @@ async function main() {
             if (electronApp !== null) {
               const oldApp = electronApp;
               electronApp = null;
-              oldApp.removeListener('exit', process.exit);
+              oldApp.removeAllListeners('exit');
               await new Promise<void>((resolve) => {
                 const timer = setTimeout(() => {
                   try { oldApp.kill('SIGKILL'); } catch {}
@@ -64,7 +64,13 @@ async function main() {
             });
 
             /** Stops the watch script when the application has been quit */
-            electronApp.addListener('exit', process.exit);
+            electronApp.addListener('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+              if (signal) {
+                console.error(`[watch] Electron 因信号异常退出: signal=${signal}`);
+                process.exit(1);
+              }
+              process.exit(code ?? 0);
+            });
           },
         },
       ],

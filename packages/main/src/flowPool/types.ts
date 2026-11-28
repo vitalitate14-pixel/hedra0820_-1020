@@ -30,11 +30,17 @@ export interface VideoPromptRecord {
   createdAt?: number;
 }
 
+export type FlowWorkbenchKind = 'video' | 'image';
+export type FlowImageModel = 'nano_banana_2_1' | 'nano_banana_pro' | 'nano_banana_2_lite';
+export type FlowImageThinkingLevel = 'low' | 'medium' | 'high';
+export type FlowImageAspectRatio = '9:16' | '16:9' | '1:1' | '3:4' | '4:3';
+export type FlowImageDownloadRes = '1K' | '2K' | '4K';
+
 export interface FlowRow {
   id: string;
-  /** 图片名字（素材文件名） */
+  /** 图片名字（素材文件名；生图模式下留空表示 0 张参考图纯文生图） */
   imageName: string;
-  /** 图片组名字（最终导出视频名，不含 .mp4） */
+  /** 图片组名字（最终导出视频/图片名，不含扩展名） */
   groupName: string;
   /** 最终描述词 */
   prompt: string;
@@ -44,7 +50,7 @@ export interface FlowRow {
   imagePath?: string;
   /** 上传被拒后自动水平翻转生成的副本 */
   flippedPath?: string;
-  /** 第二张图片名字（帧模式下作为尾帧；素材模式下作为第 2 张参考图） */
+  /** 第二张图片名字（帧模式下作为尾帧；素材/生图模式下作为第 2 张参考图） */
   endImageName?: string;
   /** 「查找素材」匹配到的第二张本地图片绝对路径 */
   endImagePath?: string;
@@ -52,6 +58,12 @@ export interface FlowRow {
   endFlippedPath?: string;
   /** 第二张图片上传到 Flow 时用的短名字副本 */
   endUploadName?: string;
+  /** 第 3～N 张参考图名字（生图多参考图模式支持 0 / 1 / 多张参考图） */
+  extraImageNames?: string[];
+  /** 第 3～N 张参考图匹配到的本地绝对路径 */
+  extraImagePaths?: string[];
+  /** 第 3～N 张参考图上传到 Flow 时的短名字副本 */
+  extraUploadNames?: string[];
   /** 单行生成模式覆盖（未设置时跟随全局 settings.mode；不会自动切换） */
   mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
   status: FlowRowStatus;
@@ -131,6 +143,8 @@ export interface FlowTaskTab {
   id: string;
   /** 任务标签名称（如 "任务 1"） */
   name: string;
+  /** 任务类型：video=生视频（默认兼容老数据），image=生图 */
+  kind?: FlowWorkbenchKind;
   /** 该标签独立的任务行列表 */
   rows: FlowRow[];
   /** 该标签独立的素材文件夹 */
@@ -159,6 +173,7 @@ export interface FlowTaskTab {
 export interface FlowTaskTabSummary {
   id: string;
   name: string;
+  kind?: FlowWorkbenchKind;
   materialDir: string;
   currentBatchSubdir: string;
   running: boolean;
@@ -274,6 +289,26 @@ export interface FlowPoolSettings {
   multiRoundMode?: FlowMultiRoundMode;
   /** 上一次最后启动的账号 ID（用于「接着上次进度」续跑） */
   lastLaunchedAccountId?: number;
+  /** 工作台当前模式：video=生视频（默认），image=生图（顶部切换，共享同一套账号池） */
+  workbenchKind?: FlowWorkbenchKind;
+  /** 生图模型（Nano Banana 2.1 / Pro / 2 Lite） */
+  imageModel?: FlowImageModel;
+  /** 生图思考等级（仅 Nano Banana 2.1 生效） */
+  imageThinkingLevel?: FlowImageThinkingLevel;
+  /** 生图默认尺寸（默认 9:16） */
+  imageAspectRatio?: FlowImageAspectRatio;
+  /** 生图单次输出张数（x1 / x2 / x3 / x4） */
+  imageCount?: 1 | 2 | 3 | 4;
+  /** 生图下载清晰度（默认 2K，可手动调整 1K / 2K / 4K 并持久化） */
+  imageDownloadRes?: FlowImageDownloadRes;
+  /** 2K/4K 下载失败时是否降级保底保存 1K 原图（默认 false：不兜底，原地重试 2K/4K 下载，免费号锁 2K 则自动换号） */
+  imageFallback1k?: boolean;
+  /** 生图单账号页内并发数（1～6，默认 3：拿到回执即连发下一条） */
+  imagePerAccountConcurrency?: number;
+  /** 生图单账号连续提交错峰间隔（秒，默认 2） */
+  imageSubmitDelaySec?: number;
+  /** 生图单账号每次最多执行条数（0=不限制，持续生图直到该号额度耗尽自动换号） */
+  imageMaxPerAccount?: number;
   /** 参与轮换的账号 ID（按顺序轮换） */
   accountIds: number[];
 }
@@ -309,6 +344,16 @@ export interface FlowAccountRecord {
   abnormalRelievedAt?: number;
   /** 当前 Flow 项目（lastProjectUrl）内已成功上传过的图片短文件名列表（用于同图/重跑直接复用免上传） */
   projectUploadedImages?: string[];
+  /** 生图：上次触发每日生图额度耗尽的时间（无积分可读，按实际报错冷却） */
+  imageExhaustedAt?: number;
+  /** 生图：累计完成生成任务条数 */
+  imageTotalGenerated?: number;
+  /** 生图：当天日期与当天完成条数 */
+  imageDayKey?: string;
+  imageDayGenerated?: number;
+  /** 生图：上次生图使用的项目链接与已上传参考图列表 */
+  lastImageProjectUrl?: string;
+  imageProjectUploadedImages?: string[];
 }
 
 export type FlowSlotPhase =
@@ -324,6 +369,7 @@ export type FlowSlotPhase =
 export interface FlowSlotView {
   accountId: number;
   email: string;
+  kind?: FlowWorkbenchKind;
   phase: FlowSlotPhase;
   pid?: number;
   debugPort?: number;
@@ -404,4 +450,13 @@ export interface FlowPoolState {
     updatedPromptCount: number;
     autoStart: boolean;
   } | null;
+}
+
+/** 轻量账号快照（供账号主页展示积分、每日更新点数时间、最近使用，不触发素材扫描） */
+export interface FlowPoolAccountSnapshot {
+  accountRecords: Record<number, FlowAccountRecord>;
+  accountStates: Record<number, FlowAccountStateInfo>;
+  slots: Array<Pick<FlowSlotView, 'accountId' | 'points' | 'phase'>>;
+  costPerTask: number;
+  exhaustedCooldownHours: number;
 }

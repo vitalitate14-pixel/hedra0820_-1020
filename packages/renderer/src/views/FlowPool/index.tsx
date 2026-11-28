@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Badge, Button, Card, Checkbox, Col, ConfigProvider, Divider, Empty, Input, InputNumber, Modal, Pagination, Popconfirm, Popover, Row, Segmented,
   Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message,
@@ -51,6 +51,55 @@ const MODEL_OPTIONS = [
   { value: 'veo_3_1_quality', label: 'Veo 3.1 - Quality' },
   { value: 'veo_3_1_lite_low_priority', label: 'Veo 3.1 - Lite [Lower Priority]' },
 ];
+
+const IMAGE_MODEL_OPTIONS = [
+  { value: 'nano_banana_2_1', label: '🍌 Nano Banana 2.1（支持思考等级）' },
+  { value: 'nano_banana_pro', label: '🍌 Nano Banana Pro' },
+  { value: 'nano_banana_2_lite', label: '🍌 Nano Banana 2 Lite' },
+];
+
+const IMAGE_THINKING_OPTIONS = [
+  { value: 'low', label: '低（快速高效）' },
+  { value: 'medium', label: '中（深度适中）' },
+  { value: 'high', label: '高（深入透彻）' },
+];
+
+const IMAGE_ASPECT_OPTIONS = [
+  { value: '9:16', label: '9:16 竖屏（默认）' },
+  { value: '16:9', label: '16:9 横屏' },
+  { value: '1:1', label: '1:1 方形' },
+  { value: '3:4', label: '3:4 竖版' },
+  { value: '4:3', label: '4:3 横版' },
+];
+
+const IMAGE_RES_OPTIONS = [
+  { value: '2K', label: '2K 高清（默认）' },
+  { value: '1K', label: '1K 原始尺寸（最快）' },
+  { value: '4K', label: '4K 超清重塑' },
+];
+
+function isImageOutputFile(filePath?: string): boolean {
+  return Boolean(filePath && /\.(png|jpe?g|webp|bmp|gif)$/i.test(filePath));
+}
+
+function isRowMissingAssetsUi(r: FlowRow, isImageMode: boolean): boolean {
+  if (!isImageMode) {
+    return !r.imagePath || (Boolean(r.endImageName) && !r.endImagePath);
+  }
+  const hasMain = Boolean(String(r.imageName || '').trim());
+  const hasEnd = Boolean(String(r.endImageName || '').trim());
+  const extras = Array.isArray(r.extraImageNames) ? r.extraImageNames.filter((n) => String(n || '').trim()) : [];
+  if (!hasMain && !hasEnd && extras.length === 0) return false;
+  if (hasMain && !r.imagePath) return true;
+  if (hasEnd && !r.endImagePath) return true;
+  if (extras.length > 0) {
+    const paths = Array.isArray(r.extraImagePaths) ? r.extraImagePaths : [];
+    for (let i = 0; i < extras.length; i++) {
+      if (!paths[i]) return true;
+    }
+  }
+  return false;
+}
 
 type StatusTone = 'pending' | 'assigned' | 'running' | 'done' | 'regen_done' | 'failed' | 'regen' | 'missing' | 'neutral';
 
@@ -247,6 +296,70 @@ function measureGroupTextWidth(text: string, fontSpec: string): number {
   return width;
 }
 
+function isSamePromptVersions(a?: FlowRow['promptVersions'], b?: FlowRow['promptVersions']): boolean {
+  if (a === b) return true;
+  const aLen = a?.length || 0;
+  const bLen = b?.length || 0;
+  if (aLen !== bLen) return false;
+  if (aLen === 0) return true;
+  for (let i = 0; i < aLen; i++) {
+    const x = a![i];
+    const y = b![i];
+    if (x.version !== y.version || x.prompt !== y.prompt || x.createdAt !== y.createdAt || x.note !== y.note) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSameVideoPromptVersions(a?: FlowRow['videoPromptVersions'], b?: FlowRow['videoPromptVersions']): boolean {
+  if (a === b) return true;
+  const aKeys = a ? Object.keys(a) : EMPTY_STR_ARRAY;
+  const bKeys = b ? Object.keys(b) : EMPTY_STR_ARRAY;
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    const x = a![k];
+    const y = b![k];
+    if (!y || x.version !== y.version || x.prompt !== y.prompt || x.createdAt !== y.createdAt) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSameTaskTabs(a?: FlowPoolState['taskTabs'], b?: FlowPoolState['taskTabs']): boolean {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.materialDir !== y.materialDir ||
+      x.currentBatchSubdir !== y.currentBatchSubdir ||
+      x.running !== y.running ||
+      x.paused !== y.paused ||
+      x.total !== y.total ||
+      x.pending !== y.pending ||
+      x.runningCount !== y.runningCount ||
+      x.done !== y.done ||
+      x.failed !== y.failed ||
+      x.forceRegen !== y.forceRegen ||
+      x.missing !== y.missing ||
+      x.vkReturnPending !== y.vkReturnPending ||
+      x.vkReturnRunning !== y.vkReturnRunning ||
+      x.targetRounds !== y.targetRounds ||
+      x.currentRound !== y.currentRound ||
+      x.multiRoundMode !== y.multiRoundMode
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isSameFlowRow(a: FlowRow, b: FlowRow): boolean {
   if (a === b) return true;
   const aOutLen = a.outputPaths?.length || 0;
@@ -289,8 +402,8 @@ function isSameFlowRow(a: FlowRow, b: FlowRow): boolean {
     a.replaceOld === b.replaceOld &&
     a.regenCount === b.regenCount &&
     a.activePromptVersion === b.activePromptVersion &&
-    a.promptVersions === b.promptVersions &&
-    a.videoPromptVersions === b.videoPromptVersions
+    isSamePromptVersions(a.promptVersions, b.promptVersions) &&
+    isSameVideoPromptVersions(a.videoPromptVersions, b.videoPromptVersions)
   );
 }
 
@@ -365,7 +478,12 @@ function mergeFlowStatePreservingRefs(prev: FlowPoolState | null, next: FlowPool
           a.lastAbnormalDay !== b.lastAbnormalDay ||
           a.abnormalRelieved !== b.abnormalRelieved ||
           a.abnormalRelievedAt !== b.abnormalRelievedAt ||
-          a.lastProjectUrl !== b.lastProjectUrl
+          a.lastProjectUrl !== b.lastProjectUrl ||
+          a.imageDayKey !== b.imageDayKey ||
+          a.imageDayGenerated !== b.imageDayGenerated ||
+          a.imageTotalGenerated !== b.imageTotalGenerated ||
+          a.imageExhaustedAt !== b.imageExhaustedAt ||
+          a.lastImageProjectUrl !== b.lastImageProjectUrl
         ) {
           sameRecs = false;
           break;
@@ -416,12 +534,16 @@ function mergeFlowStatePreservingRefs(prev: FlowPoolState | null, next: FlowPool
     logs = prev.logs;
   }
 
+  const taskTabsSame = isSameTaskTabs(prev.taskTabs, next.taskTabs);
+  const taskTabs = taskTabsSame ? prev.taskTabs : next.taskTabs;
+
   if (
     rows === prev.rows &&
     slots === prev.slots &&
     accountRecords === prev.accountRecords &&
     accountStates === prev.accountStates &&
     logs === prev.logs &&
+    taskTabsSame &&
     prev.running === next.running &&
     prev.paused === next.paused &&
     prev.anyTabRunning === next.anyTabRunning &&
@@ -433,9 +555,7 @@ function mergeFlowStatePreservingRefs(prev: FlowPoolState | null, next: FlowPool
     prev.alert?.ts === next.alert?.ts &&
     prev.lastVkReturnReceipt?.ts === next.lastVkReturnReceipt?.ts &&
     prev.settings?.generateRounds === next.settings?.generateRounds &&
-    prev.settings?.multiRoundMode === next.settings?.multiRoundMode &&
-    (prev.taskTabs?.length || 0) === (next.taskTabs?.length || 0) &&
-    JSON.stringify(prev.taskTabs) === JSON.stringify(next.taskTabs)
+    prev.settings?.multiRoundMode === next.settings?.multiRoundMode
   ) {
     return prev;
   }
@@ -447,6 +567,7 @@ function mergeFlowStatePreservingRefs(prev: FlowPoolState | null, next: FlowPool
     accountRecords,
     accountStates,
     logs,
+    taskTabs,
   };
 }
 
@@ -572,11 +693,13 @@ export default function FlowPool() {
     const nextSub = nextSettings.currentBatchSubdir ?? '';
     const nextRounds = nextSettings.generateRounds ?? 1;
     const nextRoundMode = nextSettings.multiRoundMode ?? 'by_round';
+    const nextKind = nextSettings.workbenchKind ?? 'video';
     if (
       prev.materialDir === nextMat &&
       prev.currentBatchSubdir === nextSub &&
       (prev.generateRounds ?? 1) === nextRounds &&
-      (prev.multiRoundMode ?? 'by_round') === nextRoundMode
+      (prev.multiRoundMode ?? 'by_round') === nextRoundMode &&
+      (prev.workbenchKind ?? 'video') === nextKind
     ) {
       return prev;
     }
@@ -586,6 +709,7 @@ export default function FlowPool() {
       currentBatchSubdir: nextSub,
       generateRounds: nextRounds,
       multiRoundMode: nextRoundMode,
+      workbenchKind: nextKind,
     };
   }, []);
 
@@ -657,7 +781,11 @@ export default function FlowPool() {
     });
     const off2 = IPC.on('accountDataChange', scheduleLoadAccounts);
     const off3 = IPC.on('accountMetaChange', scheduleLoadAccounts);
+    let lastFocusRefreshAt = 0;
     const onWinFocus = () => {
+      const nowMs = Date.now();
+      if (nowMs - lastFocusRefreshAt < 15_000) return;
+      lastFocusRefreshAt = nowMs;
       IPC.send('flowPoolRefreshImages').catch(() => { });
     };
     window.addEventListener('focus', onWinFocus);
@@ -681,7 +809,7 @@ export default function FlowPool() {
       const rows = state.rows || [];
       const done = rows.filter((r) => r.status === 'done').length;
       const failed = rows.filter((r) => r.status === 'failed').length;
-      const left = rows.filter((r) => r.status === 'pending' && r.imagePath).length;
+      const left = rows.filter((r) => r.status === 'pending' && !isRowMissingAssetsUi(r, state.settings?.workbenchKind === 'image')).length;
       if (!done && failed) playChime('fail');
       else if (left) playChime('partial');
       else playChime('done');
@@ -689,6 +817,7 @@ export default function FlowPool() {
   }, [state?.running]);
 
   const settings = localSettings || state?.settings;
+  const isImageMode = settings?.workbenchKind === 'image';
 
   const patchSettings = (patch: Partial<FlowPoolSettings>) => {
     setLocalSettings((prev) => ({ ...(prev || state!.settings), ...patch }));
@@ -779,6 +908,7 @@ export default function FlowPool() {
     const ipcRows = pRows.map((r) => ({
       imageName: r.imageName,
       ...(r.endImageName ? { endImageName: r.endImageName } : {}),
+      ...(r.extraImageNames?.length ? { extraImageNames: r.extraImageNames } : {}),
       groupName: r.groupName,
       prompt: r.prompt,
       ...(r.spokenScript ? { spokenScript: r.spokenScript } : {}),
@@ -1352,7 +1482,7 @@ export default function FlowPool() {
     for (const r of rows) {
       if (!selSet.has(r.id)) continue;
       total++;
-      const hasInputs = Boolean(r.imagePath && (!r.endImageName || r.endImagePath) && r.prompt && r.groupName);
+      const hasInputs = Boolean(!isRowMissingAssetsUi(r, isImageMode) && r.prompt && r.groupName);
       if (r.status === 'pending' && hasInputs) {
         ready++;
         multiRoundReady++;
@@ -1372,7 +1502,7 @@ export default function FlowPool() {
       else if (!isMarkedRegen) pending++;
     }
     return { total, pending, ready, multiRoundReady, failed, done, running, forceRegen, needSupplement: pending + forceRegen + failed };
-  }, [rows, selectedRowKeys, targetRoundsSetting]);
+  }, [rows, selectedRowKeys, targetRoundsSetting, isImageMode]);
 
   const stats = useMemo(() => {
     const c = {
@@ -1402,7 +1532,7 @@ export default function FlowPool() {
       vkReturnSynced: 0,
     };
     for (const r of rows) {
-      const hasInputs = Boolean(r.imagePath && (!r.endImageName || r.endImagePath) && r.prompt && r.groupName);
+      const hasInputs = Boolean(!isRowMissingAssetsUi(r, isImageMode) && r.prompt && r.groupName);
       if (r.status === 'pending' && hasInputs) {
         c.multiRoundReady++;
       } else if (
@@ -1422,7 +1552,7 @@ export default function FlowPool() {
         c.pending++;
         if (!isMarkedRegen) c.purePending++;
       }
-      if ((!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending') c.missing++;
+      if (isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending') c.missing++;
 
       if (r.vkReturnState === 'pending_regen') c.vkReturnPending++;
       else if (r.vkReturnState === 'running_regen') c.vkReturnRunning++;
@@ -1461,7 +1591,7 @@ export default function FlowPool() {
     }
     c.reviewTotal = c.reviewReviewed + c.reviewPending;
     return c;
-  }, [rows, targetRoundsSetting]);
+  }, [rows, targetRoundsSetting, isImageMode]);
 
   const rowGroupBuckets = useMemo(() => {
     const map = new Map<string, {
@@ -1535,7 +1665,7 @@ export default function FlowPool() {
         b.pending++;
         if (!isMarkedRegen) b.purePending++;
       }
-      if ((!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending') b.missing++;
+      if (isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending') b.missing++;
 
       if (r.vkReturnState === 'pending_regen') b.vkReturnPending++;
       else if (r.vkReturnState === 'running_regen') b.vkReturnRunning++;
@@ -1574,7 +1704,7 @@ export default function FlowPool() {
       b.reviewTotal = b.reviewReviewed + b.reviewPending;
     }
     return Array.from(map.values());
-  }, [rows]);
+  }, [rows, isImageMode]);
 
   const rowVkBatchPaths = useMemo(() => {
     const set = new Set<string>();
@@ -1699,9 +1829,11 @@ export default function FlowPool() {
     () => [...new Set(currentTabVkBatches.flatMap((batch) => batch.groups))],
     [currentTabVkBatches],
   );
+  const vkBatchGroupSet = useMemo(() => new Set(vkBatchGroups), [vkBatchGroups]);
+  const deferredRowGroupSearch = useDeferredValue(rowGroupSearch);
 
   const groupStatusMatches = useCallback((g: (typeof rowGroupBuckets)[number], status: typeof rowGroupStatus) => {
-    const inVk = vkBatchGroups.includes(g.key) || g.rows.some((row) => Boolean(row.vkDeliveredAt));
+    const inVk = vkBatchGroupSet.has(g.key) || g.rows.some((row) => Boolean(row.vkDeliveredAt));
     if (status === 'vk') return inVk;
     if (status === 'vk_returned') return g.vkReturnPending > 0 || g.vkReturnRunning > 0;
     if (status === 'has_rejected_video') return g.reviewReject > 0 || g.forceRegen > 0;
@@ -1714,7 +1846,7 @@ export default function FlowPool() {
     if (status === 'incomplete') return g.done < g.total || g.failed > 0 || g.running > 0;
     if (status === 'running') return g.running > 0;
     return true;
-  }, [vkBatchGroups]);
+  }, [vkBatchGroupSet]);
   const rowSpokenScriptMap = useMemo(() => {
     const m = new Map<string, { script: string; normScript: string; source: 'column' | 'extracted' | 'none' }>();
     const curTabId = state?.activeTaskTabId;
@@ -1744,33 +1876,34 @@ export default function FlowPool() {
 
   const groupSearchHitMap = useMemo(() => {
     const m = new Map<string, { groupNameMatched: boolean; matchedRowIds: string[] }>();
-    const kw = rowGroupSearch.trim().toLowerCase();
+    const kw = deferredRowGroupSearch.trim().toLowerCase();
     for (const g of rowGroupBuckets) {
       if (!kw) {
         m.set(g.key, { groupNameMatched: true, matchedRowIds: g.rows.map((r) => r.id) });
       } else {
         const groupNameMatched = g.key.toLowerCase().includes(kw);
-        const matchedRowIds = g.rows.filter((r) => rowMatchesKeyword(r, rowGroupSearch)).map((r) => r.id);
+        const matchedRowIds = g.rows.filter((r) => rowMatchesKeyword(r, deferredRowGroupSearch)).map((r) => r.id);
         m.set(g.key, { groupNameMatched, matchedRowIds });
       }
     }
     return m;
-  }, [rowGroupBuckets, rowGroupSearch, rowMatchesKeyword]);
+  }, [rowGroupBuckets, deferredRowGroupSearch, rowMatchesKeyword]);
 
   const searchedGroupBuckets = useMemo(
     () =>
       rowGroupBuckets.filter((g) => {
-        if (!rowGroupSearch.trim()) return true;
+        if (!deferredRowGroupSearch.trim()) return true;
         const hit = groupSearchHitMap.get(g.key);
         return Boolean(hit && (hit.groupNameMatched || hit.matchedRowIds.length > 0));
       }),
-    [rowGroupBuckets, rowGroupSearch, groupSearchHitMap],
+    [rowGroupBuckets, deferredRowGroupSearch, groupSearchHitMap],
   );
   const filteredGroupBuckets = useMemo(() => searchedGroupBuckets.filter((g) => groupStatusMatches(g, rowGroupStatus)), [searchedGroupBuckets, rowGroupStatus, groupStatusMatches]);
+  const filteredGroupSet = useMemo(() => new Set(filteredGroupBuckets), [filteredGroupBuckets]);
   const searchMatchedRowIdsInFilteredGroups = useMemo(() => {
-    if (!rowGroupSearch.trim()) return [] as string[];
+    if (!deferredRowGroupSearch.trim()) return [] as string[];
     return filteredGroupBuckets.flatMap((g) => groupSearchHitMap.get(g.key)?.matchedRowIds || []);
-  }, [rowGroupSearch, filteredGroupBuckets, groupSearchHitMap]);
+  }, [deferredRowGroupSearch, filteredGroupBuckets, groupSearchHitMap]);
 
   const vkGroupSections = useMemo(() => {
     const sections = currentTabVkBatches
@@ -1806,7 +1939,7 @@ export default function FlowPool() {
       const passedCount = g.reviewPass + g.reviewUsable;
       const allClipReady = g.noClipCount === 0 && g.vkReturnPending === 0 && g.vkReturnRunning === 0;
       const allApproved = g.total > 0 && allClipReady && passedCount === g.total;
-      const inVk = vkBatchGroups.includes(g.key) || g.rows.some((row) => Boolean(row.vkDeliveredAt));
+      const inVk = vkBatchGroupSet.has(g.key) || g.rows.some((row) => Boolean(row.vkDeliveredAt));
 
       const detailItems: Array<{ text: string; tone?: 'muted' | 'success' | 'danger' }> = [];
       if (g.vkReturnRunning > 0) {
@@ -1859,21 +1992,21 @@ export default function FlowPool() {
     // Cell width anchored to the longest full group name + plain-text detail list so cells align cleanly
     const cellMinWidth = Math.ceil(26 + 16 + indexColWidth + 16 + Math.max(maxNamePx + 140, maxRowBodyPx) + 20);
     return { cellMinWidth, indexColWidth, metaByKey };
-  }, [rowGroupBuckets, vkBatchGroups]);
+  }, [rowGroupBuckets, vkBatchGroupSet]);
 
   const currentGroupBucket = useMemo(() => {
     if (!rowGroupBuckets.length) return null;
-    if (rowGroupSearch.trim() && filteredGroupBuckets.length > 0) {
+    if (deferredRowGroupSearch.trim() && filteredGroupBuckets.length > 0) {
       return filteredGroupBuckets.find((b) => b.key === activeRowGroup) || filteredGroupBuckets[0];
     }
     return rowGroupBuckets.find((b) => b.key === activeRowGroup) || rowGroupBuckets[0];
-  }, [rowGroupBuckets, filteredGroupBuckets, activeRowGroup, rowGroupSearch]);
+  }, [rowGroupBuckets, filteredGroupBuckets, activeRowGroup, deferredRowGroupSearch]);
 
   const scopedRows = useMemo(() => {
     const base = rowGroupMode === 'group' && currentGroupBucket ? currentGroupBucket.rows : rows;
-    if (!rowGroupSearch.trim()) return base;
-    return base.filter((r) => rowMatchesKeyword(r, rowGroupSearch));
-  }, [rowGroupMode, currentGroupBucket, rows, rowGroupSearch, rowMatchesKeyword]);
+    if (!deferredRowGroupSearch.trim()) return base;
+    return base.filter((r) => rowMatchesKeyword(r, deferredRowGroupSearch));
+  }, [rowGroupMode, currentGroupBucket, rows, deferredRowGroupSearch, rowMatchesKeyword]);
 
   const scopedStats = useMemo(() => {
     if (rowGroupMode === 'group' && currentGroupBucket) {
@@ -1899,7 +2032,7 @@ export default function FlowPool() {
       case 'failed':
         return r.status === 'failed';
       case 'missing':
-        return (!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending';
+        return isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending';
       case 'review_pending':
         return hasClip && !r.reviewStatus;
       case 'review_pass':
@@ -1909,14 +2042,55 @@ export default function FlowPool() {
       default:
         return true;
     }
-  }, []);
+  }, [isImageMode]);
+
+  const selectedRowKeySet = useMemo(() => new Set(selectedRowKeys.map(String)), [selectedRowKeys]);
+
+  const selectedCountByGroup = useMemo(() => {
+    const m = new Map<string, number>();
+    if (!selectedRowKeySet.size) return m;
+    for (const g of rowGroupBuckets) {
+      let cnt = 0;
+      for (let i = 0; i < g.rows.length; i++) {
+        if (selectedRowKeySet.has(String(g.rows[i].id))) cnt++;
+      }
+      if (cnt > 0) m.set(g.key, cnt);
+    }
+    return m;
+  }, [rowGroupBuckets, selectedRowKeySet]);
 
   const filteredRows = useMemo(() => {
-    const selected = new Set(selectedRowKeys.map(String));
-    const visibleRows = showSelectedOnly ? scopedRows.filter((r) => selected.has(String(r.id))) : scopedRows;
+    const visibleRows = showSelectedOnly ? scopedRows.filter((r) => selectedRowKeySet.has(String(r.id))) : scopedRows;
     if (rowFilter === 'all') return visibleRows;
     return visibleRows.filter((r) => matchRowFilter(r, rowFilter));
-  }, [scopedRows, rowFilter, selectedRowKeys, showSelectedOnly, matchRowFilter]);
+  }, [scopedRows, rowFilter, selectedRowKeySet, showSelectedOnly, matchRowFilter]);
+
+  const effectiveRowPage = Math.min(rowPage, Math.max(1, Math.ceil(filteredRows.length / rowPageSize)));
+  const pagedFilteredRows = useMemo(() => {
+    const start = (effectiveRowPage - 1) * rowPageSize;
+    return filteredRows.slice(start, start + rowPageSize);
+  }, [filteredRows, effectiveRowPage, rowPageSize]);
+
+  const pagedSelectedRowKeys = useMemo(
+    () => pagedFilteredRows.filter((r) => selectedRowKeySet.has(String(r.id))).map((r) => r.id),
+    [pagedFilteredRows, selectedRowKeySet],
+  );
+
+  const taskTableRowSelection = useMemo(
+    () => ({
+      selectedRowKeys: pagedSelectedRowKeys,
+      onChange: (pageNextKeys: React.Key[]) => {
+        const pageIdSet = new Set(pagedFilteredRows.map((r) => String(r.id)));
+        const nextSet = new Set(pageNextKeys.map(String));
+        setSelectedRowKeys((prev) => {
+          const kept = prev.filter((k) => !pageIdSet.has(String(k)));
+          for (const k of nextSet) kept.push(k);
+          return kept;
+        });
+      },
+    }),
+    [pagedSelectedRowKeys, pagedFilteredRows],
+  );
 
   /** 计算已勾选但不在当前可见列表中的任务分布，供一键跳转定位 */
   const selectionVisibilityInfo = useMemo(() => {
@@ -1936,7 +2110,7 @@ export default function FlowPool() {
       if (isMarkedRegen) return { filterKey: 'regen', filterLabel: '🔁 待重新生成' };
       if (r.status === 'running' || r.status === 'assigned') return { filterKey: 'running', filterLabel: '🔄 生成进行中' };
       if (r.status === 'failed') return { filterKey: 'failed', filterLabel: '❌ 生成失败' };
-      if ((!r.imagePath || (Boolean(r.endImageName) && !r.endImagePath)) && r.status === 'pending') return { filterKey: 'missing', filterLabel: '🖼️ 缺原图素材' };
+      if (isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending') return { filterKey: 'missing', filterLabel: '🖼️ 缺原图素材' };
       if (r.status === 'pending') return { filterKey: 'pending', filterLabel: '⏳ 未出片·待生成' };
       if (r.reviewStatus === 'reject') return { filterKey: 'review_reject', filterLabel: '🗑️ 有片段·但不合格' };
       if (r.reviewStatus === 'pass' || r.reviewStatus === 'usable') return { filterKey: 'review_pass', filterLabel: '✓ 有片段·审核合格' };
@@ -1962,7 +2136,7 @@ export default function FlowPool() {
     const hiddenBuckets = Array.from(bucketMap.values());
     const hiddenCount = Math.max(0, selSet.size - visibleCount);
     return { visibleCount, hiddenCount, hiddenBuckets };
-  }, [rows, selectedRowKeys, filteredRows]);
+  }, [rows, selectedRowKeys, filteredRows, isImageMode]);
 
   useEffect(() => {
     setRowPage((page) => Math.min(page, Math.max(1, Math.ceil(filteredRows.length / rowPageSize))));
@@ -2043,11 +2217,14 @@ export default function FlowPool() {
 
   const isUsedToday = useCallback((id: number) => {
     const rec = state?.accountRecords?.[id];
+    if (isImageMode) {
+      return rec?.imageDayKey === dayBounds.todayStr && (rec?.imageDayGenerated || 0) > 0;
+    }
     if (rec?.dayKey === dayBounds.todayStr) return true;
     const ts = rec?.lastUsedAt || rec?.lastRunAt;
     if (!ts) return false;
     return ts >= dayBounds.todayStartTs && ts < dayBounds.tomorrowStartTs;
-  }, [state?.accountRecords, dayBounds]);
+  }, [state?.accountRecords, dayBounds, isImageMode]);
 
   // 1) 按「账号批次预设（后面批次重复分组的账号，以第一批/前序批次为准自动去重）」和「排除分组」计算每个批次的账号池
   const batchBuckets = useMemo(() => {
@@ -2220,6 +2397,7 @@ export default function FlowPool() {
       in_6h: 0, in_12h: 0, in_24h: 0,
       gt_50: 0, ge_50: 0, ge_20: 0, gt_0: 0, reset_ready: 0, unknown: 0, exhausted: 0,
       usable_now: 0, today_0: 0, today_partial: 0, today_full: 0, total_0: 0, total_gt_0: 0,
+      today_image_used_accounts: 0, today_image_total_tasks: 0,
       abn_0: 0, abn_today: 0, abn_relieved: 0, abn_1: 0, abn_2: 0, abn_3: 0,
     };
     const metaMap = new Map<number, AccountComputedMeta>();
@@ -2326,8 +2504,12 @@ export default function FlowPool() {
       const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
       const lastTime = timeBasis === 'any' ? Math.max(poolTs, a.lastOpenedAt || 0) : poolTs;
       const pts = slot ? slot.points : (st?.points ?? rec?.lastPoints);
-      const todayCount = rec?.dayKey === dayBounds.todayStr ? (rec?.dayGenerated || 0) : 0;
-      const totalCount = rec?.totalGenerated ?? 0;
+      const videoTodayCount = rec?.dayKey === dayBounds.todayStr ? (rec?.dayGenerated || 0) : 0;
+      const videoTotalCount = rec?.totalGenerated ?? 0;
+      const imgTodayCount = rec?.imageDayKey === dayBounds.todayStr ? (rec?.imageDayGenerated || 0) : 0;
+      const imgTotalCount = rec?.imageTotalGenerated ?? 0;
+      const todayCount = isImageMode ? imgTodayCount : videoTodayCount;
+      const totalCount = isImageMode ? imgTotalCount : videoTotalCount;
       const abn = rec?.abnormalCount || 0;
       const relieved = !!rec?.abnormalRelieved;
       const isAbnToday =
@@ -2336,10 +2518,50 @@ export default function FlowPool() {
         (rec?.lastAbnormalDay === dayBounds.todayStr ||
           (rec?.lastAbnormalAt != null && rec.lastAbnormalAt >= dayBounds.todayStartTs && rec.lastAbnormalAt < dayBounds.tomorrowStartTs));
 
-      const resetStatus = computeResetStatus(rec, pts, isAbnToday);
+      let resetStatus: ResetStatusInfo;
+      if (isImageMode) {
+        if (isAbnToday) {
+          resetStatus = {
+            resetTime: '',
+            refreshedSinceUse: false,
+            latestResetTs: 0,
+            inCooldown: true,
+            cooldownMessage: '🚨 今日触发异常限制，当天暂停使用（次日自动复测）',
+          };
+        } else {
+          const imgExhaustTs = rec?.imageExhaustedAt || 0;
+          if (imgExhaustTs > 0 && cooldownMs > 0 && nowTs - imgExhaustTs < cooldownMs) {
+            const leftMs = cooldownMs - (nowTs - imgExhaustTs);
+            const leftH = Math.floor(leftMs / H);
+            const leftM = Math.max(1, Math.ceil((leftMs % H) / 60000));
+            const timeDesc = leftH > 0 ? `约 ${leftH}小时${leftM}分后再用` : `约 ${leftM} 分钟后再用`;
+            resetStatus = {
+              resetTime: '',
+              refreshedSinceUse: false,
+              latestResetTs: 0,
+              inCooldown: true,
+              cooldownMessage: `生图额度已满，${timeDesc}`,
+            };
+          } else {
+            resetStatus = {
+              resetTime: '',
+              refreshedSinceUse: imgExhaustTs > 0 && cooldownMs > 0 && nowTs - imgExhaustTs >= cooldownMs,
+              latestResetTs: 0,
+              inCooldown: false,
+              cooldownMessage: '',
+            };
+          }
+        }
+      } else {
+        resetStatus = computeResetStatus(rec, pts, isAbnToday);
+      }
       const { refreshedSinceUse, inCooldown } = resetStatus;
-      const isExh = !refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10));
-      const canUseNow = refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && todayCount < maxV)));
+      const isExh = isImageMode
+        ? (!isAbnToday && inCooldown)
+        : (!refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10)));
+      const canUseNow = isImageMode
+        ? (!isAbnToday && !inCooldown)
+        : (refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && todayCount < maxV))));
 
       const age = lastTime > 0 ? nowTs - lastTime : Infinity;
       if (!lastTime) c.never++;
@@ -2357,12 +2579,22 @@ export default function FlowPool() {
       if (pts != null && pts >= 50) c.ge_50++;
       if (pts != null && pts >= 20) c.ge_20++;
       if (pts != null && pts > 0) c.gt_0++;
-      if (isExh || (!refreshedSinceUse && pts != null && pts <= 0)) c.exhausted++;
+      if (isExh || (!isImageMode && !refreshedSinceUse && pts != null && pts <= 0)) c.exhausted++;
 
       if (canUseNow) c.usable_now++;
-      if (todayCount === 0) c.today_0++;
-      else if (todayCount < maxV) c.today_partial++;
-      if (todayCount >= maxV) c.today_full++;
+      if (imgTodayCount > 0) {
+        c.today_image_used_accounts++;
+        c.today_image_total_tasks += imgTodayCount;
+      }
+      if (isImageMode) {
+        if (todayCount === 0) c.today_0++;
+        if (todayCount > 0 && canUseNow) c.today_partial++;
+        if (isExh) c.today_full++;
+      } else {
+        if (todayCount === 0) c.today_0++;
+        else if (todayCount < maxV) c.today_partial++;
+        if (todayCount >= maxV) c.today_full++;
+      }
       if (totalCount === 0) c.total_0++;
       else c.total_gt_0++;
 
@@ -2376,11 +2608,13 @@ export default function FlowPool() {
       const isSelected = selectedIdSet.has(a.id);
       const abnActive = relieved ? 0 : abn;
       const isRunningNowRaw = !!slot || st?.state === 'active';
-      const isExhaustedNowRaw = !refreshedSinceUse && (
-        st?.state === 'exhausted' ||
-        (pts != null && pts < cost) ||
-        (inCooldown && abnActive === 0)
-      );
+      const isExhaustedNowRaw = isImageMode
+        ? isExh
+        : (!refreshedSinceUse && (
+            st?.state === 'exhausted' ||
+            (pts != null && pts < cost) ||
+            (inCooldown && abnActive === 0)
+          ));
       const isProblemNowRaw = abnActive > 0 || st?.state === 'error' || (slot?.failCount || 0) > 0 || (st?.failCount || 0) > 0;
       const isWaitingNowRaw = !isRunningNowRaw && !isExhaustedNowRaw && !isProblemNowRaw && (!st || st.state === 'queued');
       const vf = {
@@ -2430,6 +2664,7 @@ export default function FlowPool() {
     settings?.costPerTask,
     settings?.exhaustedCooldownHours,
     dayBounds,
+    isImageMode,
   ]);
 
   const filterCounts = accountComputedBundle.filterCounts;
@@ -2509,8 +2744,12 @@ export default function FlowPool() {
         switch (outputFilter) {
           case 'usable_now': if (!m.canUseNow) return false; break;
           case 'today_0': if (td !== 0) return false; break;
-          case 'today_partial': if (td <= 0 || td >= maxV) return false; break;
-          case 'today_full': if (td < maxV) return false; break;
+          case 'today_partial':
+            if (isImageMode ? !(td > 0 && m.canUseNow) : (td <= 0 || td >= maxV)) return false;
+            break;
+          case 'today_full':
+            if (isImageMode ? !m.isExh : td < maxV) return false;
+            break;
           case 'total_0': if (tot !== 0) return false; break;
           case 'total_gt_0': if (tot <= 0) return false; break;
         }
@@ -2582,6 +2821,7 @@ export default function FlowPool() {
     sortBy,
     slotByAccountId,
     accountComputedBundle.metaMap,
+    isImageMode,
   ]);
 
   const effectiveAccountPage = Math.min(accountPage, Math.max(1, Math.ceil(shownAccounts.length / accountPageSize)));
@@ -3013,7 +3253,7 @@ export default function FlowPool() {
   selectedIdsRef.current = selectedIds;
 
   const rowColumns = useMemo(() => [
-    { title: '#', width: 56, render: (_: any, __: any, i: number) => (rowPage - 1) * rowPageSize + i + 1 },
+    { title: '#', width: 56, render: (_: any, __: any, i: number) => (effectiveRowPage - 1) * rowPageSize + i + 1 },
     {
       title: <Tooltip title="勾选「删旧」：重新生成成功后，旧视频挪进保存目录里的「_旧视频回收站」文件夹（不会彻底删除）；取消勾选：旧视频保留，新视频命名为「名字 (1).mp4」「(2)」…">操作 ⓘ</Tooltip>,
       width: 410,
@@ -3023,10 +3263,10 @@ export default function FlowPool() {
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           <Space size={4} wrap={false}>
-            <Tooltip title="立即启动浏览器重新生成当前这一条任务（优先唤醒存有同图且有积分的原账号 0 上传秒跑，只生成本条）">
               <button
                 type="button"
                 disabled={busyRow}
+                title="立即启动浏览器重新生成当前这一条任务（优先唤醒存有同图且有积分的原账号 0 上传秒跑，只生成本条）"
                 onClick={() =>
                   run(
                     async () => {
@@ -3051,95 +3291,87 @@ export default function FlowPool() {
               >
                 🚀 立即重跑
               </button>
-            </Tooltip>
             {isMarkedRegen ? (
-              <Tooltip title="取消「待重新生成」标记，恢复为「已完成」状态（保留已有成片）">
-                <Button size="small" type="primary" ghost disabled={busyRow}
-                  onClick={() => run(() => IPC.send('flowPoolCancelRegenerate', [r.id]), () => '已取消重跑，恢复为已完成')}>↩ 取消重跑</Button>
-              </Tooltip>
+              <Button size="small" type="primary" ghost disabled={busyRow}
+                title="取消「待重新生成」标记，恢复为「已完成」状态（保留已有成片）"
+                onClick={() => run(() => IPC.send('flowPoolCancelRegenerate', [r.id]), () => '已取消重跑，恢复为已完成')}>↩ 取消重跑</Button>
             ) : (
-              <Tooltip title="将本条标记为「🔁 待重新生成」（不会立即启动，可攒多条后一起生成）">
-                <Button size="small" disabled={busyRow}
-                  onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 标重跑</Button>
-              </Tooltip>
+              <Button size="small" disabled={busyRow}
+                title="将本条标记为「🔁 待重新生成」（不会立即启动，可攒多条后一起生成）"
+                onClick={() => run(() => IPC.send('flowPoolResetRows', [r.id], false), () => '已标记重新生成')}>🔁 标重跑</Button>
             )}
-            <Tooltip title="将当前任务拆分为两个片段：紧挨在下方复制生成一条「原图片组名字(2)」的新任务，支持直接更换图片（图片名字自动根据新图同步）和修改描述词">
-              <Button
-                size="small"
-                style={{ borderColor: '#7c3aed', color: '#6d28d9', background: '#f5f3ff', fontWeight: 600 }}
-                onClick={() => handleSplitRow(r)}
-              >
-                ➕ 拆分
-              </Button>
-            </Tooltip>
-            <Tooltip title={r.flippedPath ? '当前已水平翻转，点击恢复原图（失败行会同时重新排队）' : '手动将此图水平翻转（上传被拒时可点此翻转重跑）'}>
-              <Button size="small" disabled={busyRow || !r.imagePath} type={r.flippedPath ? 'default' : (r.status === 'failed' ? 'primary' : 'default')} ghost={r.status === 'failed' && !r.flippedPath}
-                onClick={() => run(() => IPC.send('flowPoolFlipRows', [r.id], !r.flippedPath, r.status === 'failed'), () => r.flippedPath ? '已恢复原图' : (r.status === 'failed' ? '已水平翻转并加入待生成' : '已水平翻转图片'))}>
-                {r.flippedPath ? '恢复原图' : (r.status === 'failed' ? '↔ 翻转重跑' : '↔ 翻转')}
-              </Button>
-            </Tooltip>
-            <Tooltip title={r.replaceOld !== false ? '重新生成后，旧视频挪进「_旧视频回收站」' : '重新生成后保留旧视频，新视频加 (1)(2)… 编号'}>
+            <Button
+              size="small"
+              title="将当前任务拆分为两个片段：紧挨在下方复制生成一条「原图片组名字(2)」的新任务，支持直接更换图片（图片名字自动根据新图同步）和修改描述词"
+              style={{ borderColor: '#7c3aed', color: '#6d28d9', background: '#f5f3ff', fontWeight: 600 }}
+              onClick={() => handleSplitRow(r)}
+            >
+              ➕ 拆分
+            </Button>
+            <Button size="small" disabled={busyRow || !r.imagePath} type={r.flippedPath ? 'default' : (r.status === 'failed' ? 'primary' : 'default')} ghost={r.status === 'failed' && !r.flippedPath}
+              title={r.flippedPath ? '当前已水平翻转，点击恢复原图（失败行会同时重新排队）' : '手动将此图水平翻转（上传被拒时可点此翻转重跑）'}
+              onClick={() => run(() => IPC.send('flowPoolFlipRows', [r.id], !r.flippedPath, r.status === 'failed'), () => r.flippedPath ? '已恢复原图' : (r.status === 'failed' ? '已水平翻转并加入待生成' : '已水平翻转图片'))}>
+              {r.flippedPath ? '恢复原图' : (r.status === 'failed' ? '↔ 翻转重跑' : '↔ 翻转')}
+            </Button>
+            <span title={r.replaceOld !== false ? '重新生成后，旧视频挪进「_旧视频回收站」' : '重新生成后保留旧视频，新视频加 (1)(2)… 编号'}>
               <Checkbox checked={r.replaceOld !== false}
                 onChange={(e) => IPC.send('flowPoolSetReplaceOld', [r.id], e.target.checked)}>删旧</Checkbox>
-            </Tooltip>
+            </span>
           </Space>
           <Space size={4} wrap>
-            <Tooltip title="复制本行图片到系统剪贴板（若已翻转则复制翻转图），可在浏览器/网页中直接 Cmd+V 粘贴图片">
-              <Button
-                size="small"
-                disabled={!r.imagePath && !r.flippedPath}
-                onClick={() => void copyRowImage(r)}
-                style={{
-                  padding: '0 7px',
-                  height: 22,
-                  fontSize: 11.5,
-                  borderRadius: 5,
-                  borderColor: '#38bdf8',
-                  color: '#0369a1',
-                  background: '#f0f9ff',
-                  fontWeight: 600,
-                }}
-              >
-                🖼 复制图
-              </Button>
-            </Tooltip>
-            <Tooltip title="复制本行的 4 列生成资料（图片名字 | 空白列 | 图片组名字 | 最终描述词），可直接粘贴到表格或工具包">
-              <Button
-                size="small"
-                onClick={() => void copyRowsAsDeliveryTable([r], `「${r.groupName || r.imageName}」`)}
-                style={{
-                  padding: '0 7px',
-                  height: 22,
-                  fontSize: 11.5,
-                  borderRadius: 5,
-                  borderColor: '#a5b4fc',
-                  color: '#3730a3',
-                  background: '#eef2ff',
-                  fontWeight: 600,
-                }}
-              >
-                📄 复制生成资料列
-              </Button>
-            </Tooltip>
-            <Tooltip title="单独复制本行的最终描述词文本">
-              <Button
-                size="small"
-                disabled={!r.prompt}
-                onClick={() => void copyRowPrompt(r)}
-                style={{
-                  padding: '0 7px',
-                  height: 22,
-                  fontSize: 11.5,
-                  borderRadius: 5,
-                  borderColor: '#6ee7b7',
-                  color: '#065f46',
-                  background: '#ecfdf5',
-                  fontWeight: 600,
-                }}
-              >
-                📝 复制描述词
-              </Button>
-            </Tooltip>
+            <Button
+              size="small"
+              disabled={!r.imagePath && !r.flippedPath}
+              title="复制本行图片到系统剪贴板（若已翻转则复制翻转图），可在浏览器/网页中直接 Cmd+V 粘贴图片"
+              onClick={() => void copyRowImage(r)}
+              style={{
+                padding: '0 7px',
+                height: 22,
+                fontSize: 11.5,
+                borderRadius: 5,
+                borderColor: '#38bdf8',
+                color: '#0369a1',
+                background: '#f0f9ff',
+                fontWeight: 600,
+              }}
+            >
+              🖼 复制图
+            </Button>
+            <Button
+              size="small"
+              title="复制本行的 4 列生成资料（图片名字 | 空白列 | 图片组名字 | 最终描述词），可直接粘贴到表格或工具包"
+              onClick={() => void copyRowsAsDeliveryTable([r], `「${r.groupName || r.imageName}」`)}
+              style={{
+                padding: '0 7px',
+                height: 22,
+                fontSize: 11.5,
+                borderRadius: 5,
+                borderColor: '#a5b4fc',
+                color: '#3730a3',
+                background: '#eef2ff',
+                fontWeight: 600,
+              }}
+            >
+              📄 复制生成资料列
+            </Button>
+            <Button
+              size="small"
+              disabled={!r.prompt}
+              title="单独复制本行的最终描述词文本"
+              onClick={() => void copyRowPrompt(r)}
+              style={{
+                padding: '0 7px',
+                height: 22,
+                fontSize: 11.5,
+                borderRadius: 5,
+                borderColor: '#6ee7b7',
+                color: '#065f46',
+                background: '#ecfdf5',
+                fontWeight: 600,
+              }}
+            >
+              📝 复制描述词
+            </Button>
           </Space>
           </div>
         );
@@ -3389,44 +3621,99 @@ export default function FlowPool() {
       },
     },
     {
-      title: '成片', width: 64, align: 'center' as const,
+      title: isImageMode ? '成图（全部版本）' : '成片', width: isImageMode ? 175 : 72, align: 'center' as const,
       render: (_: any, r: FlowRow) => {
         const clipPath = r.outputPath || r.rejectedOutputPath;
-        return clipPath && (r.status === 'done' || r.status === 'generated' || Boolean(r.rejectedOutputPath))
-          ? <VideoThumb key={`${clipPath}|${r.updatedAt || 0}`} path={clipPath} mtime={r.updatedAt} rate={settings?.previewRate || 3} size={settings?.previewSize || 'large'} sound={settings?.previewSound !== false} />
-          : null;
+        if (!clipPath || !(r.status === 'done' || r.status === 'generated' || Boolean(r.rejectedOutputPath))) {
+          return null;
+        }
+        if (isImageMode || isImageOutputFile(clipPath)) {
+          const allImgs = Array.from(
+            new Set(
+              [...(Array.isArray(r.outputPaths) ? r.outputPaths : []), clipPath].filter(Boolean),
+            ),
+          );
+          return (
+            <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 4, maxWidth: 162 }}>
+                {allImgs.map((imgPath, idx) => (
+                  <Tooltip key={`${imgPath}|${idx}`} title={`第 ${idx + 1}/${allImgs.length} 张 · ${imgPath.split(/[/\\]/).pop()}（点击打开大图）`}>
+                    <div
+                      style={{ cursor: 'pointer', position: 'relative' }}
+                      onClick={() => IPC.send('flowPoolOpenPath', imgPath)}
+                    >
+                      <ImageThumb key={`${imgPath}|${r.updatedAt || 0}`} path={imgPath} version={`out_${idx}_${r.updatedAt || 0}`} />
+                    </div>
+                  </Tooltip>
+                ))}
+              </div>
+              {allImgs.length > 1 ? (
+                <Tag color="green" style={{ margin: 0, fontSize: 10, lineHeight: '14px', padding: '0 4px' }}>
+                  共 {allImgs.length} 张
+                </Tag>
+              ) : null}
+            </div>
+          );
+        }
+        return (
+          <VideoThumb key={`${clipPath}|${r.updatedAt || 0}`} path={clipPath} mtime={r.updatedAt} rate={settings?.previewRate || 3} size={settings?.previewSize || 'large'} sound={settings?.previewSound !== false} />
+        );
       },
     },
     {
-      title: '图片名字（支持双图 / 首尾帧）', dataIndex: 'imageName', width: 330,
+      title: isImageMode ? '参考图（留空=纯文生图 · 支持多图）' : '图片名字（支持双图 / 首尾帧）', dataIndex: 'imageName', width: 330,
       render: (v: string, r: FlowRow) => {
         const effectiveMode = r.mode || settings?.mode || 'VIDEO_REFERENCES';
         const isFrames = effectiveMode === 'VIDEO_FRAMES';
         const hasEnd = Boolean(r.endImageName || r.endImagePath);
+        const extraNames = Array.isArray(r.extraImageNames) ? r.extraImageNames.filter(Boolean) : [];
+        const extraPaths = Array.isArray(r.extraImagePaths) ? r.extraImagePaths : [];
+        const isZeroRefImage = isImageMode && !String(v || '').trim() && !hasEnd && extraNames.length === 0;
         const busyRow = r.status === 'assigned' || r.status === 'running';
         const draftVal = quickEndNameDraft[r.id] ?? '';
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {/* 第 1 张图（首帧 / 图1） */}
+            {/* 第 1 张图（首帧 / 图1；生图模式留空 = 0 张参考图纯文生图） */}
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               {r.imagePath ? (
                 <ImageThumb key={`${r.flippedPath || r.imagePath}|${r.uploadName || ''}|${r.updatedAt || 0}`} path={r.flippedPath || r.imagePath} version={`${r.uploadName || ''}_${r.updatedAt || 0}`} />
+              ) : isZeroRefImage ? (
+                <div style={{ width: 40, height: 64, borderRadius: 4, background: '#f0fdf4', border: '1px dashed #86efac', flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 16 }}>
+                  ✨
+                </div>
               ) : (
                 <div style={{ width: 40, height: 64, borderRadius: 4, background: '#fafafa', border: '1px dashed #ddd', flex: 'none' }} />
               )}
               <div style={{ minWidth: 0, flex: 1 }}>
                 <Space size={4} wrap>
-                  {r.imagePath
-                    ? <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
-                    : <Tooltip title="未找到素材"><Badge status="error" /></Tooltip>}
-                  {hasEnd ? (
-                    <Tag color={isFrames ? 'purple' : 'blue'} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', fontWeight: 700 }}>
-                      {isFrames ? '首帧' : '图1'}
+                  {isZeroRefImage ? (
+                    <Tag color="green" style={{ margin: 0, fontSize: 11 }}>✨ 纯文生图（0 参考图）</Tag>
+                  ) : r.imagePath ? (
+                    <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
+                  ) : (
+                    <Tooltip title="未找到素材"><Badge status="error" /></Tooltip>
+                  )}
+                  {(hasEnd || extraNames.length > 0) && !isZeroRefImage ? (
+                    <Tag color={!isImageMode && isFrames ? 'purple' : 'blue'} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', fontWeight: 700 }}>
+                      {!isImageMode && isFrames ? '首帧' : '图1'}
                     </Tag>
                   ) : null}
-                  <span style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontWeight: 500 }}>{v || <Text type="secondary">（空）</Text>}</span>
+                  {!isZeroRefImage ? (
+                    <span style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontWeight: 500 }}>{v || <Text type="secondary">（空）</Text>}</span>
+                  ) : null}
                   {r.flippedPath ? <Tooltip title="上传被拒后已自动水平翻转"><Tag color="orange" style={{ margin: 0 }}>翻转</Tag></Tooltip> : null}
                 </Space>
+                {extraNames.length > 0 ? (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                    {extraNames.map((en, idx) => (
+                      <Tooltip key={`${en}_${idx}`} title={extraPaths[idx] || '未找到该参考图素材'}>
+                        <Tag color={extraPaths[idx] ? 'cyan' : 'error'} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 5px' }}>
+                          图{idx + 3}: {en}
+                        </Tag>
+                      </Tooltip>
+                    ))}
+                  </div>
+                ) : null}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
                   <Tooltip title="点击切换本行生成模式（默认跟随全局设置，可单行切帧模式/素材模式）">
                     <Popover
@@ -3652,8 +3939,8 @@ export default function FlowPool() {
         return (
           <div>
             {clipPath
-              ? <a style={style} onClick={() => IPC.send('flowPoolOpenPath', clipPath)}>{v}.mp4</a>
-              : <span style={style}>{v}.mp4</span>}
+              ? <a style={style} onClick={() => IPC.send('flowPoolOpenPath', clipPath)}>{v}{isImageMode ? '.jpg' : '.mp4'}</a>
+              : <span style={style}>{v}{isImageMode ? '.jpg' : '.mp4'}</span>}
             {isSplitSub ? (
               <Tag color="purple" style={{ marginLeft: 6, fontSize: 11, lineHeight: '16px', padding: '0 5px' }}>
                 ✂️ 拆分片段
@@ -3671,8 +3958,8 @@ export default function FlowPool() {
         const scriptEntry = rowSpokenScriptMap.get(r.id);
         const extractedScript = scriptEntry?.script || '';
         const isFromColumn = scriptEntry?.source === 'column';
-        const kw = rowGroupSearch.trim().toLowerCase();
-        const normKw = kw ? normalizeScriptForCompare(rowGroupSearch) : '';
+        const kw = deferredRowGroupSearch.trim().toLowerCase();
+        const normKw = kw ? normalizeScriptForCompare(deferredRowGroupSearch) : '';
         const scriptHit = Boolean(
           kw &&
             extractedScript &&
@@ -3852,9 +4139,9 @@ export default function FlowPool() {
         );
       },
     },
-    { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: false }, render: (v: string) => <Tooltip title={v}><Text type="secondary">{v}</Text></Tooltip> },
+    { title: '信息', dataIndex: 'message', width: 220, ellipsis: { showTitle: true }, render: (v: string) => <Text type="secondary" title={v}>{v}</Text> },
   ], [
-    rowPage,
+    effectiveRowPage,
     rowPageSize,
     run,
     handleSplitRow,
@@ -3865,9 +4152,10 @@ export default function FlowPool() {
     settings?.previewRate,
     settings?.previewSize,
     settings?.previewSound,
+    settings?.mode,
     handlePickImageForRow,
     rowSpokenScriptMap,
-    rowGroupSearch,
+    deferredRowGroupSearch,
     openRowEditModal,
     accountLookupMaps,
   ]);
@@ -4032,51 +4320,96 @@ export default function FlowPool() {
           );
         },
       },
-      {
-        title: '积分', width: 115,
-        render: (_: any, a: AccountItem) => {
-          const m = metaMap.get(a.id);
-          const slot = slotByAccountId.get(a.id);
-          const st = accountStates[a.id];
-          const v = m ? m.pts : (slot ? slot.points : (st?.points ?? records[a.id]?.lastPoints));
-          const resetTime = m?.resetStatus.resetTime || '';
-          const refreshedSinceUse = Boolean(m?.resetStatus.refreshedSinceUse);
-          if (v == null) return <Text type="secondary">-</Text>;
-          if (refreshedSinceUse && v < 50) {
-            return (
-              <Tooltip title={`上次用完剩余 ${v} 分，但已跨过 ${resetTime} 更新时间，积分已重置刷新！`}>
-                <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新 (原{v})</Tag>
-              </Tooltip>
-            );
-          }
-          if (v > 50) {
-            return <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>💎 {v}</Tag>;
-          }
-          return v;
-        },
-      },
-      {
-        title: '每日更新点数时间', width: 155,
-        render: (_: any, a: AccountItem) => {
-          const m = metaMap.get(a.id);
-          const resetTime = m?.resetStatus.resetTime || records[a.id]?.pointsResetTime || '';
-          const refreshedSinceUse = Boolean(m?.resetStatus.refreshedSinceUse);
-          if (!resetTime) {
-            return (
-              <Tooltip title="下次运行该账号读积分时会自动记录每日重置时间（24h制）">
-                <Text type="secondary">-</Text>
-              </Tooltip>
-            );
-          }
-          return (
-            <Tooltip title={refreshedSinceUse ? `每天 ${resetTime} 更新点数；自上次使用后已跨过更新时间，点数已刷新！` : `每天 ${resetTime}（24小时制）自动更新点数`}>
-              {refreshedSinceUse
-                ? <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 {resetTime} · 已刷新</Tag>
-                : <Tag style={{ margin: 0 }}>{resetTime}</Tag>}
-            </Tooltip>
-          );
-        },
-      },
+      ...(isImageMode
+        ? [
+            {
+              title: '🖼 今日生图 / 可否继续',
+              width: 245,
+              render: (_: any, a: AccountItem) => {
+                const rec = records[a.id];
+                const m = metaMap.get(a.id);
+                const todayImg = rec?.imageDayKey === dayBounds.todayStr ? (rec?.imageDayGenerated || 0) : 0;
+                const totalImg = rec?.imageTotalGenerated ?? 0;
+                const isAbnToday = Boolean(m?.isAbnToday);
+                const inCooldown = Boolean(m?.resetStatus.inCooldown);
+                const cooldownMsg = m?.resetStatus.cooldownMessage || '';
+                return (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {isAbnToday ? (
+                      <Tooltip title={cooldownMsg || '今日触发异常限制，当天暂停使用'}>
+                        <Tag color="error" style={{ margin: 0, fontWeight: 600 }}>🔴 今日异常·暂停</Tag>
+                      </Tooltip>
+                    ) : inCooldown ? (
+                      <Tooltip title={cooldownMsg || '今日生图额度已满，冷却中（可点右侧「清冷却」手动重试）'}>
+                        <Tag color="orange" style={{ margin: 0, fontWeight: 600 }}>🪫 额度已满·冷却</Tag>
+                      </Tooltip>
+                    ) : todayImg > 0 ? (
+                      <Tooltip title="该账号今天已生过图，但尚未触达今日上限，仍可继续打开生图">
+                        <Tag color="green" style={{ margin: 0, fontWeight: 600 }}>🟢 还可继续生图</Tag>
+                      </Tooltip>
+                    ) : (
+                      <Tooltip title="该账号今天还没生过图，可直接打开生图">
+                        <Tag color="cyan" style={{ margin: 0, fontWeight: 600 }}>🌱 今日未生·可用</Tag>
+                      </Tooltip>
+                    )}
+                    <Text style={{ fontSize: 12, fontWeight: todayImg > 0 ? 700 : 400, color: todayImg > 0 ? '#0f172a' : '#94a3b8' }}>
+                      今 {todayImg} 条
+                    </Text>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      (累 {totalImg})
+                    </Text>
+                  </div>
+                );
+              },
+            },
+          ]
+        : [
+            {
+              title: '积分', width: 115,
+              render: (_: any, a: AccountItem) => {
+                const m = metaMap.get(a.id);
+                const slot = slotByAccountId.get(a.id);
+                const st = accountStates[a.id];
+                const v = m ? m.pts : (slot ? slot.points : (st?.points ?? records[a.id]?.lastPoints));
+                const resetTime = m?.resetStatus.resetTime || '';
+                const refreshedSinceUse = Boolean(m?.resetStatus.refreshedSinceUse);
+                if (v == null) return <Text type="secondary">-</Text>;
+                if (refreshedSinceUse && v < 50) {
+                  return (
+                    <Tooltip title={`上次用完剩余 ${v} 分，但已跨过 ${resetTime} 更新时间，积分已重置刷新！`}>
+                      <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 已刷新 (原{v})</Tag>
+                    </Tooltip>
+                  );
+                }
+                if (v > 50) {
+                  return <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>💎 {v}</Tag>;
+                }
+                return v;
+              },
+            },
+            {
+              title: '每日更新点数时间', width: 155,
+              render: (_: any, a: AccountItem) => {
+                const m = metaMap.get(a.id);
+                const resetTime = m?.resetStatus.resetTime || records[a.id]?.pointsResetTime || '';
+                const refreshedSinceUse = Boolean(m?.resetStatus.refreshedSinceUse);
+                if (!resetTime) {
+                  return (
+                    <Tooltip title="下次运行该账号读积分时会自动记录每日重置时间（24h制）">
+                      <Text type="secondary">-</Text>
+                    </Tooltip>
+                  );
+                }
+                return (
+                  <Tooltip title={refreshedSinceUse ? `每天 ${resetTime} 更新点数；自上次使用后已跨过更新时间，点数已刷新！` : `每天 ${resetTime}（24小时制）自动更新点数`}>
+                    {refreshedSinceUse
+                      ? <Tag color="#722ed1" style={{ margin: 0, fontWeight: 600 }}>🔄 {resetTime} · 已刷新</Tag>
+                      : <Tag style={{ margin: 0 }}>{resetTime}</Tag>}
+                  </Tooltip>
+                );
+              },
+            },
+          ]),
       {
         title: timeBasis === 'any' ? '最近使用(综合)' : '最近使用(轮换池)', width: 175,
         render: (_: any, a: AccountItem) => {
@@ -4106,13 +4439,13 @@ export default function FlowPool() {
         },
       },
       {
-        title: '本次/累计生成', width: 140,
+        title: isImageMode ? '本次/累计生图' : '本次/累计生成', width: 140,
         render: (_: any, a: AccountItem) => {
           const slot = slotByAccountId.get(a.id);
           const st = accountStates[a.id];
           const doneThis = slot ? slot.doneCount : (st?.doneCount ?? 0);
           const assignedThis = slot ? slot.assignedTotal : (st?.assignedCount ?? 0);
-          const total = records[a.id]?.totalGenerated ?? 0;
+          const total = isImageMode ? (records[a.id]?.imageTotalGenerated ?? 0) : (records[a.id]?.totalGenerated ?? 0);
           return `本次 ${doneThis}${assignedThis ? `/${assignedThis}` : ''} · 累计 ${total}`;
         },
       },
@@ -4186,8 +4519,8 @@ export default function FlowPool() {
                   <Button size="small" onClick={() => IPC.send('flowPoolMarkAbnormal', a.id, 'clear')}>清异常</Button>
                 </Tooltip>
               ) : null}
-              {rec?.exhaustedAt
-                ? <Tooltip title="清除「积分用完」记录，下次可立即使用"><Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', a.id)}>清冷却</Button></Tooltip>
+              {(rec?.exhaustedAt || rec?.imageExhaustedAt)
+                ? <Tooltip title="清除「积分/生图额度用完」冷却记录，下次可立即使用"><Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', a.id)}>清冷却</Button></Tooltip>
                 : null}
             </Space>
           );
@@ -4204,6 +4537,7 @@ export default function FlowPool() {
     slotByAccountId,
     selectedIdSet,
     timeBasis,
+    isImageMode,
   ]);
 
   const runningNowFlag = Boolean(state?.running);
@@ -4225,32 +4559,48 @@ export default function FlowPool() {
   if (!state || !settings) return <Card loading />;
 
   const running = state.running;
-  const taskTabs = state.taskTabs || [];
-  const activeTaskTabId = state.activeTaskTabId || taskTabs[0]?.id || '';
-  const activeTaskTab = taskTabs.find((t) => t.id === activeTaskTabId) || taskTabs[0];
-  const anyTabRunning = Boolean(state.anyTabRunning || state.running || taskTabs.some((t) => t.running));
-  const runningTabsCount = taskTabs.filter((t) => t.running).length;
+  const allTaskTabs = state.taskTabs || [];
+  const taskTabs = allTaskTabs.filter((t) => (t.kind === 'image') === isImageMode);
+  const activeTaskTabId = state.activeTaskTabId || taskTabs[0]?.id || allTaskTabs[0]?.id || '';
+  const activeTaskTab = allTaskTabs.find((t) => t.id === activeTaskTabId) || taskTabs[0] || allTaskTabs[0];
+  const anyTabRunning = Boolean(state.anyTabRunning || state.running || allTaskTabs.some((t) => t.running));
+  const runningTabsCount = allTaskTabs.filter((t) => t.running).length;
+
+  const handleSwitchWorkbenchKind = async (nextKind: 'video' | 'image') => {
+    if ((isImageMode ? 'image' : 'video') === nextKind) return;
+    await flushSettings();
+    const s = await IPC.send('flowPoolSwitchWorkbenchKind', nextKind);
+    startTransition(() => {
+      setState(s);
+      setLocalSettings(s.settings);
+      setSelectedRowKeys([]);
+      setActiveRowGroup('');
+      setRowPage(1);
+    });
+  };
 
   const handleSwitchTaskTab = async (tabId: string) => {
     if (tabId === activeTaskTabId) return;
     await flushSettings();
     const s = await IPC.send('flowPoolSwitchTaskTab', tabId);
-    setState(s);
-    setLocalSettings(s.settings);
-    setSelectedRowKeys([]);
-    setActiveRowGroup('');
-    setRowPage(1);
+    startTransition(() => {
+      setState((prev) => mergeFlowStatePreservingRefs(prev, s));
+      setLocalSettings(s.settings);
+      setSelectedRowKeys([]);
+      setActiveRowGroup('');
+      setRowPage(1);
+    });
   };
 
   const handleAddTaskTab = async () => {
     await flushSettings();
-    const s = await IPC.send('flowPoolAddTaskTab');
+    const s = await IPC.send('flowPoolAddTaskTab', undefined, isImageMode ? 'image' : 'video');
     setState(s);
     setLocalSettings(s.settings);
     setSelectedRowKeys([]);
     setActiveRowGroup('');
     setRowPage(1);
-    message.success('🆕 已新建任务标签（表格与批次独立，共享下方账号池，支持多标签同时运行）');
+    message.success(isImageMode ? '🆕 已新建生图任务标签（共享下方同一套账号池）' : '🆕 已新建任务标签（表格与批次独立，共享下方账号池，支持多标签同时运行）');
   };
 
   const handleConfirmRenameTab = async (tabId: string) => {
@@ -4291,14 +4641,30 @@ export default function FlowPool() {
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <Space wrap size={6}>
             <Text strong style={{ fontSize: 15 }}>🎬 Flow 批量工作台</Text>
+            <Segmented
+              size="small"
+              value={isImageMode ? 'image' : 'video'}
+              options={[
+                { label: '🎬 生视频', value: 'video' },
+                { label: '🖼 生图', value: 'image' },
+              ]}
+              onChange={(v) => void handleSwitchWorkbenchKind(v as 'video' | 'image')}
+              style={{ fontWeight: 700 }}
+            />
             {activeTaskTab ? (
-              <Tag color={running ? 'processing' : 'blue'} style={{ margin: 0, fontWeight: 700, fontSize: 12 }}>
+              <Tag color={running ? 'processing' : (isImageMode ? 'purple' : 'blue')} style={{ margin: 0, fontWeight: 700, fontSize: 12 }}>
                 🏷️ {activeTaskTab.name}
               </Tag>
             ) : null}
-            <Tag style={{ margin: 0 }}>
-              📐 {settings.aspectRatio} · ⏱ {settings.duration}s · 🤖 {MODEL_OPTIONS.find((m) => m.value === settings.model)?.label || settings.model}
-            </Tag>
+            {isImageMode ? (
+              <Tag color="geekblue" style={{ margin: 0 }}>
+                📐 {settings.imageAspectRatio || '9:16'} · 🍌 {(IMAGE_MODEL_OPTIONS.find((m) => m.value === (settings.imageModel || 'nano_banana_2_1'))?.label || 'Nano Banana 2.1').replace(/^🍌\s*/, '').replace(/（.*）$/, '')} · ×{settings.imageCount || 1} · 🖼 {settings.imageDownloadRes || '2K'} · ⚡ 页内并发 {settings.imagePerAccountConcurrency || 2}
+              </Tag>
+            ) : (
+              <Tag style={{ margin: 0 }}>
+                📐 {settings.aspectRatio} · ⏱ {settings.duration}s · 🤖 {MODEL_OPTIONS.find((m) => m.value === settings.model)?.label || settings.model}
+              </Tag>
+            )}
             <Tooltip title={settings.materialDir || '未设置素材文件夹'}>
               <Button size="small" onClick={() => run(() => IPC.send('flowPoolOpenFolder', 'material'))}>
                 🖼 打开素材目录
@@ -4306,7 +4672,7 @@ export default function FlowPool() {
             </Tooltip>
             <Tooltip title={state.currentTaskOutputDir || settings.outputDir || '未设置保存位置'}>
               <Button size="small" onClick={() => run(() => IPC.send('flowPoolOpenFolder', state.currentTaskOutputDir ? 'output_batch' : 'output'))}>
-                📂 打开视频保存目录
+                {isImageMode ? '📂 打开图片保存目录' : '📂 打开视频保存目录'}
               </Button>
             </Tooltip>
             <Tooltip title={miniSwitcher.open ? 'Mini 浏览器悬浮窗当前已打开，点击手动关闭' : 'Mini 浏览器悬浮窗默认不打开，点击可手动打开'}>
@@ -4367,14 +4733,128 @@ export default function FlowPool() {
               </div>
             </section>
             <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
-              <Text strong>生成参数</Text>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
-                <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
-                <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
-                <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首尾帧）' }]} /></div>
-                <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
-                <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
-              </div>
+              <Text strong>{isImageMode ? '🖼 生图参数（Chrome CDP 原生直控 · 无需 FlowCue · 设置自动保存）' : '生成参数'}</Text>
+              {isImageMode ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: 8, marginTop: 6 }}>
+                  <div>
+                    <Text type="secondary">生图模型</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.imageModel || 'nano_banana_2_1'}
+                      options={IMAGE_MODEL_OPTIONS}
+                      onChange={(v) => patchSettings({ imageModel: v })}
+                    />
+                  </div>
+                  {(settings.imageModel || 'nano_banana_2_1') === 'nano_banana_2_1' ? (
+                    <div>
+                      <Text type="secondary">思考等级（2.1 付费号生效，免费号自动跳过）</Text>
+                      <Select
+                        style={{ width: '100%', marginTop: 5 }}
+                        value={settings.imageThinkingLevel || 'low'}
+                        options={IMAGE_THINKING_OPTIONS}
+                        onChange={(v) => patchSettings({ imageThinkingLevel: v })}
+                      />
+                    </div>
+                  ) : null}
+                  <div>
+                    <Text type="secondary">图片尺寸（默认 9:16）</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.imageAspectRatio || '9:16'}
+                      options={IMAGE_ASPECT_OPTIONS}
+                      onChange={(v) => patchSettings({ imageAspectRatio: v })}
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">每次输出张数（默认 x1）</Text>
+                    <div style={{ marginTop: 5 }}>
+                      <Segmented
+                        block
+                        value={settings.imageCount || 1}
+                        options={[
+                          { label: 'x1', value: 1 },
+                          { label: 'x2', value: 2 },
+                          { label: 'x3', value: 3 },
+                          { label: 'x4', value: 4 },
+                        ]}
+                        onChange={(v) => patchSettings({ imageCount: Number(v) as 1 | 2 | 3 | 4 })}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <Text type="secondary">下载清晰度（默认 2K）</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.imageDownloadRes || '2K'}
+                      options={IMAGE_RES_OPTIONS}
+                      onChange={(v) => patchSettings({ imageDownloadRes: v })}
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="默认关闭：2K/4K 没下载成功时会在画布上按 mediaId 重新寻卡重下（最多 3 次），绝不降级拿 1K 凑数；免费号锁定 2K 时自动换号重跑。开启后才会在 2K/4K 失败或免费号锁 2K 时降级保底保存 1K 原图。">
+                      <Text type="secondary" style={{ cursor: 'help' }}>1K 降级兜底 ⓘ</Text>
+                    </Tooltip>
+                    <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Switch
+                        size="small"
+                        checked={Boolean(settings.imageFallback1k)}
+                        disabled={(settings.imageDownloadRes || '2K') === '1K'}
+                        onChange={(checked) => patchSettings({ imageFallback1k: checked })}
+                      />
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {settings.imageFallback1k ? '失败降级存 1K' : '不兜底（原地重下）'}
+                      </Text>
+                    </div>
+                  </div>
+                  <div>
+                    <Tooltip title="同一个 Chrome 窗口内同时排队生成的任务条数（建议 1～2 更稳，提速优先多开账号窗口）">
+                      <Text type="secondary" style={{ cursor: 'help' }}>单号页内并发 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={1}
+                      max={6}
+                      value={settings.imagePerAccountConcurrency ?? 2}
+                      onChange={(v) => patchSettings({ imagePerAccountConcurrency: Math.max(1, Math.min(6, Number(v) || 2)) })}
+                      addonAfter="条"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="同窗口连续提交多条生图之间的错峰间隔秒数（实际会叠加 0～1.4s 随机抖动防风控）">
+                      <Text type="secondary" style={{ cursor: 'help' }}>连发错峰间隔 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0}
+                      max={120}
+                      value={settings.imageSubmitDelaySec ?? 20}
+                      onChange={(v) => patchSettings({ imageSubmitDelaySec: Math.max(0, Math.min(120, Number(v) || 0)) })}
+                      addonAfter="秒"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="设为 0 表示不限制，持续生图直到该号今日实际额度耗尽后自动换下一个账号">
+                      <Text type="secondary" style={{ cursor: 'help' }}>单号上限(0=用到尽) ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0}
+                      max={500}
+                      value={settings.imageMaxPerAccount ?? 0}
+                      onChange={(v) => patchSettings({ imageMaxPerAccount: Math.max(0, Math.min(500, Number(v) || 0)) })}
+                      addonAfter="条"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
+                  <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
+                  <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
+                  <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首尾帧）' }]} /></div>
+                  <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
+                  <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
+                </div>
+              )}
             </section>
             <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
               <Text strong>执行与重试</Text><Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>控制账号轮换、任务节奏和失败处理</Text>
@@ -6092,7 +6572,7 @@ export default function FlowPool() {
                           (rowGroupStatus === 'vk' ? vkGroupSections : [{ key: 'all', label: '', groups: rowGroupBuckets }]).map((section) => {
                             const visibleEntries = section.groups
                               .map((g, idx) => ({ g, idx }))
-                              .filter(({ g }) => filteredGroupBuckets.includes(g));
+                              .filter(({ g }) => filteredGroupSet.has(g));
                             if (!visibleEntries.length && !section.label) return null;
                             return (
                               <React.Fragment key={section.key}>
@@ -6184,7 +6664,7 @@ export default function FlowPool() {
                                     {visibleEntries.map(({ g, idx }) => {
                                       const isAct = rowGroupMode === 'group' && currentGroupBucket?.key === g.key;
                                       const meta = groupCellLayout.metaByKey.get(g.key);
-                                      const selectedCount = g.rows.filter((r) => selectedRowKeys.includes(r.id)).length;
+                                      const selectedCount = selectedCountByGroup.get(g.key) || 0;
                                       const isAllChecked = selectedCount === g.total && g.total > 0;
                                       const isPartialChecked = selectedCount > 0 && selectedCount < g.total;
                                       const searchHitCount = (() => {
@@ -7060,70 +7540,98 @@ export default function FlowPool() {
                   </div>
 
                   {rows.length ? (
-                    <Table
-                      size="small"
-                      rowKey="id"
-                      dataSource={filteredRows}
-                      columns={rowColumns as any}
-                      locale={{
-                        emptyText: (
-                          <div style={{ padding: '20px 12px', textAlign: 'center' }}>
-                            <div style={{ fontSize: 14, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                              📭 当前筛选条件下暂无匹配任务（共 0 条）
+                    <>
+                      {filteredRows.length > 0 ? (
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+                          <Pagination
+                            size="small"
+                            current={effectiveRowPage}
+                            pageSize={rowPageSize}
+                            total={filteredRows.length}
+                            showSizeChanger
+                            pageSizeOptions={[5, 10, 15, 20, 30, 50, 100, 200]}
+                            showTotal={(t, range) => `${selectedRowKeys.length ? `已选 ${selectedRowKeys.length} 条 · ` : ''}第 ${range[0]}-${range[1]} 条 / 共 ${t} 条`}
+                            onChange={(page, size) => {
+                              setRowPage(page);
+                              if (size && size !== rowPageSize) {
+                                setRowPageSize(size);
+                                localStorage.setItem('flowPool_rowPageSize_v2', String(size));
+                              }
+                            }}
+                          />
+                        </div>
+                      ) : null}
+                      <Table
+                        size="small"
+                        rowKey="id"
+                        dataSource={pagedFilteredRows}
+                        columns={rowColumns as any}
+                        locale={{
+                          emptyText: (
+                            <div style={{ padding: '20px 12px', textAlign: 'center' }}>
+                              <div style={{ fontSize: 14, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                                📭 当前筛选条件下暂无匹配任务（共 0 条）
+                              </div>
+                              <div style={{ fontSize: 12.5, color: '#64748b', marginBottom: 10 }}>
+                                {rowGroupMode === 'group' && currentGroupBucket
+                                  ? `当前查看分组「${currentGroupBucket.key}」（本组共 ${currentGroupBucket.total} 条任务），但在当前状态筛选下为 0 条；全部 ${rows.length} 条任务均完好未丢失！`
+                                  : `当前任务表共有 ${rows.length} 条任务，均完好保存在其他状态分类中，没有丢失！`}
+                              </div>
+                              <Space wrap>
+                                {rowFilter !== 'all' ? (
+                                  <Button
+                                    type="primary"
+                                    onClick={() => {
+                                      setRowFilter('all');
+                                      setShowSelectedOnly(false);
+                                      setRowPage(1);
+                                    }}
+                                  >
+                                    ↩ 显示{rowGroupMode === 'group' && currentGroupBucket ? `本组全部任务 (${currentGroupBucket.total})` : `全部任务 (${rows.length})`}
+                                  </Button>
+                                ) : null}
+                                {rowGroupMode === 'group' ? (
+                                  <Button
+                                    onClick={() => {
+                                      setRowGroupMode('flat');
+                                      localStorage.setItem('flowPool_rowGroupMode', 'flat');
+                                      setRowFilter('all');
+                                      setShowSelectedOnly(false);
+                                      setRowPage(1);
+                                    }}
+                                  >
+                                    📂 切回「全部任务 ({rows.length})」
+                                  </Button>
+                                ) : null}
+                              </Space>
                             </div>
-                            <div style={{ fontSize: 12.5, color: '#64748b', marginBottom: 10 }}>
-                              {rowGroupMode === 'group' && currentGroupBucket
-                                ? `当前查看分组「${currentGroupBucket.key}」（本组共 ${currentGroupBucket.total} 条任务），但在当前状态筛选下为 0 条；全部 ${rows.length} 条任务均完好未丢失！`
-                                : `当前任务表共有 ${rows.length} 条任务，均完好保存在其他状态分类中，没有丢失！`}
-                            </div>
-                            <Space wrap>
-                              {rowFilter !== 'all' ? (
-                                <Button
-                                  type="primary"
-                                  onClick={() => {
-                                    setRowFilter('all');
-                                    setShowSelectedOnly(false);
-                                    setRowPage(1);
-                                  }}
-                                >
-                                  ↩ 显示{rowGroupMode === 'group' && currentGroupBucket ? `本组全部任务 (${currentGroupBucket.total})` : `全部任务 (${rows.length})`}
-                                </Button>
-                              ) : null}
-                              {rowGroupMode === 'group' ? (
-                                <Button
-                                  onClick={() => {
-                                    setRowGroupMode('flat');
-                                    localStorage.setItem('flowPool_rowGroupMode', 'flat');
-                                    setRowFilter('all');
-                                    setShowSelectedOnly(false);
-                                    setRowPage(1);
-                                  }}
-                                >
-                                  📂 切回「全部任务 ({rows.length})」
-                                </Button>
-                              ) : null}
-                            </Space>
-                          </div>
-                        ),
-                      }}
-                      pagination={{
-                        position: ['topRight', 'bottomRight'],
-                        current: rowPage,
-                        pageSize: rowPageSize,
-                        showSizeChanger: true,
-                        pageSizeOptions: [5, 10, 15, 20, 30, 50, 100, 200],
-                        showTotal: (t, range) => `${selectedRowKeys.length ? `已选 ${selectedRowKeys.length} 条 · ` : ''}第 ${range[0]}-${range[1]} 条 / 共 ${t} 条`,
-                        onChange: (page, size) => {
-                          setRowPage(page);
-                          if (size && size !== rowPageSize) {
-                            setRowPageSize(size);
-                            localStorage.setItem('flowPool_rowPageSize_v2', String(size));
-                          }
-                        },
-                      }}
-                      rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys, preserveSelectedRowKeys: true }}
-                      scroll={{ x: 2220 }}
-                    />
+                          ),
+                        }}
+                        pagination={false}
+                        rowSelection={taskTableRowSelection}
+                        scroll={{ x: 2220 }}
+                      />
+                      {filteredRows.length > 0 ? (
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
+                          <Pagination
+                            size="small"
+                            current={effectiveRowPage}
+                            pageSize={rowPageSize}
+                            total={filteredRows.length}
+                            showSizeChanger
+                            pageSizeOptions={[5, 10, 15, 20, 30, 50, 100, 200]}
+                            showTotal={(t, range) => `${selectedRowKeys.length ? `已选 ${selectedRowKeys.length} 条 · ` : ''}第 ${range[0]}-${range[1]} 条 / 共 ${t} 条`}
+                            onChange={(page, size) => {
+                              setRowPage(page);
+                              if (size && size !== rowPageSize) {
+                                setRowPageSize(size);
+                                localStorage.setItem('flowPool_rowPageSize_v2', String(size));
+                              }
+                            }}
+                          />
+                        </div>
+                      ) : null}
+                    </>
                   ) : <Empty description="还没有任务：在 AI 创作工具包复制「图＋词交付表格」，回到这里点「📋 粘贴表格」按钮" />}
                 </>
               ) : null,
@@ -7312,18 +7820,30 @@ export default function FlowPool() {
                       />
                       <Select
                         size="small"
-                        style={{ width: 215 }}
+                        style={{ width: 225 }}
                         value={outputFilter}
                         onChange={(v) => { setOutputFilter(v); setAccountPage(1); }}
-                        options={[
-                          { value: 'all', label: `🎬 全部产出状态 (${groupFilteredAccounts.length})` },
-                          { value: 'usable_now', label: `✅ 当前可继续使用 (${filterCounts.usable_now})` },
-                          { value: 'today_0', label: `🌱 今日 0 产 (${filterCounts.today_0})` },
-                          { value: 'today_partial', label: `⏳ 今日已产未满 (${filterCounts.today_partial})` },
-                          { value: 'today_full', label: `🏁 今日已满上限 (${filterCounts.today_full})` },
-                          { value: 'total_0', label: `🆕 累计 0 产 (${filterCounts.total_0})` },
-                          { value: 'total_gt_0', label: `🎬 累计有产出 (${filterCounts.total_gt_0})` },
-                        ]}
+                        options={
+                          isImageMode
+                            ? [
+                                { value: 'all', label: `🖼 全部生图状态 (${groupFilteredAccounts.length})` },
+                                { value: 'usable_now', label: `🟢 还可继续生图 (${filterCounts.usable_now})` },
+                                { value: 'today_0', label: `🌱 今日未生图 (${filterCounts.today_0})` },
+                                { value: 'today_partial', label: `🎨 今日已生·还可继续 (${filterCounts.today_partial})` },
+                                { value: 'today_full', label: `🪫 今日生图额度已满 (${filterCounts.today_full})` },
+                                { value: 'total_0', label: `🆕 累计未生过图 (${filterCounts.total_0})` },
+                                { value: 'total_gt_0', label: `🖼 累计生过图 (${filterCounts.total_gt_0})` },
+                              ]
+                            : [
+                                { value: 'all', label: `🎬 全部产出状态 (${groupFilteredAccounts.length})` },
+                                { value: 'usable_now', label: `✅ 当前可继续使用 (${filterCounts.usable_now})` },
+                                { value: 'today_0', label: `🌱 今日 0 产 (${filterCounts.today_0})` },
+                                { value: 'today_partial', label: `⏳ 今日已产未满 (${filterCounts.today_partial})` },
+                                { value: 'today_full', label: `🏁 今日已满上限 (${filterCounts.today_full})` },
+                                { value: 'total_0', label: `🆕 累计 0 产 (${filterCounts.total_0})` },
+                                { value: 'total_gt_0', label: `🎬 累计有产出 (${filterCounts.total_gt_0})` },
+                              ]
+                        }
                       />
                       <Select
                         size="small"
@@ -7388,7 +7908,9 @@ export default function FlowPool() {
                       <Tooltip title="在原有已勾选基础上，把当前筛选出的账号也勾上">
                         <Button size="small" type="primary" ghost onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.map((a) => a.id)])}>追加全选 ({shownAccounts.length})</Button>
                       </Tooltip>
-                      <Button size="small" onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.filter((a) => !isUsedToday(a.id)).map((a) => a.id)])}>勾选今日未用</Button>
+                      <Button size="small" onClick={() => setAccountSelection([...selectedIds, ...shownAccounts.filter((a) => !isUsedToday(a.id)).map((a) => a.id)])}>
+                        {isImageMode ? '勾选今日未生图' : '勾选今日未用'}
+                      </Button>
                       <Button
                         size="small"
                         onClick={() => {
@@ -7428,6 +7950,36 @@ export default function FlowPool() {
                       <Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', shownAccounts.map((a) => a.id))}>批量清冷却</Button>
                     </Space>
                   </Space>
+                  {isImageMode ? (
+                    <div
+                      style={{
+                        marginBottom: 8,
+                        padding: '7px 12px',
+                        borderRadius: 8,
+                        background: '#f5f3ff',
+                        border: '1px solid #ddd6fe',
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 12,
+                        fontSize: 12,
+                      }}
+                    >
+                      <span style={{ fontWeight: 700, color: '#5b21b6' }}>🖼 今日生图账号看板：</span>
+                      <span>
+                        今日已生图 <b style={{ color: '#0369a1' }}>{filterCounts.today_image_used_accounts}</b> 个号（共生 <b style={{ color: '#0369a1' }}>{filterCounts.today_image_total_tasks}</b> 条）
+                      </span>
+                      <span>
+                        今日未生图 <b style={{ color: '#0f766e' }}>{filterCounts.today_0}</b> 个号
+                      </span>
+                      <span>
+                        🟢 当前还可继续生图 <b style={{ color: '#15803d' }}>{filterCounts.usable_now}</b> 个号
+                      </span>
+                      <span>
+                        🪫 今日额度已满（冷却中） <b style={{ color: '#c2410c' }}>{filterCounts.today_full}</b> 个号
+                      </span>
+                    </div>
+                  ) : null}
                   <Table
                     size="small"
                     rowKey="id"

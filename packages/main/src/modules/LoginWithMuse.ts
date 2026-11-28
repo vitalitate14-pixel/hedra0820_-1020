@@ -23,7 +23,10 @@ import { performGoogleAccountLogin } from './LoginWithGmail';
 import {
   ensureOutlookReadyAndSnapshot,
   isOutlookEmail,
+  isOutlookMailboxReadyInPage,
   pollLatestMetaOtpFromOutlook,
+  snapshotOutlookBaselineInPage,
+  tryClickOutlookPostLoginPrompt,
   type OutlookOtpBaseline,
 } from './OutlookMailHelper';
 import { dismissGoogleOptionalPrompt, watchChromeContinuePrompt, watchGoogleOptionalPrompts } from './GoogleOptionalPrompts';
@@ -55,6 +58,8 @@ import { recordMuseCloudLinkStatus } from './MuseCloudLinkStore';
 const execFileAsync = promisify(execFile);
 
 const MUSE_HOME_URL = 'https://muse.ai/';
+const MUSE_PLATFORM_SIGNUP_URL = 'https://platform.muse.ai/?return_to=%2F&aymh_complete=1';
+const MUSE_ACTIVATION_SETUP_URL = 'https://muse.ai/?activation_view=setup';
 const GMAIL_INBOX_URL = 'https://mail.google.com/mail/u/0/#inbox';
 const GMAIL_META_SEARCH_QUERY = 'in:anywhere (from:meta OR from:facebookmail OR from:muse) newer_than:1d';
 const GMAIL_META_SEARCH_URL = `https://mail.google.com/mail/u/0/#search/${encodeURIComponent(GMAIL_META_SEARCH_QUERY)}`;
@@ -85,6 +90,9 @@ export interface MuseRunOptions {
   forceReCollect?: boolean;
   autoCloseAfterCollect?: boolean;
   autoCloseAfterPrivacy?: boolean;
+  autoCloseAfterReset?: boolean;
+  resetAgentName?: string;
+  resetBrowserEngine?: 'chrome' | 'firefox';
 }
 
 function randomInt(min: number, max: number): number {
@@ -169,6 +177,30 @@ async function pickOrCreateMusePage(context: BrowserContext, backgroundBrowser?:
   // 后台模式：普通 newPage 会把 Chrome 拉到前台，改用“新窗口 + 后台”方式建页
   if (backgroundBrowser) return await createBackgroundPage(backgroundBrowser, context);
   return await context.newPage();
+}
+
+/** 复用同窗口内已打开的邮箱标签页（Outlook/Microsoft 或 Gmail），避免重试时堆出多个重复标签页 */
+async function pickOrCreateMailPage(
+  context: BrowserContext,
+  browser: Browser,
+  musePage: Page,
+  useOutlook: boolean,
+): Promise<Page> {
+  const pages = context.pages().filter((p) => !p.isClosed() && p !== musePage);
+  const existingMailTab = pages.find((p) => {
+    const u = p.url();
+    if (useOutlook) {
+      return /^https?:\/\/(outlook\.(live|office|office365)\.com|outlook\.cloud\.microsoft|login\.(live|microsoftonline)\.com|(www\.)?microsoft\.com\/[^?#]*\/outlook)/i.test(
+        u,
+      );
+    }
+    return /^https?:\/\/(mail\.google\.com|accounts\.google\.com)/i.test(u);
+  });
+  if (existingMailTab) return existingMailTab;
+
+  return (await isBackgroundLoginEnabled())
+    ? await createBackgroundPage(browser, context)
+    : await context.newPage();
 }
 
 const MUSE_DEVICE_APP_ORIGINS = [
@@ -596,8 +628,8 @@ export async function attachOrLaunchMuseBrowserSession(
 async function isMuseChatReadyOnPage(page: Page): Promise<boolean> {
   if (page.isClosed()) return false;
   const url = page.url();
-  if (!/^https?:\/\/([a-z0-9-]+\.)*muse\.ai(\/|$)/i.test(url)) return false;
-  if (/\/access\/disclosure/i.test(url)) return false;
+  if (!/^https?:\/\/(www\.)?muse\.ai(\/|$)/i.test(url)) return false;
+  if (/\/access(\/|$|\?)/i.test(url)) return false;
 
   return await page
     .locator(
@@ -628,14 +660,47 @@ async function findReadyMuseChatPage(browser: Browser, preferredPage: Page): Pro
   return null;
 }
 
-type MuseSignupStage = 'chat' | 'disclosure' | 'birthday' | 'otp' | 'email' | 'unknown';
+class MuseRegistrationFailedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MuseRegistrationFailedError';
+  }
+}
+
+type MuseSignupStage =
+  | 'chat'
+  | 'checkpoint'
+  | 'age_verify'
+  | 'disclosure'
+  | 'birthday'
+  | 'otp'
+  | 'email'
+  | 'saved_login'
+  | 'platform_home'
+  | 'muse_landing'
+  | 'unknown';
 
 async function detectMuseSignupStage(page: Page): Promise<MuseSignupStage> {
   if (page.isClosed()) return 'unknown';
   if (await isMuseChatReadyOnPage(page)) return 'chat';
 
   const url = page.url();
-  if (/\/access\/disclosure|\/access\//i.test(url)) return 'disclosure';
+  if (/^https?:\/\/auth\.meta\.com\/checkpoints\//i.test(url)) return 'checkpoint';
+
+  // 年龄验证页（上传身份证件 / 使用信用卡 / 添加 Instagram 或 Facebook 个人主页）视为注册失败，绝不误判成 disclosure 去点 FB 按钮
+  const isAgeVerify =
+    /age[_-]?verif|verify[_-]?age/i.test(url) ||
+    (await page
+      .evaluate(() => {
+        const txt = (document.body?.innerText || '').replace(/\s+/g, ' ');
+        return /验证年龄|驗證年齡|verify your age|confirm your age|上传身份证件照片|上傳身分證件相片|上传身份证件|使用信用卡.*验证|绑定\s*Instagram\s*主页|添加\s*Facebook\s*个人主页|新增\s*Facebook\s*個人檔案/i.test(
+          txt,
+        );
+      })
+      .catch(() => false));
+  if (isAgeVerify) return 'age_verify';
+
+  if (/\/access\/disclosure(\/|$|\?)/i.test(url)) return 'disclosure';
 
   const hasDisclosureBtn = await page
     .locator('button[data-pel-click="access_disclosure_continue_click"], a[href*="legal/ai-terms"]')
@@ -653,7 +718,7 @@ async function detectMuseSignupStage(page: Page): Promise<MuseSignupStage> {
 
   const hasBirthday = await page
     .locator(
-      'fieldset[data-pel-impression="login_birthday_impression"], button[data-pel-click="login_birthday_continue_click"]',
+      'fieldset[data-pel-impression="login_birthday_impression"], button[data-pel-click="login_birthday_continue_click"], input[name="firstName"], input[name="lastName"], input[autocomplete="given-name"], input[autocomplete="family-name"]',
     )
     .first()
     .isVisible()
@@ -681,14 +746,82 @@ async function detectMuseSignupStage(page: Page): Promise<MuseSignupStage> {
 
   const hasEmailInput = await page
     .locator(
-      'form input[inputmode="email"], input[data-slot="input"][autocomplete*="username"], button[data-pel-click="login_contact_continue_click"]',
+      'form input[inputmode="email"], input[data-slot="input"][autocomplete*="username"], form input[autocomplete*="username"], form input[autocomplete*="email"], form input[type="email"], form input[name="email"], button[data-pel-click="login_contact_continue_click"]',
     )
     .first()
     .isVisible()
     .catch(() => false);
   if (hasEmailInput) return 'email';
 
-  return 'unknown';
+  // 兼容 platform.muse.ai / muse.ai 通用邮箱输入框、一键登录卡片（saved_login）、platform 首页与 muse 落地页
+  const extraStage = await page
+    .evaluate(() => {
+      const isVis = (el: Element | null): el is HTMLElement => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const bodyText = (document.body?.innerText || '').trim();
+      const visTextInputs = Array.from(
+        document.querySelectorAll('form input[type="text"]:not([autocomplete="one-time-code"])'),
+      ).filter(isVis);
+      if (visTextInputs.length >= 2 || /完成账户创建|请输入生日|enter your birthday|complete account creation/i.test(bodyText)) {
+        return 'birthday' as const;
+      }
+      const isAuthContext =
+        /login|signin|auth/i.test(location.pathname) ||
+        /登录|登入|注册|註冊|邮箱|郵箱|手机|手機|log\s*in|sign\s*in|continue\s*with/i.test(bodyText);
+      if (isAuthContext && visTextInputs.length === 1) {
+        return 'email' as const;
+      }
+      const hasSavedTrigger = isVis(
+        document.querySelector('[data-pel-click*="aymh"], [data-pel-click*="one_tap"], [data-pel-click*="saved_login"]'),
+      );
+      const savedBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
+        if (!isVis(b)) return false;
+        const txt = ((b as HTMLElement).innerText || '').trim();
+        if (!txt || /其他|another|switch/i.test(txt)) return false;
+        return /^(登录|登入|继续|繼續|log\s*in|sign\s*in|continue)(\s+as\b.*)?$/i.test(txt);
+      });
+      if (
+        hasSavedTrigger ||
+        (savedBtns.length > 0 &&
+          (/[a-zA-Z0-9]\*{1,}[^@\s]*@[^.\s]+\.[a-zA-Z]{2,}/.test(bodyText) ||
+            /登录\s*Muse|登入\s*Muse|Log\s*in\s*to\s*Muse|Log\s*into\s*Muse|Continue\s*as/i.test(bodyText)))
+      ) {
+        return 'saved_login' as const;
+      }
+      if (
+        location.hostname === 'platform.muse.ai' &&
+        !/\/(login|auth|checkpoint|signup|register)/i.test(location.pathname) &&
+        document.readyState === 'complete' &&
+        !document.querySelector('[aria-busy="true"]') &&
+        !Array.from(document.querySelectorAll('input')).some(isVis)
+      ) {
+        if (
+          (bodyText.length > 10 && !/^(loading|正在加载|載入中)\.{0,3}$/i.test(bodyText)) ||
+          document.querySelectorAll('a, button').length >= 3
+        ) {
+          return 'platform_home' as const;
+        }
+      }
+      if (location.hostname === 'muse.ai' || location.hostname === 'www.muse.ai') {
+        const landingCta = Array.from(document.querySelectorAll('a, button, [role="button"]')).some(
+          (el) =>
+            isVis(el) &&
+            /^(登录|登入|开始使用|開始使用|log\s*in|sign\s*in|get\s*started|try\s*muse)$/i.test(
+              ((el as HTMLElement).innerText || '').trim(),
+            ),
+        );
+        if (landingCta) return 'muse_landing' as const;
+      }
+      return 'unknown' as const;
+    })
+    .catch(() => 'unknown' as const);
+
+  return extraStage;
 }
 
 interface HoldControl {
@@ -953,11 +1086,55 @@ async function pollLatestMetaOtpFromGmail(
 
     await sleepAbortable(2.2);
 
-    // 点击最新一封可见的邮件行
+    // 点击最新一封“今天”的可见邮件行（排除昨天或更早的邮件）
     const clickedRow = await gmailPage
       .evaluate(() => {
+        const now = new Date();
+        const curY = now.getFullYear();
+        const curM = now.getMonth() + 1;
+        const curD = now.getDate();
+        const todayEpochDay = Math.floor(Date.UTC(curY, curM - 1, curD) / 86400000);
+        const monthMap: Record<string, number> = {
+          jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+          jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+        };
+        const parseDateDiff = (s: string): number | null => {
+          const str = String(s || '').trim();
+          if (!str) return null;
+          let y = curY; let m = 0; let d = 0;
+          const ymd = str.match(/(\d{4})[\/\-年](\d{1,2})[\/\-月](\d{1,2})/);
+          if (ymd) { y = Number(ymd[1]); m = Number(ymd[2]); d = Number(ymd[3]); }
+          else {
+            const en1 = str.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?/i);
+            const en2 = str.match(/\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:,?\s*(\d{4}))?/i);
+            if (en1) { m = monthMap[en1[1].toLowerCase().slice(0, 3)]; d = Number(en1[2]); y = en1[3] ? Number(en1[3]) : curY; }
+            else if (en2) { d = Number(en2[1]); m = monthMap[en2[2].toLowerCase().slice(0, 3)]; y = en2[3] ? Number(en2[3]) : curY; }
+            else return null;
+          }
+          if (!m || !d || m > 12 || d > 31) return null;
+          return Math.abs(todayEpochDay - Math.floor(Date.UTC(y, m - 1, d) / 86400000));
+        };
+        const isPureTime = (t: string): boolean => {
+          const s = String(t || '').trim();
+          if (!s || /月|日|年|\/|-|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec/i.test(s)) return false;
+          return /^(?:(?:上午|下午|凌晨|中午|晚上|AM|PM)\s*)?\d{1,2}:\d{2}(?:\s*(?:AM|PM))?$/i.test(s);
+        };
+        const isGmailRowToday = (row: HTMLElement): boolean => {
+          const dateSpan = row.querySelector('td.xW span[title], td.xW span, span[title*=":"]') as HTMLElement | null;
+          const shortTxt = (dateSpan?.innerText || '').trim();
+          const titleTxt = dateSpan?.getAttribute('title') || '';
+          const pure = isPureTime(shortTxt);
+          const diff = parseDateDiff(titleTxt);
+          if (diff !== null) {
+            if (diff === 0) return true;
+            if (diff === 1 && pure) return true;
+            return false;
+          }
+          return pure;
+        };
+
         const rows = Array.from(document.querySelectorAll('div[role="main"] tr.zA')).filter(
-          (el) => (el as HTMLElement).offsetParent !== null,
+          (el) => (el as HTMLElement).offsetParent !== null && isGmailRowToday(el as HTMLElement),
         ) as HTMLElement[];
         if (rows.length === 0) return false;
         rows[0].click();
@@ -1194,7 +1371,9 @@ async function submitMuseEmailStep(page: Page, email: string): Promise<void> {
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const emailInput = page
-      .locator('form input[inputmode="email"], input[data-slot="input"][autocomplete*="username"], form input[type="email"]')
+      .locator(
+        'form input[inputmode="email"]:visible, input[data-slot="input"][autocomplete*="username"]:visible, form input[autocomplete*="username"]:visible, form input[autocomplete*="email"]:visible, form input[type="email"]:visible, form input[name="email"]:visible, form input[type="text"]:not([autocomplete="one-time-code"]):visible',
+      )
       .first();
     await emailInput.waitFor({ state: 'visible', timeout: 20_000 });
     await emailInput.click();
@@ -1207,12 +1386,19 @@ async function submitMuseEmailStep(page: Page, email: string): Promise<void> {
     await continueBtn.waitFor({ state: 'visible', timeout: 10_000 });
     await continueBtn.click();
 
-    // 等待跳转到验证码界面、生日界面或主界面
+    // 等待跳转到验证码界面、生日界面、platform 首页或主界面
     const stepDeadline = Date.now() + 20_000;
     let csrfExpired = false;
     while (Date.now() < stepDeadline) {
       const stage = await detectMuseSignupStage(page);
-      if (stage === 'otp' || stage === 'birthday' || stage === 'disclosure' || stage === 'chat') {
+      if (
+        stage === 'otp' ||
+        stage === 'birthday' ||
+        stage === 'platform_home' ||
+        stage === 'disclosure' ||
+        stage === 'chat' ||
+        stage === 'age_verify'
+      ) {
         return;
       }
 
@@ -1301,8 +1487,20 @@ async function fillSixCharPinInput(
   }
 }
 
+const MUSE_FIRST_NAMES = [
+  'Alex', 'Emma', 'Liam', 'Olivia', 'Noah', 'Sophia', 'Lucas', 'Mia',
+  'Ethan', 'Ava', 'Mason', 'Chloe', 'Logan', 'Grace', 'James', 'Lily',
+  'Daniel', 'Hannah', 'Henry', 'Zoe', 'Jack', 'Ella', 'Owen', 'Aria',
+] as const;
+
+const MUSE_LAST_NAMES = [
+  'Smith', 'Johnson', 'Brown', 'Taylor', 'Miller', 'Wilson', 'Moore', 'Clark',
+  'Lewis', 'Walker', 'Hall', 'Young', 'King', 'Wright', 'Scott', 'Green',
+  'Baker', 'Adams', 'Nelson', 'Carter', 'Mitchell', 'Parker', 'Evans', 'Collins',
+] as const;
+
 /**
- * 选择出生日期（严格 > 22 岁 且 < 50 岁，兼容所有语言及年月日任意排列顺序）
+ * 完成账户创建页：自动填写「名 / 姓」（若有）以及出生日期（严格 > 22 岁 且 < 50 岁，兼容所有语言及年月日任意排列顺序）
  */
 async function completeMuseBirthdayStep(page: Page): Promise<void> {
   const currentYear = new Date().getFullYear();
@@ -1310,17 +1508,70 @@ async function completeMuseBirthdayStep(page: Page): Promise<void> {
   const targetMonthIndex = randomInt(0, 11); // 0..11 对应 1..12 月
   const targetDay = randomInt(1, 28); // 1..28 对所有月份（含平年 2 月）均合法
 
+  // 1) 若页面包含「名 / 姓」输入框，先填入随机英文姓名（否则底部「确认」按钮保持禁用）
+  const randFirst = MUSE_FIRST_NAMES[randomInt(0, MUSE_FIRST_NAMES.length - 1)];
+  const randLast = MUSE_LAST_NAMES[randomInt(0, MUSE_LAST_NAMES.length - 1)];
+  let filledAnyName = false;
+
+  const firstNameLoc = page
+    .locator('form input[name="firstName"]:visible, form input[autocomplete="given-name"]:visible')
+    .first();
+  const lastNameLoc = page
+    .locator('form input[name="lastName"]:visible, form input[autocomplete="family-name"]:visible')
+    .first();
+
+  if (
+    (await firstNameLoc.isVisible().catch(() => false)) &&
+    (await lastNameLoc.isVisible().catch(() => false))
+  ) {
+    if (!(await firstNameLoc.inputValue().catch(() => '')).trim()) {
+      await firstNameLoc.fill(randFirst);
+      await sleep(0.15);
+    }
+    if (!(await lastNameLoc.inputValue().catch(() => '')).trim()) {
+      await lastNameLoc.fill(randLast);
+      await sleep(0.15);
+    }
+    filledAnyName = true;
+  } else {
+    // 兜底：按 form 内可见的普通文本输入框（排除邮箱/验证码/隐藏/勾选框）依次填名、姓
+    const genericNameInputs = page.locator(
+      'form input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([autocomplete="one-time-code"]):not([inputmode="email"]):visible',
+    );
+    const nameCount = await genericNameInputs.count().catch(() => 0);
+    if (nameCount >= 2) {
+      if (!(await genericNameInputs.nth(0).inputValue().catch(() => '')).trim()) {
+        await genericNameInputs.nth(0).fill(randFirst);
+        await sleep(0.15);
+      }
+      if (!(await genericNameInputs.nth(1).inputValue().catch(() => '')).trim()) {
+        await genericNameInputs.nth(1).fill(randLast);
+        await sleep(0.15);
+      }
+      filledAnyName = true;
+    } else if (nameCount === 1) {
+      if (!(await genericNameInputs.nth(0).inputValue().catch(() => '')).trim()) {
+        await genericNameInputs.nth(0).fill(`${randFirst} ${randLast}`);
+        await sleep(0.15);
+      }
+      filledAnyName = true;
+    }
+  }
+
+  // 2) 若存在生日下拉框（年 / 月 / 日），依次选择
   const triggers = page.locator(
     'fieldset[data-pel-impression="login_birthday_impression"] button[role="combobox"], form button[role="combobox"]',
   );
-  await triggers.first().waitFor({ state: 'visible', timeout: 15_000 });
+  if (!filledAnyName) {
+    await triggers.first().waitFor({ state: 'visible', timeout: 15_000 });
+  }
 
   const triggerCount = await triggers.count();
-  if (triggerCount < 3) {
+  if (triggerCount < 3 && !filledAnyName) {
     throw new Error(`生日下拉框数量异常 (${triggerCount})，请手动选择出生日期`);
   }
 
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < Math.min(3, triggerCount); i++) {
     // 确保上一个下拉弹层已关闭
     const lingeringListbox = page.locator('[role="listbox"]').first();
     if (await lingeringListbox.isVisible().catch(() => false)) {
@@ -1409,6 +1660,14 @@ async function completeMuseBirthdayStep(page: Page): Promise<void> {
     .locator('button[data-pel-click="login_birthday_continue_click"], form button[type="submit"]')
     .first();
   await confirmBtn.waitFor({ state: 'visible', timeout: 8_000 });
+  // 等待确认按钮解除禁用后再点击（姓名+生日填完及条款加载完成后才会变为可点击）
+  const enableDeadline = Date.now() + 8_000;
+  while (Date.now() < enableDeadline) {
+    const disabled = await confirmBtn.isDisabled().catch(() => false);
+    const ariaDisabled = (await confirmBtn.getAttribute('aria-disabled').catch(() => '')) === 'true';
+    if (!disabled && !ariaDisabled) break;
+    await sleep(0.25);
+  }
   await confirmBtn.click();
 }
 
@@ -1445,7 +1704,12 @@ async function clickMuseDisclosureStartButton(page: Page): Promise<boolean> {
           return false;
         }
         const aria = (el.getAttribute('aria-label') || '').trim();
+        const label = `${aria} ${(el.innerText || '').trim()}`;
         if (/^(设置|設定|settings|关闭|關閉|close|返回|back)$/i.test(aria)) return false;
+        // 严禁误点年龄验证或社交绑定类按钮（Facebook / Instagram / 身份证 / 信用卡 / 等候名单）
+        if (/facebook|instagram|身份证|身分證|信用卡|credit\s*card|upload.*id|上传|上傳|等候名单|waitlist/i.test(label)) {
+          return false;
+        }
         return true;
       });
 
@@ -1504,11 +1768,25 @@ async function clickMuseDisclosureStartButton(page: Page): Promise<boolean> {
 }
 
 /**
- * 完整执行生日页 -> 须知页(/access/disclosure) -> 聊天主界面的收尾状态机
+ * 完整执行两段式注册收尾状态机（与临时邮箱一致）：
+ * platform.muse.ai 填姓名+生日 -> platform_home -> 跳转 muse.ai/?activation_view=setup -> 一键登录/二次码/须知页(/access/disclosure) -> 聊天主界面
  */
-async function finishMusePostOtpSteps(page: Page, browser: Browser): Promise<void> {
-  const deadline = Date.now() + 60_000;
-  let birthdaySubmitted = false;
+async function finishMusePostOtpSteps(
+  page: Page,
+  browser: Browser,
+  opts?: {
+    email?: string;
+    pollSecondOtp?: () => Promise<string>;
+  },
+): Promise<void> {
+  const deadline = Date.now() + 120_000;
+  let birthdayAttempts = 0;
+  let jumpedToActivation = /^https?:\/\/(www\.)?muse\.ai(\/|$)/i.test(page.url());
+  let platformHomeSeenSince = 0;
+  let platformUnknownSince = 0;
+  let savedLoginClicks = 0;
+  let emailResubmits = 0;
+  let secondOtpCount = 0;
   let disclosureClickedCount = 0;
 
   while (Date.now() < deadline) {
@@ -1519,10 +1797,155 @@ async function finishMusePostOtpSteps(page: Page, browser: Browser): Promise<voi
       return;
     }
 
-    if (stage === 'birthday' && !birthdaySubmitted) {
+    if (stage === 'checkpoint') {
+      throw new Error('触发 Meta 风控检查点 (auth.meta.com/checkpoints)');
+    }
+
+    if (stage === 'age_verify') {
+      throw new MuseRegistrationFailedError('Muse 注册失败：触发年龄验证（需身份证/信用卡/绑定 FB）');
+    }
+
+    if (stage === 'platform_home') {
+      if (!platformHomeSeenSince) platformHomeSeenSince = Date.now();
+    } else {
+      platformHomeSeenSince = 0;
+    }
+
+    const canJumpPlatformHome =
+      stage === 'platform_home' &&
+      ((birthdayAttempts > 0 && Date.now() - platformHomeSeenSince >= 400) ||
+        Date.now() - platformHomeSeenSince >= 2_000);
+
+    let canJumpPlatformIdle = false;
+    if (!jumpedToActivation && stage === 'unknown') {
+      if (!platformUnknownSince) platformUnknownSince = Date.now();
+      const waitMs = birthdayAttempts > 0 ? 3_000 : 4_500;
+      if (Date.now() - platformUnknownSince >= waitMs) {
+        const tabState = await page
+          .evaluate(() => ({
+            host: location.hostname || '',
+            busy: Boolean(document.querySelector('[aria-busy="true"]')),
+            hasInput: Array.from(document.querySelectorAll('input')).some((el) => el.getBoundingClientRect().width > 0),
+          }))
+          .catch(() => ({ host: '', busy: false, hasInput: false }));
+        if (tabState.host === 'muse.ai' || tabState.host === 'www.muse.ai') {
+          jumpedToActivation = true;
+        } else if (tabState.host === 'platform.muse.ai' && !tabState.busy && !tabState.hasInput) {
+          canJumpPlatformIdle = true;
+        }
+      }
+    } else {
+      platformUnknownSince = 0;
+    }
+
+    // 第 2 个链接：在 platform.muse.ai 完成建号后，跳转到 muse.ai/?activation_view=setup 激活主界面
+    if (!jumpedToActivation && (canJumpPlatformHome || canJumpPlatformIdle)) {
+      jumpedToActivation = true;
+      platformHomeSeenSince = 0;
+      platformUnknownSince = 0;
+      renderLog(`[Muse] ${opts?.email || ''} platform 注册完成，正在跳转激活页 ${MUSE_ACTIVATION_SETUP_URL}`, 'info');
+      await page.goto(MUSE_ACTIVATION_SETUP_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+      await sleep(1.5);
+      continue;
+    }
+
+    if (stage === 'birthday' && birthdayAttempts < 4) {
       await completeMuseBirthdayStep(page);
-      birthdaySubmitted = true;
+      birthdayAttempts += 1;
       await sleep(1.8);
+      continue;
+    }
+
+    if (stage === 'saved_login' && savedLoginClicks < 4) {
+      savedLoginClicks += 1;
+      await page
+        .evaluate(() => {
+          const isVis = (el: Element | null): el is HTMLElement => {
+            if (!el || (el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const byAttr = Array.from(
+            document.querySelectorAll('[data-pel-click*="aymh"], [data-pel-click*="one_tap"], [data-pel-click*="saved_login"]'),
+          ).find(isVis);
+          const byText = Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
+            if (!isVis(b)) return false;
+            const txt = ((b as HTMLElement).innerText || '').trim();
+            if (!txt || /其他|another|switch/i.test(txt)) return false;
+            return /^(登录|登入|继续|繼續|log\s*in|sign\s*in|continue)(\s+as\b.*)?$/i.test(txt);
+          });
+          const target = (byAttr || byText) as HTMLElement | undefined;
+          if (target) {
+            target.click();
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+      await sleep(2.0);
+      continue;
+    }
+
+    if (stage === 'muse_landing') {
+      await page
+        .evaluate(() => {
+          const isVis = (el: Element | null): el is HTMLElement => {
+            if (!el || (el as HTMLButtonElement).disabled) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const target = Array.from(document.querySelectorAll('a, button, [role="button"]')).find(
+            (el) =>
+              isVis(el) &&
+              /^(登录|登入|开始使用|開始使用|log\s*in|sign\s*in|get\s*started|try\s*muse)$/i.test(
+                ((el as HTMLElement).innerText || '').trim(),
+              ),
+          ) as HTMLElement | undefined;
+          if (target) {
+            target.click();
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+      await sleep(1.6);
+      continue;
+    }
+
+    if (stage === 'email' && opts?.email && emailResubmits < 3) {
+      emailResubmits += 1;
+      await submitMuseEmailStep(page, opts.email);
+      await sleep(1.5);
+      continue;
+    }
+
+    if (stage === 'otp' && opts?.pollSecondOtp && secondOtpCount < 2) {
+      secondOtpCount += 1;
+      const otp2 = await opts.pollSecondOtp();
+      await bringPageToFrontIfAllowed(page);
+      await fillSixCharPinInput(
+        page,
+        'form input[autocomplete="one-time-code"]',
+        'form [data-slot="pin-digit"]',
+        otp2,
+      );
+      await sleep(1.8);
+      if ((await detectMuseSignupStage(page)) === 'otp') {
+        const otpConfirmBtn = page
+          .locator('button[data-pel-click="login_otp_confirm_click"], form button[type="submit"]')
+          .first();
+        if (
+          (await otpConfirmBtn.isVisible().catch(() => false)) &&
+          !(await otpConfirmBtn.isDisabled().catch(() => true))
+        ) {
+          await otpConfirmBtn.click().catch(() => {});
+          await sleep(1.8);
+        }
+      }
       continue;
     }
 
@@ -1569,10 +1992,15 @@ export async function loginWithMuse(
       await baseSession.grantDeviceAppPermissions?.();
       await removeHighlightBorder(musePage).catch(() => {});
       await bringPageToFrontIfAllowed(musePage);
-      if (!/^https?:\/\/([a-z0-9-]+\.)*muse\.ai(\/|$)/i.test(musePage.url())) {
-        await musePage.goto(MUSE_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+
+      // 若当前页面尚未处于 Muse 主聊天界面，则统一使用与临时邮箱一致的第 1 个链接：
+      // https://platform.muse.ai/?return_to=%2F&aymh_complete=1（避免直接走 muse.ai 触发等候名单/年龄验证）
+      if (!(await isMuseChatReadyOnPage(musePage))) {
+        if (!/^https?:\/\/platform\.muse\.ai(\/|$)/i.test(musePage.url())) {
+          await musePage.goto(MUSE_PLATFORM_SIGNUP_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+        }
+        await sleep(2.2);
       }
-      await sleep(2.5);
 
       // 等待首屏元素出现
       const initDeadline = Date.now() + 20_000;
@@ -1598,106 +2026,307 @@ export async function loginWithMuse(
         return;
       }
 
-      if (stage === 'email' || stage === 'otp') {
-        const useOutlook = isOutlookEmail(accountInfo.email);
-        const context = baseSession.browser.contexts()[0];
-        gmailPage = (await isBackgroundLoginEnabled())
-          ? await createBackgroundPage(baseSession.browser, context)
-          : await context.newPage();
+      const useOutlook = isOutlookEmail(accountInfo.email);
+      let sharedOutlookBaseline: OutlookOtpBaseline = { baselineCodes: new Set<string>() };
+      let sharedGmailBaseline: GmailBaseline = { messageIds: new Set<string>(), codes: new Set<string>() };
 
-        // 先登录并就绪邮箱（Gmail 或 Outlook）、记录已有验证码基线，避免在填写生日阶段因耗时过长触发 Muse CSRF 会话过期
+      if (stage === 'email' || stage === 'otp') {
+        const context = baseSession.browser.contexts()[0];
+        gmailPage = await pickOrCreateMailPage(context, baseSession.browser, musePage, useOutlook);
+
+        // 严格顺序：必须先确认对应邮箱已登录进入收件箱，再提交 platform.muse.ai 注册；
+        // 若邮箱自动登录遇到验证/异常，先停在邮箱标签页等待人工登好，登好后自动接力提交 Muse 注册，绝不白跑注册。
         let gmailBaseline: any = null;
         let outlookBaseline: OutlookOtpBaseline | null = null;
-        if (useOutlook) {
-          outlookBaseline = await ensureOutlookReadyAndSnapshot(
-            gmailPage,
+        let emailAutoCompletedMuse = false;
+        const isMailTabReady = async (): Promise<boolean> => {
+          if (!gmailPage || gmailPage.isClosed()) return false;
+          if (useOutlook) {
+            return await isOutlookMailboxReadyInPage(gmailPage);
+          }
+          return /^https?:\/\/mail\.google\.com\/mail\//i.test(gmailPage.url());
+        };
+
+        try {
+          if (useOutlook) {
+            outlookBaseline = await ensureOutlookReadyAndSnapshot(
+              gmailPage,
+              baseSession.browser,
+              accountInfo,
+              (msg) => renderLog(`[Muse/Outlook] ${accountInfo.email}: ${msg}`, 'info'),
+            );
+          } else {
+            gmailBaseline = await ensureGmailReadyAndSnapshot(
+              gmailPage,
+              baseSession.browser,
+              accountInfo,
+              callbacks,
+            );
+          }
+        } catch (emailErr) {
+          if (
+            closedManually ||
+            detached ||
+            emailErr instanceof BrowserDisconnectedError ||
+            !isBrowserConnected(baseSession.browser)
+          ) {
+            throw emailErr;
+          }
+          const emailReason = emailErr instanceof Error ? emailErr.message : String(emailErr);
+          const mailHoldRes = await holdForManualCompletion(
+            gmailPage && !gmailPage.isClosed() ? gmailPage : musePage,
             baseSession.browser,
-            accountInfo,
-          );
-        } else {
-          gmailBaseline = await ensureGmailReadyAndSnapshot(
-            gmailPage,
-            baseSession.browser,
-            accountInfo,
+            accountInfo.email,
+            `请先登录邮箱再继续注册 Muse（${emailReason}）`,
+            control,
             callbacks,
+            async () => {
+              const readyChatPage = await findReadyMuseChatPage(baseSession.browser, musePage);
+              if (readyChatPage) {
+                return { completed: true, logMessage: 'muse_chat_ready' };
+              }
+              const curStage = await detectMuseSignupStage(musePage);
+              if (curStage === 'birthday' || curStage === 'disclosure') {
+                return { completed: true, logMessage: 'muse_post_otp' };
+              }
+              if (useOutlook && gmailPage && !gmailPage.isClosed()) {
+                // 人工过完验证后，顺手自动点掉微软后续的「保持登录状态?（是）」「服务协议更新（下一步）」「通行密钥（取消）」
+                await tryClickOutlookPostLoginPrompt(gmailPage).catch(() => '');
+              }
+              if (await isMailTabReady()) {
+                return { completed: true, logMessage: 'email_ready' };
+              }
+              return { completed: false };
+            },
           );
-        }
-
-        await bringPageToFrontIfAllowed(musePage);
-        const refreshedStage = await detectMuseSignupStage(musePage);
-        if (refreshedStage === 'email') {
-          // 刷新一次确保拿到全新的 CSRF Token，再立即提交邮箱
-          await musePage.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-          await sleep(1.5);
-          await submitMuseEmailStep(musePage, accountInfo.email);
-        }
-
-        const afterEmailStage = await detectMuseSignupStage(musePage);
-        if (afterEmailStage === 'otp') {
-          const otpCode = useOutlook
-            ? await pollLatestMetaOtpFromOutlook(
+          if (!mailHoldRes.completed || closedManually || detached) {
+            return;
+          }
+          if (mailHoldRes.logMessage === 'muse_chat_ready') {
+            detached = true;
+            await callbacks?.onSuccess?.('Muse 注册完成（人工协助）');
+            if (!shouldAutoClose) {
+              await baseSession.detachSession();
+            }
+            return;
+          }
+          if (mailHoldRes.logMessage === 'muse_post_otp') {
+            emailAutoCompletedMuse = true;
+          } else {
+            // 邮箱已人工登录成功，补充基线快照后自动继续注册 Muse
+            await sleep(1.5);
+            if (useOutlook) {
+              outlookBaseline = await snapshotOutlookBaselineInPage(gmailPage);
+            } else {
+              gmailBaseline = await ensureGmailReadyAndSnapshot(
                 gmailPage,
-                musePage,
                 baseSession.browser,
-                outlookBaseline || { baselineCodes: new Set<string>() },
-                95,
-              )
-            : await pollLatestMetaOtpFromGmail(
-                gmailPage,
-                musePage,
-                baseSession.browser,
-                gmailBaseline,
-                95,
+                accountInfo,
+                callbacks,
               );
-
-          // 拿到验证码后立即关闭临时 Gmail 标签页，切回 Muse 填写验证码
-          await gmailPage.close().catch(() => {});
-          gmailPage = null;
-
-          await bringPageToFrontIfAllowed(musePage);
-          await fillSixCharPinInput(
-            musePage,
-            'form input[autocomplete="one-time-code"]',
-            'form [data-slot="pin-digit"]',
-            otpCode,
-          );
-
-          // 第 6 位输入后通常自动提交；若 1.8 秒后仍在验证码页且确认按钮可点，则主动点击确认
-          await sleep(1.8);
-          if ((await detectMuseSignupStage(musePage)) === 'otp') {
-            const otpConfirmBtn = musePage
-              .locator('button[data-pel-click="login_otp_confirm_click"], form button[type="submit"]')
-              .first();
-            if (
-              (await otpConfirmBtn.isVisible().catch(() => false)) &&
-              !(await otpConfirmBtn.isDisabled().catch(() => true))
-            ) {
-              await otpConfirmBtn.click().catch(() => {});
-              await sleep(1.5);
             }
           }
-
-          // 检查验证码是否报错无效
-          const invalidOtp = await musePage
-            .locator('form input[autocomplete="one-time-code"][aria-invalid="true"]')
-            .first()
-            .isVisible()
-            .catch(() => false);
-          if (invalidOtp) {
-            throw new Error('验证码校验未通过，请手动核对最新邮件中的验证码');
-          }
-        } else if (gmailPage && !gmailPage.isClosed()) {
-          await gmailPage.close().catch(() => {});
-          gmailPage = null;
         }
+
+        if (!emailAutoCompletedMuse) {
+          // 再次确认邮箱确实处于已登录收件箱状态，否则绝不触发 Muse 注册发码
+          if (!(await isMailTabReady())) {
+            throw new Error(
+              useOutlook
+                ? `Outlook 邮箱尚未登录成功，已中止 Muse 注册：${accountInfo.email}`
+                : `Gmail 邮箱尚未登录成功，已中止 Muse 注册：${accountInfo.email}`,
+            );
+          }
+
+          await bringPageToFrontIfAllowed(musePage);
+          const refreshedStage = await detectMuseSignupStage(musePage);
+          if (refreshedStage === 'email') {
+            // 刷新一次 platform.muse.ai 确保拿到全新的 CSRF Token，再立即提交邮箱
+            await musePage.goto(MUSE_PLATFORM_SIGNUP_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+            await sleep(1.5);
+            await submitMuseEmailStep(musePage, accountInfo.email);
+          }
+
+          if (outlookBaseline) {
+            outlookBaseline.baselineCodes.forEach((c) => sharedOutlookBaseline.baselineCodes.add(c));
+          }
+          if (gmailBaseline) {
+            gmailBaseline.messageIds?.forEach((id: string) => sharedGmailBaseline.messageIds.add(id));
+            gmailBaseline.codes?.forEach((c: string) => sharedGmailBaseline.codes.add(c));
+          }
+
+          const afterEmailStage = await detectMuseSignupStage(musePage);
+          if (afterEmailStage === 'otp') {
+            // 刚触发发码时先稍等 2.5 秒让新邮件到达邮箱，避免抢读到旧邮件里的过期码
+            if (refreshedStage === 'email') {
+              await sleep(2.5);
+            }
+
+            const triedOutlookBaseline = sharedOutlookBaseline;
+            const triedGmailBaseline = sharedGmailBaseline;
+
+            const maxOtpAttempts = 3;
+            let otpAccepted = false;
+            for (let attempt = 1; attempt <= maxOtpAttempts; attempt++) {
+              const otpCode = useOutlook
+                ? await pollLatestMetaOtpFromOutlook(
+                    gmailPage,
+                    musePage,
+                    baseSession.browser,
+                    triedOutlookBaseline,
+                    attempt === 1 ? 95 : 55,
+                    accountInfo.email,
+                  )
+                : await pollLatestMetaOtpFromGmail(
+                    gmailPage,
+                    musePage,
+                    baseSession.browser,
+                    triedGmailBaseline,
+                    attempt === 1 ? 95 : 55,
+                  );
+
+              // 不关闭邮箱标签页：保留在同窗口内，若验证码报错可继续重新找新码，自动关浏览器时会一起关
+              await bringPageToFrontIfAllowed(musePage);
+              await fillSixCharPinInput(
+                musePage,
+                'form input[autocomplete="one-time-code"]',
+                'form [data-slot="pin-digit"]',
+                otpCode,
+              );
+
+              // 第 6 位输入后通常自动提交；若 1.8 秒后仍在验证码页且确认按钮可点，则主动点击确认
+              await sleep(1.8);
+              if ((await detectMuseSignupStage(musePage)) === 'otp') {
+                const otpConfirmBtn = musePage
+                  .locator('button[data-pel-click="login_otp_confirm_click"], form button[type="submit"]')
+                  .first();
+                if (
+                  (await otpConfirmBtn.isVisible().catch(() => false)) &&
+                  !(await otpConfirmBtn.isDisabled().catch(() => true))
+                ) {
+                  await otpConfirmBtn.click().catch(() => {});
+                  await sleep(1.8);
+                }
+              }
+
+              // 再给 1.2 秒让页面完成校验跳转
+              if ((await detectMuseSignupStage(musePage)) === 'otp') {
+                await sleep(1.2);
+              }
+
+              const postSubmitStage = await detectMuseSignupStage(musePage);
+              if (postSubmitStage !== 'otp') {
+                // 把本次已用过的验证码加入共享排除集，避免激活页二次要码时误读到第 1 个码
+                triedOutlookBaseline.baselineCodes.add(otpCode);
+                triedGmailBaseline.codes.add(otpCode);
+                otpAccepted = true;
+                break;
+              }
+
+              const invalidOtp = await musePage
+                .evaluate(() => {
+                  const inv = document.querySelector('form input[autocomplete="one-time-code"][aria-invalid="true"]');
+                  if (inv) return true;
+                  const txt = (document.body?.innerText || '').replace(/\s+/g, ' ');
+                  return /验证码不正确|已过期|驗證碼不正確|已過期|invalid.*code|code.*expired|incorrect.*code|wrong.*code/i.test(
+                    txt,
+                  );
+                })
+                .catch(() => false);
+
+              // 把刚失败的验证码加入排除集，继续回邮箱重新找新验证码
+              triedOutlookBaseline.baselineCodes.add(otpCode);
+              triedGmailBaseline.codes.add(otpCode);
+
+              if (attempt < maxOtpAttempts) {
+                renderLog(
+                  `[Muse] ${accountInfo.email} 验证码 ${otpCode} ${invalidOtp ? '校验未通过或已过期' : '未通过校验'}，已排除旧码并继续重新从邮箱获取最新验证码（第 ${attempt + 1}/${maxOtpAttempts} 次）`,
+                  'warn',
+                );
+                // 第 2 次及之后仍无效时，尝试点一次「重发验证码」让 Muse 发全新邮件
+                if (attempt >= 2) {
+                  const resent = await musePage
+                    .evaluate(() => {
+                      const btns = Array.from(document.querySelectorAll('button, a')) as HTMLElement[];
+                      const resend = btns.find((b) =>
+                        /resend|重新发送|重发|重新傳送|重發/i.test((b.innerText || '').trim()),
+                      );
+                      if (resend && !(resend as HTMLButtonElement).disabled) {
+                        resend.click();
+                        return true;
+                      }
+                      return false;
+                    })
+                    .catch(() => false);
+                  if (resent) {
+                    renderLog(`[Muse] ${accountInfo.email} 已点击重发验证码，等待新邮件到达…`, 'info');
+                    await sleep(3.5);
+                  } else {
+                    await sleep(2.0);
+                  }
+                } else {
+                  await sleep(2.0);
+                }
+                continue;
+              }
+
+              if (invalidOtp || postSubmitStage === 'otp') {
+                throw new Error(`验证码校验未通过（已重试 ${maxOtpAttempts} 次），请直接在同窗口邮箱标签页核对最新验证码`);
+              }
+            }
+
+            if (!otpAccepted && (await detectMuseSignupStage(musePage)) === 'otp') {
+              throw new Error('验证码校验未通过，请直接在同窗口邮箱标签页核对最新验证码');
+            }
+          }
+        }
+      }
+
+      if (stage === 'age_verify') {
+        throw new MuseRegistrationFailedError('Muse 注册失败：触发年龄验证（需身份证/信用卡/绑定 FB）');
       }
 
       if (stage === 'unknown') {
         throw new Error('无法识别当前 Muse 页面状态，请手动检查页面并完成注册');
       }
 
-      // 执行生日选择 + 须知页继续 + 等待进入主界面
-      await finishMusePostOtpSteps(musePage, baseSession.browser);
+      // 执行两段式收尾：platform.muse.ai 姓名+生日 -> 跳转 muse.ai/?activation_view=setup -> 激活进入聊天主界面
+      await finishMusePostOtpSteps(musePage, baseSession.browser, {
+        email: accountInfo.email,
+        pollSecondOtp: async () => {
+          const context = baseSession.browser.contexts()[0];
+          if (!gmailPage || gmailPage.isClosed()) {
+            gmailPage = await pickOrCreateMailPage(context, baseSession.browser, musePage, useOutlook);
+            if (useOutlook) {
+              const snap = await ensureOutlookReadyAndSnapshot(
+                gmailPage,
+                baseSession.browser,
+                accountInfo,
+                (msg) => renderLog(`[Muse/Outlook] ${accountInfo.email}: ${msg}`, 'info'),
+              );
+              snap.baselineCodes.forEach((c) => sharedOutlookBaseline.baselineCodes.add(c));
+            } else {
+              const snap = await ensureGmailReadyAndSnapshot(gmailPage, baseSession.browser, accountInfo, callbacks);
+              snap.messageIds.forEach((id) => sharedGmailBaseline.messageIds.add(id));
+              snap.codes.forEach((c) => sharedGmailBaseline.codes.add(c));
+            }
+          }
+          await sleep(2.0);
+          const code2 = useOutlook
+            ? await pollLatestMetaOtpFromOutlook(
+                gmailPage,
+                musePage,
+                baseSession.browser,
+                sharedOutlookBaseline,
+                95,
+                accountInfo.email,
+              )
+            : await pollLatestMetaOtpFromGmail(gmailPage, musePage, baseSession.browser, sharedGmailBaseline, 95);
+          sharedOutlookBaseline.baselineCodes.add(code2);
+          sharedGmailBaseline.codes.add(code2);
+          return code2;
+        },
+      });
 
       if (!closedManually && !detached) {
         detached = true;
@@ -1713,6 +2342,18 @@ export async function loginWithMuse(
 
       if (error instanceof BrowserDisconnectedError || !isBrowserConnected(baseSession.browser)) {
         await callbacks?.onError?.(new Error('浏览器已手动关闭，注册已停止'));
+        return;
+      }
+
+      if (error instanceof MuseRegistrationFailedError) {
+        detached = true;
+        renderLog(`[Muse] ${accountInfo.email} ${error.message}`, 'error');
+        await callbacks?.onError?.(error);
+        if (shouldAutoClose) {
+          await baseSession.closeBrowser().catch(() => {});
+        } else {
+          await baseSession.detachSession().catch(() => {});
+        }
         return;
       }
 
@@ -1735,7 +2376,7 @@ export async function loginWithMuse(
               return { completed: true, logMessage: 'Muse 注册完成（人工协助）' };
             }
             const curStage = await detectMuseSignupStage(musePage);
-            if (curStage === 'birthday' || curStage === 'disclosure') {
+            if (curStage === 'birthday' || curStage === 'disclosure' || curStage === 'platform_home' || curStage === 'saved_login') {
               return { completed: true, logMessage: 'auto_resume_post_otp' };
             }
             return { completed: false };
@@ -1743,11 +2384,8 @@ export async function loginWithMuse(
         );
 
         if (manualRes.completed && !closedManually && !detached) {
-          if (gmailPage && !gmailPage.isClosed()) {
-            await gmailPage.close().catch(() => {});
-          }
           if (manualRes.logMessage === 'auto_resume_post_otp') {
-            await finishMusePostOtpSteps(musePage, baseSession.browser);
+            await finishMusePostOtpSteps(musePage, baseSession.browser, { email: accountInfo.email });
           }
           await removeHighlightBorder(musePage).catch(() => {});
           detached = true;
@@ -1782,6 +2420,7 @@ export async function loginWithMuse(
     },
   };
 }
+
 
 
 /**
@@ -2085,7 +2724,8 @@ export async function loginWithMuseInvite(
   let closedManually = false;
   let detached = false;
   let claimHandled = false;
-  const assignedCode = claim.code;
+  let assignedCode = claim.code;
+  const triedCodeKeys = new Set<string>([assignedCode.trim().toUpperCase()]);
 
   const safeReleaseIfUnhandled = () => {
     if (!claimHandled) {
@@ -2158,82 +2798,125 @@ export async function loginWithMuseInvite(
       await openMuseInviteRedeemDialog(musePage);
       await installInviteDialogTracker(musePage);
 
-      // 填入 6 位邀请码（若首次输入后确认按钮仍禁用，自动补填一次）
+      // 填入 6 位邀请码并提交；若服务端报“推荐码无效”（例如手工导入的无归属码触发互兑或码已失效），自动从池中换下一个可用码重试（最多 3 次）
       const submitBtn = musePage.locator('button[data-pel-click="invite_redeem_submit_click"]').first();
-      for (let fillAttempt = 0; fillAttempt < 2; fillAttempt++) {
-        await fillSixCharPinInput(
-          musePage,
-          '[role="dialog"] input[autocomplete="one-time-code"]',
-          '[role="dialog"] [data-slot="pin-digit"]',
-          assignedCode,
-        );
-
-        const enableDeadline = Date.now() + 3_500;
-        while (Date.now() < enableDeadline) {
-          if (!(await submitBtn.isDisabled().catch(() => true))) break;
-          await sleep(0.2);
-        }
-        if (!(await submitBtn.isDisabled().catch(() => true))) break;
-      }
-
-      if (await submitBtn.isDisabled().catch(() => true)) {
-        throw new Error(`邀请码 (${assignedCode}) 填入后确认按钮未激活，请检查邀请码格式是否为 6 位字母数字`);
-      }
-
-      await submitBtn.click();
-
-      // 观察提交结果：若邀请码输入框与确认按钮消失则代表兑现成功；若仍留在弹窗且出现报错则判定失败
-      const verifyDeadline = Date.now() + 18_000;
+      const MAX_CODE_RETRY = 3;
       let redeemedOk = false;
       let dialogErrorMsg = '';
 
-      while (Date.now() < verifyDeadline) {
-        if (!isBrowserConnected(baseSession.browser)) throw new BrowserDisconnectedError();
+      for (let codeAttempt = 1; codeAttempt <= MAX_CODE_RETRY; codeAttempt++) {
+        for (let fillAttempt = 0; fillAttempt < 2; fillAttempt++) {
+          await fillSixCharPinInput(
+            musePage,
+            '[role="dialog"] input[autocomplete="one-time-code"]',
+            '[role="dialog"] [data-slot="pin-digit"]',
+            assignedCode,
+          );
+
+          const enableDeadline = Date.now() + 3_500;
+          while (Date.now() < enableDeadline) {
+            if (!(await submitBtn.isDisabled().catch(() => true))) break;
+            await sleep(0.2);
+          }
+          if (!(await submitBtn.isDisabled().catch(() => true))) break;
+        }
+
+        if (await submitBtn.isDisabled().catch(() => true)) {
+          throw new Error(`邀请码 (${assignedCode}) 填入后确认按钮未激活，请检查邀请码格式是否为 6 位字母数字`);
+        }
+
+        await submitBtn.click();
+
+        // 观察提交结果：若邀请码输入框与确认按钮消失则代表兑现成功；若仍留在弹窗且出现报错则判定失败
+        const verifyDeadline = Date.now() + 18_000;
+        redeemedOk = false;
+        dialogErrorMsg = '';
+
+        while (Date.now() < verifyDeadline) {
+          if (!isBrowserConnected(baseSession.browser)) throw new BrowserDisconnectedError();
+          await sleep(0.5);
+
+          const state = await musePage
+            .evaluate(() => {
+              const isVis = (el: Element | null): el is HTMLElement => {
+                if (!el || !(el instanceof HTMLElement)) return false;
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
+                  return false;
+                }
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const inp = document.querySelector(
+                '[role="dialog"] input[autocomplete="one-time-code"]',
+              ) as HTMLInputElement | null;
+              const btn = document.querySelector(
+                'button[data-pel-click="invite_redeem_submit_click"]',
+              ) as HTMLButtonElement | null;
+              const invalid = inp?.getAttribute('aria-invalid') === 'true';
+              const redeemDialog = (btn?.closest('[role="dialog"]') ||
+                inp?.closest('[role="dialog"]')) as HTMLElement | null;
+              const alertEl = redeemDialog?.querySelector('[role="alert"]') as HTMLElement | null;
+              const alertText = (alertEl?.innerText || '').trim();
+              return {
+                hasInviteInput: Boolean(inp),
+                hasSubmitBtn: Boolean(btn && isVis(btn)),
+                btnDisabled: Boolean(btn?.disabled),
+                invalid,
+                alertText,
+              };
+            })
+            .catch(() => null);
+
+          if (!state) continue;
+
+          if (!state.hasInviteInput && !state.hasSubmitBtn) {
+            redeemedOk = true;
+            break;
+          }
+
+          if (state.invalid || state.alertText) {
+            dialogErrorMsg = state.alertText || '邀请码无效、已达上限或该账号不可再次兑现';
+            break;
+          }
+        }
+
+        if (redeemedOk) {
+          break;
+        }
+
+        // 若是账号本身超过 48 小时或已兑现过，换码也无意义，直接终止
+        const isAccountLevelError =
+          /48\s*(?:小时|小時|hours?)|已兑现|已兌現|already\s+redeemed|expired\s+window/i.test(
+            dialogErrorMsg,
+          );
+        if (isAccountLevelError || codeAttempt >= MAX_CODE_RETRY) {
+          break;
+        }
+
+        // 释放当前不适配的码并自动申请池内下一个不同邀请码重试
+        releaseInviteCodeClaim(accountInfo.email);
+        const nextClaim = claimInviteCodeForAccount(accountInfo.email, {
+          forceReRedeem: options?.forceReRedeem,
+          excludeCodeKeys: triedCodeKeys,
+          allowedCodeKeys: options?.allowedCodes,
+          perCodeRoundLimit: options?.perCodeRoundLimit,
+          tempMaxUses: options?.tempMaxUses,
+          batchId: options?.batchId,
+        });
+        if (nextClaim.status !== 'claimed') {
+          claimHandled = true;
+          break;
+        }
+
+        const prevCode = assignedCode;
+        assignedCode = nextClaim.code;
+        triedCodeKeys.add(assignedCode.trim().toUpperCase());
+        renderLog(
+          `[Muse/Invite] ${accountInfo.email}: 邀请码 ${prevCode} 未通过 (${dialogErrorMsg || '无效'})，自动切换为 ${assignedCode} 重试 (${codeAttempt + 1}/${MAX_CODE_RETRY})`,
+          'warning',
+        );
         await sleep(0.5);
-
-        const state = await musePage
-          .evaluate(() => {
-            const isVis = (el: Element | null): el is HTMLElement => {
-              if (!el || !(el instanceof HTMLElement)) return false;
-              const st = window.getComputedStyle(el);
-              if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
-                return false;
-              }
-              const r = el.getBoundingClientRect();
-              return r.width > 0 && r.height > 0;
-            };
-            const inp = document.querySelector(
-              '[role="dialog"] input[autocomplete="one-time-code"]',
-            ) as HTMLInputElement | null;
-            const btn = document.querySelector(
-              'button[data-pel-click="invite_redeem_submit_click"]',
-            ) as HTMLButtonElement | null;
-            const invalid = inp?.getAttribute('aria-invalid') === 'true';
-            const redeemDialog = (btn?.closest('[role="dialog"]') ||
-              inp?.closest('[role="dialog"]')) as HTMLElement | null;
-            const alertEl = redeemDialog?.querySelector('[role="alert"]') as HTMLElement | null;
-            const alertText = (alertEl?.innerText || '').trim();
-            return {
-              hasInviteInput: Boolean(inp),
-              hasSubmitBtn: Boolean(btn && isVis(btn)),
-              btnDisabled: Boolean(btn?.disabled),
-              invalid,
-              alertText,
-            };
-          })
-          .catch(() => null);
-
-        if (!state) continue;
-
-        if (!state.hasInviteInput && !state.hasSubmitBtn) {
-          redeemedOk = true;
-          break;
-        }
-
-        if (state.invalid || state.alertText) {
-          dialogErrorMsg = state.alertText || '邀请码无效、已达上限或该账号不可再次兑现';
-          break;
-        }
       }
 
       if (!redeemedOk) {
@@ -4269,25 +4952,48 @@ export async function loginWithMuseConnect(
 }
 
 
+
 /**
  * 模拟真人鼠标在 Muse 邀请弹窗的刮刮乐 <canvas> 上往返擦除，直到涂层消退、复制按钮激活
+ * 返回 true 表示已揭晓（或本来无刮卡涂层），false 表示多次擦除后仍未揭晓
  */
-async function scratchMuseInviteCanvas(page: Page): Promise<void> {
+async function scratchMuseInviteCanvas(page: Page): Promise<boolean> {
   const canvasLocator = page
     .locator('[data-pel-impression="invite_friends_impression"] canvas, [role="dialog"] canvas')
     .first();
 
   if (!(await canvasLocator.isVisible().catch(() => false))) {
-    return;
+    return true;
   }
 
   await bringPageToFrontIfAllowed(page);
   await canvasLocator.scrollIntoViewIfNeeded().catch(() => {});
   await sleep(0.2);
 
-  for (let pass = 0; pass < 2; pass++) {
+  const checkRevealed = async (): Promise<boolean> =>
+    page
+      .evaluate(() => {
+        const revealedSpan = document.querySelector(
+          '[data-pel-impression="invite_code_revealed_impression"]',
+        );
+        const copyBtn = document.querySelector(
+          'button[data-pel-click="invite_copy_link_click"]',
+        ) as HTMLButtonElement | null;
+        const canvas = document.querySelector(
+          '[data-pel-impression="invite_friends_impression"] canvas',
+        ) as HTMLElement | null;
+        return (
+          Boolean(revealedSpan) ||
+          Boolean(copyBtn && !copyBtn.disabled) ||
+          !canvas ||
+          canvas.offsetParent === null
+        );
+      })
+      .catch(() => false);
+
+  for (let pass = 0; pass < 3; pass++) {
     const stillVisible = await canvasLocator.isVisible().catch(() => false);
-    if (!stillVisible) break;
+    if (!stillVisible) return true;
 
     const box = await canvasLocator.boundingBox().catch(() => null);
     if (!box || box.width < 10 || box.height < 10) break;
@@ -4300,60 +5006,90 @@ async function scratchMuseInviteCanvas(page: Page): Promise<void> {
     const endY = box.y + box.height - padY;
     const rowStep = pass === 0 ? 6 : 4;
 
-    await page.mouse.move(startX, startY);
-    await page.mouse.down();
-    try {
-      // 横向“Z”字往返高密度擦除
-      let goRight = true;
-      for (let y = startY; y <= endY; y += rowStep) {
-        if (goRight) {
-          await page.mouse.move(endX, y, { steps: 7 });
-        } else {
-          await page.mouse.move(startX, y, { steps: 7 });
+    if (pass < 2) {
+      await page.mouse.move(startX, startY);
+      await page.mouse.down();
+      try {
+        // 横向“Z”字往返高密度擦除
+        let goRight = true;
+        for (let y = startY; y <= endY; y += rowStep) {
+          if (goRight) {
+            await page.mouse.move(endX, y, { steps: 7 });
+          } else {
+            await page.mouse.move(startX, y, { steps: 7 });
+          }
+          goRight = !goRight;
         }
-        goRight = !goRight;
-      }
-      // 纵向交叉补刮，确保突破刮开面积阈值
-      let goDown = true;
-      const colStep = Math.max(18, Math.floor((endX - startX) / 10));
-      for (let x = startX; x <= endX; x += colStep) {
-        if (goDown) {
-          await page.mouse.move(x, endY, { steps: 4 });
-        } else {
-          await page.mouse.move(x, startY, { steps: 4 });
+        // 纵向交叉补刮，确保突破刮开面积阈值
+        let goDown = true;
+        const colStep = Math.max(18, Math.floor((endX - startX) / 10));
+        for (let x = startX; x <= endX; x += colStep) {
+          if (goDown) {
+            await page.mouse.move(x, endY, { steps: 4 });
+          } else {
+            await page.mouse.move(x, startY, { steps: 4 });
+          }
+          goDown = !goDown;
         }
-        goDown = !goDown;
+      } finally {
+        await page.mouse.up().catch(() => {});
       }
-    } finally {
-      await page.mouse.up().catch(() => {});
+    } else {
+      // 第 3 轮兜底：直接向 canvas 派发密集 PointerEvent/MouseEvent（兼容后台窗口鼠标事件受限场景）
+      await page
+        .evaluate(() => {
+          const canvas = document.querySelector(
+            '[data-pel-impression="invite_friends_impression"] canvas, [role="dialog"] canvas',
+          ) as HTMLCanvasElement | null;
+          if (!canvas) return;
+          const r = canvas.getBoundingClientRect();
+          if (r.width < 10 || r.height < 10) return;
+          const fire = (type: string, x: number, y: number, buttons: number) => {
+            const init = {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              clientX: x,
+              clientY: y,
+              button: 0,
+              buttons,
+            };
+            try {
+              canvas.dispatchEvent(
+                new PointerEvent(type.replace('mouse', 'pointer'), {
+                  ...init,
+                  pointerId: 1,
+                  pointerType: 'mouse',
+                  isPrimary: true,
+                }),
+              );
+            } catch {}
+            canvas.dispatchEvent(new MouseEvent(type, init));
+          };
+          const sx = r.left + 4;
+          const ex = r.right - 4;
+          const sy = r.top + 4;
+          const ey = r.bottom - 4;
+          fire('mousedown', sx, sy, 1);
+          for (let y = sy; y <= ey; y += 5) {
+            for (let x = sx; x <= ex; x += 12) {
+              fire('mousemove', x, y, 1);
+            }
+          }
+          fire('mouseup', ex, ey, 0);
+        })
+        .catch(() => {});
     }
 
     // 等待前端刮卡消退过渡动画（duration-500）及按钮解锁
     const checkDeadline = Date.now() + 2_200;
     while (Date.now() < checkDeadline) {
-      const revealed = await page
-        .evaluate(() => {
-          const revealedSpan = document.querySelector(
-            '[data-pel-impression="invite_code_revealed_impression"]',
-          );
-          const copyBtn = document.querySelector(
-            'button[data-pel-click="invite_copy_link_click"]',
-          ) as HTMLButtonElement | null;
-          const canvas = document.querySelector(
-            '[data-pel-impression="invite_friends_impression"] canvas',
-          ) as HTMLElement | null;
-          return (
-            Boolean(revealedSpan) ||
-            Boolean(copyBtn && !copyBtn.disabled) ||
-            !canvas ||
-            canvas.offsetParent === null
-          );
-        })
-        .catch(() => false);
-      if (revealed) return;
+      if (await checkRevealed()) return true;
       await sleep(0.25);
     }
   }
+
+  return await checkRevealed();
 }
 
 interface ExtractedMuseInviteInfo {
@@ -4459,39 +5195,41 @@ async function openAndCollectMuseInviteCode(page: Page): Promise<ExtractedMuseIn
     }
 
     // 3) 若存在未刮开的刮刮乐涂层 <canvas>，模拟鼠标往返刮开
-    await scratchMuseInviteCanvas(page);
+    const scratchedOk = await scratchMuseInviteCanvas(page);
 
-    // 4) 从揭晓后的 DOM 读取邀约码（兼容已刮开与刚刮开两种状态）
-    const domCode = await page
-      .evaluate(() => {
-        const revealed = document.querySelector(
-          '[data-pel-impression="invite_code_revealed_impression"]',
-        ) as HTMLElement | null;
-        if (revealed) {
-          const txt = (revealed.getAttribute('title') || revealed.innerText || '').trim();
-          if (txt) return txt;
-        }
+    // 4) 从揭晓后的 DOM 读取邀约码（仅在已揭晓或无刮卡涂层时信任 DOM，避免误读未激活文本）
+    const domCode = scratchedOk
+      ? await page
+          .evaluate(() => {
+            const revealed = document.querySelector(
+              '[data-pel-impression="invite_code_revealed_impression"]',
+            ) as HTMLElement | null;
+            if (revealed) {
+              const txt = (revealed.getAttribute('title') || revealed.innerText || '').trim();
+              if (txt) return txt;
+            }
 
-        const container =
-          document.querySelector('[data-pel-impression="invite_friends_impression"]') ||
-          document.querySelector('[role="dialog"]');
-        if (!container) return '';
+            const container =
+              document.querySelector('[data-pel-impression="invite_friends_impression"]') ||
+              document.querySelector('[role="dialog"]');
+            if (!container) return '';
 
-        const spans = Array.from(container.querySelectorAll('span[title], span')) as HTMLElement[];
-        for (const sp of spans) {
-          const candidate = (sp.getAttribute('title') || sp.innerText || '').trim();
-          if (/^[A-Z0-9]{5,10}$/.test(candidate)) {
-            return candidate;
-          }
-        }
-        return '';
-      })
-      .catch(() => '');
+            const spans = Array.from(container.querySelectorAll('span[title], span')) as HTMLElement[];
+            for (const sp of spans) {
+              const candidate = (sp.getAttribute('title') || sp.innerText || '').trim();
+              if (/^[A-Z0-9]{5,10}$/.test(candidate)) {
+                return candidate;
+              }
+            }
+            return '';
+          })
+          .catch(() => '')
+      : '';
 
     let finalCode = domCode || capturedCode;
 
-    // 5) 若面板缓存未触发监听或尚未补充已用/总次数额度信息，通过同源 /api/hatch/invite 禁用缓存核验补齐
-    if (!finalCode || capturedMaxUses === undefined || capturedUseCount === undefined) {
+    // 5) 若面板缓存未触发监听、未确认刮开或尚未补充已用/总次数额度信息，通过同源 /api/hatch/invite 禁用缓存核验补齐
+    if (!finalCode || !scratchedOk || capturedMaxUses === undefined || capturedUseCount === undefined) {
       const apiFallback = await page
         .evaluate(async (needGenerate) => {
           const resolveUseCount = (obj: any): number | undefined => {
@@ -4547,7 +5285,7 @@ async function openAndCollectMuseInviteCode(page: Page): Promise<ExtractedMuseIn
           } catch {
             return null;
           }
-        }, !finalCode)
+        }, !finalCode || !scratchedOk)
         .catch(() => null);
 
       if (apiFallback) {
@@ -4768,6 +5506,7 @@ export async function loginWithMuseCollect(
     },
   };
 }
+
 
 const GOOGLE_CONNECTIONS_URL = 'https://myaccount.google.com/connections?hl=en';
 
@@ -5087,17 +5826,31 @@ async function ensureMuseLoggedInForDisconnect(
   if (stage === 'email' || stage === 'otp') {
     const useOutlook = isOutlookEmail(accountInfo.email);
     const context = browser.contexts()[0];
-    const mailPage = (await isBackgroundLoginEnabled())
-      ? await createBackgroundPage(browser, context)
-      : await context.newPage();
+    const mailPage = await pickOrCreateMailPage(context, browser, musePage, useOutlook);
 
     try {
       let gmailBaseline: any = null;
       let outlookBaseline: OutlookOtpBaseline | null = null;
       if (useOutlook) {
-        outlookBaseline = await ensureOutlookReadyAndSnapshot(mailPage, browser, accountInfo);
+        outlookBaseline = await ensureOutlookReadyAndSnapshot(
+          mailPage,
+          browser,
+          accountInfo,
+          (msg) => renderLog(`[Muse/Outlook] ${accountInfo.email}: ${msg}`, 'info'),
+        );
       } else {
         gmailBaseline = await ensureGmailReadyAndSnapshot(mailPage, browser, accountInfo, callbacks);
+      }
+
+      const mailReady = useOutlook
+        ? await isOutlookMailboxReadyInPage(mailPage)
+        : /^https?:\/\/mail\.google\.com\/mail\//i.test(mailPage.url());
+      if (!mailReady) {
+        throw new Error(
+          useOutlook
+            ? `Outlook 邮箱尚未登录成功，已中止 Muse 登录：${accountInfo.email}`
+            : `Gmail 邮箱尚未登录成功，已中止 Muse 登录：${accountInfo.email}`,
+        );
       }
 
       await bringPageToFrontIfAllowed(musePage);
@@ -5110,41 +5863,61 @@ async function ensureMuseLoggedInForDisconnect(
 
       const afterEmailStage = await detectMuseSignupStage(musePage);
       if (afterEmailStage === 'otp') {
-        const otpCode = useOutlook
-          ? await pollLatestMetaOtpFromOutlook(
-              mailPage,
-              musePage,
-              browser,
-              outlookBaseline || { baselineCodes: new Set<string>() },
-              95,
-            )
-          : await pollLatestMetaOtpFromGmail(mailPage, musePage, browser, gmailBaseline, 95);
+        if (refreshedStage === 'email') {
+          await sleep(2.5);
+        }
+        const triedOutlookBaseline: OutlookOtpBaseline = {
+          baselineCodes: new Set(outlookBaseline ? Array.from(outlookBaseline.baselineCodes) : []),
+        };
+        const triedGmailBaseline: GmailBaseline = {
+          messageIds: new Set(gmailBaseline?.messageIds ? Array.from(gmailBaseline.messageIds) : []),
+          codes: new Set(gmailBaseline?.codes ? Array.from(gmailBaseline.codes) : []),
+        };
 
-        await bringPageToFrontIfAllowed(musePage);
-        await fillSixCharPinInput(
-          musePage,
-          'form input[autocomplete="one-time-code"]',
-          'form [data-slot="pin-digit"]',
-          otpCode,
-        );
-        await sleep(1.8);
-        if ((await detectMuseSignupStage(musePage)) === 'otp') {
-          const otpConfirmBtn = musePage
-            .locator('button[data-pel-click="login_otp_confirm_click"], form button[type="submit"]')
-            .first();
-          if (
-            (await otpConfirmBtn.isVisible().catch(() => false)) &&
-            !(await otpConfirmBtn.isDisabled().catch(() => true))
-          ) {
-            await otpConfirmBtn.click().catch(() => {});
-            await sleep(1.5);
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          const otpCode = useOutlook
+            ? await pollLatestMetaOtpFromOutlook(
+                mailPage,
+                musePage,
+                browser,
+                triedOutlookBaseline,
+                attempt === 1 ? 95 : 55,
+                accountInfo.email,
+              )
+            : await pollLatestMetaOtpFromGmail(mailPage, musePage, browser, triedGmailBaseline, attempt === 1 ? 95 : 55);
+
+          await bringPageToFrontIfAllowed(musePage);
+          await fillSixCharPinInput(
+            musePage,
+            'form input[autocomplete="one-time-code"]',
+            'form [data-slot="pin-digit"]',
+            otpCode,
+          );
+          await sleep(1.8);
+          if ((await detectMuseSignupStage(musePage)) === 'otp') {
+            const otpConfirmBtn = musePage
+              .locator('button[data-pel-click="login_otp_confirm_click"], form button[type="submit"]')
+              .first();
+            if (
+              (await otpConfirmBtn.isVisible().catch(() => false)) &&
+              !(await otpConfirmBtn.isDisabled().catch(() => true))
+            ) {
+              await otpConfirmBtn.click().catch(() => {});
+              await sleep(1.8);
+            }
+          }
+          if ((await detectMuseSignupStage(musePage)) !== 'otp') {
+            break;
+          }
+          triedOutlookBaseline.baselineCodes.add(otpCode);
+          triedGmailBaseline.codes.add(otpCode);
+          if (attempt < 3) {
+            await sleep(2.0);
           }
         }
       }
-    } finally {
-      if (!mailPage.isClosed()) {
-        await mailPage.close().catch(() => {});
-      }
+    } catch (err) {
+      throw err;
     }
   }
 
@@ -5590,6 +6363,7 @@ export async function loginWithMuseDisconnect(
   };
 }
 
+
 /**
  * 流程六：Muse 设置 → 数据控制 → 批量关闭「帮助改进我们的 AI 模型」开关
  * 兼容简体中文 / 繁体中文 / 英文及常见多语言界面，含结构兜底与关闭后二次状态校验。
@@ -5976,6 +6750,757 @@ export async function loginWithMuseDisableAiImprove(
             await baseSession.detachSession();
           } else {
             await callbacks?.onSuccess?.(manualRes.logMessage || '已关闭「帮助改进我们的 AI 模型」');
+          }
+        }
+      } catch (holdErr) {
+        if (!closedManually && !detached) {
+          await callbacks?.onError?.(
+            holdErr instanceof BrowserDisconnectedError ? new Error('浏览器已手动关闭') : (holdErr as Error),
+          );
+        }
+      }
+    }
+  })();
+
+  return {
+    ...baseSession,
+    detachSession: async () => {
+      detached = true;
+      await baseSession.detachSession();
+    },
+    closeBrowser: async () => {
+      closedManually = true;
+      await baseSession.closeBrowser();
+    },
+  };
+}
+
+/**
+ * 流程七：Muse 设置 → 数据控制 → 批量「重置 Muse」
+ * 自动点击红色「重置Muse」按钮，在确认弹窗中识别并输入智能体名称（默认 Muse），
+ * 点击红色「重置」提交并校验弹窗关闭/重置完成。
+ * 兼容简体中文 / 繁体中文 / 英文及常见多语言界面，含人工接管兜底。
+ */
+export async function loginWithMuseReset(
+  accountInfo: AccountInfo,
+  callbacks?: MuseLoginCallbacks,
+  options?: MuseRunOptions,
+): Promise<MuseBrowserSession> {
+  const shouldAutoClose = options?.autoCloseAfterReset !== false;
+  const customAgentName = String(options?.resetAgentName || '').trim();
+  let closedManually = false;
+  let detached = false;
+
+  const baseSession = await attachOrLaunchMuseBrowserSession(accountInfo.email);
+  const pid = baseSession.process?.pid;
+  const control: HoldControl = {
+    isClosedManually: () => closedManually,
+    isDetached: () => detached,
+    pid,
+  };
+
+  const inspectResetConfirmDialog = async (page: Page): Promise<{
+    found: boolean;
+    detectedName: string;
+    inputFound: boolean;
+    inputValue: string;
+    inputX: number;
+    inputY: number;
+    confirmFound: boolean;
+    confirmDisabled: boolean;
+    confirmX: number;
+    confirmY: number;
+    confirmText: string;
+  }> => {
+    return page
+      .evaluate(() => {
+        const empty = {
+          found: false,
+          detectedName: '',
+          inputFound: false,
+          inputValue: '',
+          inputX: 0,
+          inputY: 0,
+          confirmFound: false,
+          confirmDisabled: true,
+          confirmX: 0,
+          confirmY: 0,
+          confirmText: '',
+        };
+        const isVis = (el: Element | null): el is HTMLElement => {
+          if (!el || !(el instanceof HTMLElement)) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+
+        const modals = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter(isVis);
+        if (!modals.length) return empty;
+
+        const resetSignalRe =
+          /重置|重設|Reset|永久删除|永久刪除|permanently\s+delete|智能体名称|智能體名稱|智能体的名字|智能體的名字|agent\s*name|Réinitialiser|Restablecer|Zurücksetzen/i;
+
+        // 从最顶层弹窗往前找包含文本输入框的重置确认弹窗
+        let targetModal: HTMLElement | null = null;
+        let targetInput: HTMLInputElement | null = null;
+        for (let i = modals.length - 1; i >= 0; i--) {
+          const m = modals[i];
+          const text = (m.innerText || m.textContent || '').trim();
+          const inputs = Array.from(m.querySelectorAll('input')).filter((inp) => {
+            if (!isVis(inp)) return false;
+            const t = (inp.getAttribute('type') || 'text').toLowerCase();
+            return t !== 'checkbox' && t !== 'radio' && t !== 'hidden' && t !== 'submit' && t !== 'button';
+          }) as HTMLInputElement[];
+          if (inputs.length > 0 && resetSignalRe.test(text)) {
+            targetModal = m;
+            targetInput = inputs[0];
+            break;
+          }
+        }
+        if (!targetModal || !targetInput) return empty;
+
+        const modalRect = targetModal.getBoundingClientRect();
+        const fullText = (targetModal.innerText || targetModal.textContent || '').replace(/\s+/g, ' ').trim();
+
+        const cleanAgentName = (raw: string): string => {
+          const s = String(raw || '')
+            .replace(/^[\s"'“”‘’「」『』【】]+|[\s"'“”‘’「」『』【】?.!？。！:：]+$/g, '')
+            .trim();
+          if (!s || s.length > 40) return '';
+          if (/^(数据|資料|數據|your\s+data|data|智能体|智能體|agent)$/i.test(s)) return '';
+          return s;
+        };
+
+        let detectedName = '';
+        // 1) 从弹窗标题提取：如「重置Muse」「Reset Muse」「重置 小助手」
+        const headingEls = Array.from(targetModal.querySelectorAll('h1, h2, h3, [role="heading"], header, div, span')).filter((el) => {
+          if (!isVis(el)) return false;
+          const r = el.getBoundingClientRect();
+          return r.top <= modalRect.top + 90 && r.height <= 60;
+        }) as HTMLElement[];
+        const headingRe =
+          /^(?:重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)\s*(.+)$/i;
+        for (const el of headingEls) {
+          const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!t || t.length > 50) continue;
+          const m = t.match(headingRe);
+          if (m && m[1]) {
+            const candidate = cleanAgentName(m[1]);
+            if (candidate) {
+              detectedName = candidate;
+              break;
+            }
+          }
+        }
+        // 2) 从正文提取：如「这将重置Muse并永久删除你的数据」「This will reset Muse and permanently delete」
+        if (!detectedName) {
+          const bodyPatterns = [
+            /这将重置\s*([^\s，。,.]+?)\s*并永久删除/,
+            /這將重設\s*([^\s，。,.]+?)\s*並永久刪除/,
+            /this\s+will\s+reset\s+(.+?)\s+and\s+permanently\s+delete/i,
+          ];
+          for (const pat of bodyPatterns) {
+            const m = fullText.match(pat);
+            if (m && m[1]) {
+              const candidate = cleanAgentName(m[1]);
+              if (candidate) {
+                detectedName = candidate;
+                break;
+              }
+            }
+          }
+        }
+
+        const inRect = targetInput.getBoundingClientRect();
+
+        // 查找底部确认提交按钮（「重置」/「Reset」）
+        const confirmTextRe =
+          /^(重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)(\s+.*)?$/i;
+        const cancelTextRe = /^(取消|关闭|關閉|Cancel|Close|Annuler|Abbrechen)$/i;
+        const btns = Array.from(targetModal.querySelectorAll('button, [role="button"]')).filter((b) => {
+          if (!isVis(b)) return false;
+          const r = b.getBoundingClientRect();
+          // 排除右上角关闭 × 按钮
+          const label = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+          const aria = (b.getAttribute('aria-label') || '').trim();
+          if (!label && (r.top < modalRect.top + 80 || /close|关闭|關閉/i.test(aria))) return false;
+          if (cancelTextRe.test(label)) return false;
+          return r.top >= inRect.top;
+        }) as HTMLElement[];
+
+        let confirmBtn: HTMLElement | undefined = btns.find((b) =>
+          confirmTextRe.test((b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim()),
+        );
+        if (!confirmBtn) {
+          // 结构兜底：输入框下方最宽/最底部的按钮
+          const wideBtns = btns.filter((b) => b.getBoundingClientRect().width >= modalRect.width * 0.35);
+          confirmBtn = wideBtns[wideBtns.length - 1] || btns[btns.length - 1];
+        }
+
+        const isBtnDisabled = (el: HTMLElement | undefined): boolean => {
+          if (!el) return true;
+          if ((el as HTMLButtonElement).disabled) return true;
+          if (el.getAttribute('aria-disabled') === 'true') return true;
+          if (el.hasAttribute('disabled')) return true;
+          const st = window.getComputedStyle(el);
+          if (st.pointerEvents === 'none') return true;
+          return false;
+        };
+
+        const cRect = confirmBtn ? confirmBtn.getBoundingClientRect() : null;
+        return {
+          found: true,
+          detectedName,
+          inputFound: true,
+          inputValue: targetInput.value || '',
+          inputX: inRect.left + inRect.width / 2,
+          inputY: inRect.top + inRect.height / 2,
+          confirmFound: Boolean(confirmBtn),
+          confirmDisabled: isBtnDisabled(confirmBtn),
+          confirmX: cRect ? cRect.left + cRect.width / 2 : 0,
+          confirmY: cRect ? cRect.top + cRect.height / 2 : 0,
+          confirmText: confirmBtn ? (confirmBtn.innerText || confirmBtn.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        };
+      })
+      .catch(() => ({
+        found: false,
+        detectedName: '',
+        inputFound: false,
+        inputValue: '',
+        inputX: 0,
+        inputY: 0,
+        confirmFound: false,
+        confirmDisabled: true,
+        confirmX: 0,
+        confirmY: 0,
+        confirmText: '',
+      }));
+  };
+
+  const inspectDataControlsResetBtn = async (page: Page): Promise<{
+    inDataControls: boolean;
+    foundResetBtn: boolean;
+    detectedName: string;
+    label: string;
+    x: number;
+    y: number;
+  }> => {
+    return page
+      .evaluate(() => {
+        const isVis = (el: Element | null): el is HTMLElement => {
+          if (!el || !(el instanceof HTMLElement)) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isVis);
+        const dlg = dialogs[dialogs.length - 1];
+        if (!dlg) return { inDataControls: false, foundResetBtn: false, detectedName: '', label: '', x: 0, y: 0 };
+
+        const dlgRect = dlg.getBoundingClientRect();
+        const rightMinX = dlgRect.left + Math.min(200, dlgRect.width * 0.25);
+
+        // 先尝试把右侧滚动区拉到底部，确保「重置Muse」卡片完全可见
+        const scrollContainers = Array.from(dlg.querySelectorAll('div, section, main')).filter((el) => {
+          if (!isVis(el)) return false;
+          const r = el.getBoundingClientRect();
+          if (r.left < rightMinX - 40) return false;
+          const st = window.getComputedStyle(el);
+          return /(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 4;
+        }) as HTMLElement[];
+        for (const sc of scrollContainers) {
+          try {
+            sc.scrollTop = sc.scrollHeight;
+          } catch {}
+        }
+
+        const rightText = Array.from(dlg.querySelectorAll('h1,h2,h3,p,span,div,button'))
+          .filter((el) => {
+            if (!isVis(el)) return false;
+            const r = el.getBoundingClientRect();
+            return r.left >= rightMinX;
+          })
+          .map((el) => (el.textContent || '').trim())
+          .join(' ');
+
+        const hasPanelSignal =
+          /数据控制|資料控制|數據控制|Data controls?|帮助改进|協助改進|improve.*AI|AI\s*at\s*Meta|重置\s*Muse|Reset\s*Muse|永久删除|永久刪除|permanently\s+delete/i.test(
+            rightText,
+          );
+
+        const isRedColor = (colorStr: string): boolean => {
+          const m = colorStr.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+          if (!m) return false;
+          const r = Number(m[1]);
+          const g = Number(m[2]);
+          const b = Number(m[3]);
+          return r >= 150 && g <= 115 && b <= 115 && r - g >= 50;
+        };
+
+        const resetBtnRe =
+          /^(重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)\s*(.+)$/i;
+
+        // 优先匹配右侧面板中的 button / [role="button"]
+        const interactiveCandidates = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter((el) => {
+          if (!isVis(el)) return false;
+          const r = el.getBoundingClientRect();
+          return r.left >= rightMinX && r.width >= 60 && r.height >= 24 && r.height <= 120;
+        }) as HTMLElement[];
+
+        let hit: HTMLElement | undefined = interactiveCandidates.find((el) => {
+          const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          return resetBtnRe.test(t) && !/密码|密碼|password|默认|預設|default/i.test(t);
+        });
+
+        // 兜底 1：匹配右侧面板中红字按钮（无视语言）
+        if (!hit && hasPanelSignal) {
+          hit = interactiveCandidates.find((el) => {
+            if (isRedColor(window.getComputedStyle(el).color)) return true;
+            return Array.from(el.querySelectorAll('span, div, p')).some(
+              (child) => isVis(child) && isRedColor(window.getComputedStyle(child).color),
+            );
+          });
+        }
+
+        // 兜底 2：若「重置Muse」并非 button 标签，而是带红字的可点击 div 卡片
+        if (!hit && hasPanelSignal) {
+          const textEls = Array.from(dlg.querySelectorAll('span, div, p, a')).filter((el) => {
+            if (!isVis(el)) return false;
+            const r = el.getBoundingClientRect();
+            if (r.left < rightMinX || r.height > 80) return false;
+            const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!t || t.length > 40) return false;
+            return resetBtnRe.test(t) || isRedColor(window.getComputedStyle(el).color);
+          }) as HTMLElement[];
+          // 取最底层文字节点或其可点击父卡片
+          const leaf = textEls.find((el) => el.children.length === 0) || textEls[0];
+          if (leaf) {
+            hit = (leaf.closest('button, [role="button"]') as HTMLElement | null) || leaf;
+          }
+        }
+
+        if (!hit) {
+          return { inDataControls: hasPanelSignal, foundResetBtn: false, detectedName: '', label: '', x: 0, y: 0 };
+        }
+
+        hit.scrollIntoView({ block: 'center' });
+        const r = hit.getBoundingClientRect();
+        const label = (hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim();
+        let detectedName = '';
+        const m = label.match(resetBtnRe);
+        if (m && m[2]) {
+          const cleaned = m[2].replace(/^[\s"'“”‘’]+|[\s"'“”‘’?.!？。！]+$/g, '').trim();
+          if (cleaned && cleaned.length <= 40 && !/^(数据|資料|數據|data)$/i.test(cleaned)) {
+            detectedName = cleaned;
+          }
+        }
+
+        return {
+          inDataControls: true,
+          foundResetBtn: true,
+          detectedName,
+          label,
+          x: r.left + Math.min(r.width / 2, 120),
+          y: r.top + r.height / 2,
+        };
+      })
+      .catch(() => ({ inDataControls: false, foundResetBtn: false, detectedName: '', label: '', x: 0, y: 0 }));
+  };
+
+  const openDataControlsForReset = async (page: Page): Promise<void> => {
+    const settingsDialog = page.locator('[role="dialog"]').first();
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (closedManually || detached) return;
+
+      const confirmAlready = await inspectResetConfirmDialog(page);
+      if (confirmAlready.found) return;
+
+      const cur = await inspectDataControlsResetBtn(page);
+      if (cur.inDataControls && cur.foundResetBtn) return;
+
+      let dlgVisible = await settingsDialog.isVisible().catch(() => false);
+      if (!dlgVisible) {
+        const promoClose = page
+          .locator('button[data-pel-click="status_close_panel"], button[data-testid="hatch-status-panel-close"]')
+          .first();
+        if (await promoClose.isVisible().catch(() => false)) {
+          await promoClose.click().catch(() => {});
+          await sleep(0.25);
+        }
+
+        const dockMoreBtn = page
+          .locator('button[data-testid="hatch-dock-more"], button[data-pel-click="settings_menu_open_click"]')
+          .first();
+        await dockMoreBtn.waitFor({ state: 'visible', timeout: 12_000 });
+        await dockMoreBtn.click().catch(() => {});
+
+        const settingsMenuItem = page
+          .locator('[role="menu"] [role="menuitem"][data-pel-click="settings_nav_click"]')
+          .first();
+        const menuOpened = await settingsMenuItem
+          .waitFor({ state: 'visible', timeout: 2_500 })
+          .then(() => true)
+          .catch(() => false);
+        if (!menuOpened) {
+          await dockMoreBtn.click({ force: true }).catch(() => {});
+          await settingsMenuItem.waitFor({ state: 'visible', timeout: 5_000 }).catch(() => {});
+        }
+        if (await settingsMenuItem.isVisible().catch(() => false)) {
+          await settingsMenuItem.click().catch(() => {});
+        }
+        dlgVisible = await settingsDialog
+          .waitFor({ state: 'visible', timeout: 6_000 })
+          .then(() => true)
+          .catch(() => false);
+        if (!dlgVisible) {
+          await sleep(0.4);
+          continue;
+        }
+        await sleep(0.45);
+      }
+
+      const navPt = await page
+        .evaluate((tryIdx: number) => {
+          const isVis = (el: Element | null): el is HTMLElement => {
+            if (!el || !(el instanceof HTMLElement)) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isVis);
+          const dlg = dialogs[dialogs.length - 1];
+          if (!dlg) return null;
+          const dlgRect = dlg.getBoundingClientRect();
+
+          const leftBtns = Array.from(dlg.querySelectorAll('button')).filter((b) => {
+            if (!isVis(b)) return false;
+            const r = b.getBoundingClientRect();
+            return r.left < dlgRect.left + Math.min(260, dlgRect.width * 0.38) && r.width > 50 && r.height >= 20 && r.height <= 48;
+          }) as HTMLButtonElement[];
+
+          const dataCtrlRegex =
+            /^(数据控制|資料控制|數據控制|Data controls?|Contrôles? des données|Controles? de datos|Controlli (?:dei )?dati|Datenkontrollen?|Datensteuerung|Gegevensbeheer|データ(?:管理|コントロール)|데이터 제어|Управление данными|Kiểm soát dữ liệu|การควบคุมข้อมูล|Veri kontrolleri|Kontrola danych|Kontrol data|Controles de dados)$/i;
+
+          let hit = leftBtns.find((b) =>
+            dataCtrlRegex.test((b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim()),
+          );
+
+          if (!hit) {
+            const logoutRegex = /^(退出|登出|Log out|Sign out|Déconnexion|Cerrar sesión|Abmelden|Esci|ログアウト|로그아웃|Выйти)$/i;
+            const navs = leftBtns.filter(
+              (b) => !logoutRegex.test((b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim()),
+            );
+            const offsets = [4, 3, 5, 2];
+            const idx = navs.length - offsets[tryIdx % offsets.length];
+            if (idx >= 0 && idx < navs.length) hit = navs[idx];
+          }
+
+          if (!hit) return null;
+          hit.scrollIntoView({ block: 'nearest' });
+          const r = hit.getBoundingClientRect();
+          if (tryIdx >= 1) {
+            try {
+              hit.click();
+            } catch {}
+          }
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }, attempt)
+        .catch(() => null);
+
+      if (navPt) {
+        await page.mouse.click(navPt.x, navPt.y).catch(() => {});
+      }
+      await sleep(0.7);
+
+      const after = await inspectDataControlsResetBtn(page);
+      if (after.inDataControls && after.foundResetBtn) return;
+    }
+
+    throw new Error('未能打开 Muse「设置 → 数据控制」页面或未找到「重置Muse」按钮');
+  };
+
+  const closeSettingsDialog = async (page: Page): Promise<void> => {
+    await page
+      .evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        const dlg = dialogs[dialogs.length - 1];
+        if (!dlg) return;
+        const dlgRect = dlg.getBoundingClientRect();
+        const cb =
+          (dlg.querySelector('button[aria-label="关闭"],button[aria-label="關閉"],button[aria-label="Close"]') as HTMLElement | null) ||
+          (Array.from(dlg.querySelectorAll('button')).find((b) => {
+            const r = b.getBoundingClientRect();
+            return (
+              Boolean(b.querySelector('svg')) &&
+              !((b as HTMLElement).innerText || '').trim() &&
+              r.top < dlgRect.top + 80 &&
+              r.left > dlgRect.left + dlgRect.width * 0.7
+            );
+          }) as HTMLElement | undefined);
+        if (cb) {
+          try {
+            cb.click();
+          } catch {}
+        }
+      })
+      .catch(() => {});
+  };
+
+  void (async () => {
+    let musePage = baseSession.page;
+    try {
+      await baseSession.grantDeviceAppPermissions?.();
+      await removeHighlightBorder(musePage).catch(() => {});
+      await bringPageToFrontIfAllowed(musePage);
+      if (!/^https?:\/\/([a-z0-9-]+\.)*muse\.ai(\/|$)/i.test(musePage.url())) {
+        await musePage.goto(MUSE_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      }
+      await sleep(1.5);
+
+      let readyPage = await findReadyMuseChatPage(baseSession.browser, musePage);
+      if (!readyPage) {
+        const waitDeadline = Date.now() + 10_000;
+        while (Date.now() < waitDeadline && !readyPage) {
+          await sleep(1);
+          readyPage = await findReadyMuseChatPage(baseSession.browser, musePage);
+        }
+      }
+
+      if (!readyPage) {
+        const loginWait = await holdForManualCompletion(
+          musePage,
+          baseSession.browser,
+          accountInfo.email,
+          '当前账号尚未进入 Muse 主界面，请先手动登录后自动继续执行「重置Muse」',
+          control,
+          callbacks,
+          async () => {
+            const p = await findReadyMuseChatPage(baseSession.browser, musePage);
+            return { completed: Boolean(p) };
+          },
+        );
+        if (!loginWait.completed || closedManually || detached) return;
+        readyPage = (await findReadyMuseChatPage(baseSession.browser, musePage)) || musePage;
+      }
+
+      musePage = readyPage;
+      await openDataControlsForReset(musePage);
+      if (closedManually || detached) return;
+
+      let btnDetectedName = '';
+      let confirmSnap = await inspectResetConfirmDialog(musePage);
+
+      // 点击数据控制页底部的红色「重置Muse」按钮打开确认弹窗
+      if (!confirmSnap.found) {
+        for (let clickTry = 0; clickTry < 3 && !confirmSnap.found; clickTry++) {
+          if (closedManually || detached) return;
+          const btnInfo = await inspectDataControlsResetBtn(musePage);
+          if (!btnInfo.foundResetBtn) {
+            await sleep(0.5);
+            continue;
+          }
+          if (btnInfo.detectedName && !btnDetectedName) {
+            btnDetectedName = btnInfo.detectedName;
+          }
+          await musePage.mouse.click(btnInfo.x, btnInfo.y).catch(() => {});
+          if (clickTry >= 1) {
+            await musePage
+              .evaluate(({ x, y }) => {
+                const el = document.elementFromPoint(x, y) as HTMLElement | null;
+                if (el) {
+                  try {
+                    (el.closest('button, [role="button"]') as HTMLElement | null)?.click();
+                  } catch {}
+                  try {
+                    el.click();
+                  } catch {}
+                }
+              }, { x: btnInfo.x, y: btnInfo.y })
+              .catch(() => {});
+          }
+
+          for (let poll = 0; poll < 10; poll++) {
+            await sleep(0.35);
+            confirmSnap = await inspectResetConfirmDialog(musePage);
+            if (confirmSnap.found) break;
+          }
+        }
+      }
+
+      if (!confirmSnap.found || !confirmSnap.inputFound) {
+        throw new Error('点击「重置Muse」后未弹出输入智能体名称确认弹窗');
+      }
+
+      // 构建智能体名称候选列表（优先用户指定 → 弹窗标题/正文识别 → 按钮文案识别 → 默认 Muse）
+      const nameCandidates = Array.from(
+        new Set(
+          [customAgentName, confirmSnap.detectedName, btnDetectedName, 'Muse']
+            .map((s) => String(s || '').trim())
+            .filter(Boolean),
+        ),
+      );
+
+      let usedName = '';
+      let readyToSubmit = false;
+      const selectAllCombo = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+
+      for (const candidate of nameCandidates) {
+        if (closedManually || detached) return;
+        const latest = await inspectResetConfirmDialog(musePage);
+        if (!latest.found || !latest.inputFound) break;
+
+        // 点击输入框并清空后键入智能体名称
+        await musePage.mouse.click(latest.inputX, latest.inputY).catch(() => {});
+        await sleep(0.15);
+        await musePage.keyboard.press(selectAllCombo).catch(() => {});
+        await musePage.keyboard.press('Backspace').catch(() => {});
+        await sleep(0.1);
+        await musePage.keyboard.type(candidate, { delay: 35 }).catch(() => {});
+        await sleep(0.25);
+
+        // 若键盘键入未生效（例如焦点丢失），再用原生 setter + input/change 兜底填充
+        const afterType = await inspectResetConfirmDialog(musePage);
+        if (afterType.found && afterType.inputValue.trim() !== candidate) {
+          await musePage
+            .evaluate((val: string) => {
+              const modals = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              });
+              for (let i = modals.length - 1; i >= 0; i--) {
+                const inp = modals[i].querySelector('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])') as HTMLInputElement | null;
+                if (!inp) continue;
+                inp.focus();
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(inp, val);
+                else inp.value = val;
+                inp.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: val, inputType: 'insertText' }));
+                inp.dispatchEvent(new Event('change', { bubbles: true }));
+                break;
+              }
+            }, candidate)
+            .catch(() => {});
+        }
+
+        // 等待确认按钮变为可点击状态
+        for (let poll = 0; poll < 6; poll++) {
+          await sleep(0.25);
+          const check = await inspectResetConfirmDialog(musePage);
+          if (check.found && check.confirmFound && !check.confirmDisabled) {
+            usedName = candidate;
+            readyToSubmit = true;
+            confirmSnap = check;
+            break;
+          }
+        }
+        if (readyToSubmit) break;
+      }
+
+      if (!readyToSubmit || !confirmSnap.confirmFound || confirmSnap.confirmDisabled) {
+        throw new Error(`已尝试输入智能体名称（${nameCandidates.join(' / ')}），但红色「重置」按钮仍处于不可点击状态`);
+      }
+
+      // 点击红色「重置」按钮提交
+      let submitted = false;
+      for (let submitTry = 0; submitTry < 2 && !submitted; submitTry++) {
+        if (closedManually || detached) return;
+        const cur = await inspectResetConfirmDialog(musePage);
+        if (!cur.found) {
+          submitted = true;
+          break;
+        }
+        if (!cur.confirmDisabled && cur.confirmX > 0 && cur.confirmY > 0) {
+          await musePage.mouse.click(cur.confirmX, cur.confirmY).catch(() => {});
+          if (submitTry >= 1) {
+            await musePage
+              .evaluate(({ x, y }) => {
+                const el = document.elementFromPoint(x, y) as HTMLElement | null;
+                if (el) {
+                  try {
+                    (el.closest('button, [role="button"]') as HTMLElement | null)?.click();
+                  } catch {}
+                  try {
+                    el.click();
+                  } catch {}
+                }
+              }, { x: cur.confirmX, y: cur.confirmY })
+              .catch(() => {});
+          }
+        }
+
+        // 等待弹窗关闭（或页面刷新/跳转），最长 18 秒
+        const waitEnd = Date.now() + (submitTry === 0 ? 12_000 : 8_000);
+        while (Date.now() < waitEnd) {
+          if (closedManually || detached) return;
+          await sleep(0.5);
+          const after = await inspectResetConfirmDialog(musePage);
+          if (!after.found) {
+            submitted = true;
+            break;
+          }
+        }
+      }
+
+      if (!submitted) {
+        throw new Error('点击「重置」确认按钮后弹窗长时间未关闭，未能确认重置是否生效');
+      }
+
+      await sleep(1.5);
+      await closeSettingsDialog(musePage);
+      const finalLog = `已重置 Muse（输入智能体：${usedName || 'Muse'}）`;
+      renderLog(`[MuseReset] ${accountInfo.email} ${finalLog}`, 'success');
+      if (!closedManually && !detached) {
+        detached = true;
+        if (!shouldAutoClose) {
+          await callbacks?.onSuccess?.(finalLog);
+          await baseSession.detachSession();
+        } else {
+          await callbacks?.onSuccess?.(finalLog);
+        }
+      }
+    } catch (err) {
+      if (closedManually || detached) return;
+      if (err instanceof BrowserDisconnectedError || !isBrowserConnected(baseSession.browser)) {
+        await callbacks?.onError?.(new Error('浏览器已手动关闭'));
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      renderLog(`[MuseReset] ${accountInfo.email} 需要人工协助：${errMsg}`, 'warn');
+      try {
+        const manualRes = await holdForManualCompletion(
+          musePage,
+          baseSession.browser,
+          accountInfo.email,
+          `重置 Muse 未自动完成（${errMsg}），请在浏览器中手动输入智能体名称并点击重置后自动继续`,
+          control,
+          callbacks,
+          async () => {
+            const snap = await inspectResetConfirmDialog(musePage);
+            if (!snap.found) {
+              const btnSnap = await inspectDataControlsResetBtn(musePage);
+              if (!btnSnap.inDataControls) {
+                return { completed: true, logMessage: '已重置 Muse（人工协助完成）' };
+              }
+            }
+            return { completed: false };
+          },
+        );
+        if (manualRes.completed && !closedManually && !detached) {
+          await closeSettingsDialog(musePage);
+          await removeHighlightBorder(musePage).catch(() => {});
+          detached = true;
+          if (!shouldAutoClose) {
+            await callbacks?.onSuccess?.(manualRes.logMessage || '已重置 Muse');
+            await baseSession.detachSession();
+          } else {
+            await callbacks?.onSuccess?.(manualRes.logMessage || '已重置 Muse');
           }
         }
       } catch (holdErr) {

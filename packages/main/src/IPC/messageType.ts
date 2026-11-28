@@ -1,6 +1,6 @@
 import { ChromeBookmarks } from '@main/helpers/bookmarksTemplate';
 import { AccountMeta } from '@main/helpers/metaStore';
-import type { FlowPoolAlert, FlowPoolSettings, FlowPoolState } from '@main/flowPool/types';
+import type { FlowPoolAccountSnapshot, FlowPoolAlert, FlowPoolSettings, FlowPoolState } from '@main/flowPool/types';
 import type {
   MuseArchiveKind,
   MuseAutoAssignConfig,
@@ -66,12 +66,15 @@ export type RenderMessage = {
       | 'dreamina'
       | 'dreamina_G'
       | 'hailuo_G'
+      | 'dola_G'
+      | 'runninghub_G'
       | 'muse'
       | 'muse_invite'
       | 'muse_connect'
       | 'muse_disconnect'
       | 'muse_collect'
-      | 'muse_privacy',
+      | 'muse_privacy'
+      | 'muse_reset',
     targetUrl?: string,
     runOptions?: {
       autoCloseAfterSignup?: boolean;
@@ -86,6 +89,9 @@ export type RenderMessage = {
       forceReCollect?: boolean;
       autoCloseAfterCollect?: boolean;
       autoCloseAfterPrivacy?: boolean;
+      autoCloseAfterReset?: boolean;
+      resetAgentName?: string;
+      resetBrowserEngine?: 'chrome' | 'firefox';
       newPassword?: string;
       newPasswordMap?: Record<string, string>;
     },
@@ -398,6 +404,7 @@ export type RenderMessage = {
 
   // Flow 批量（浏览器轮换池）
   flowPoolGetState(): Promise<FlowPoolState>;
+  flowPoolGetAccountSnapshot(): Promise<FlowPoolAccountSnapshot>;
   flowPoolGetVkBatchGroups(): Promise<string[]>;
   flowPoolGetVkBatches(): Promise<Array<{ path: string; name: string; groups: string[] }>>;
   flowPoolBindTaskOutputFolder(): Promise<{ canceled: boolean; folder?: string }>;
@@ -412,6 +419,7 @@ export type RenderMessage = {
     rows: Array<{
       imageName: string;
       endImageName?: string;
+      extraImageNames?: string[];
       mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
       groupName: string;
       prompt: string;
@@ -598,8 +606,9 @@ export type RenderMessage = {
   flowPoolPause(): Promise<void>;
   flowPoolResume(): Promise<void>;
   flowPoolStop(stopAll?: boolean): Promise<void>;
+  flowPoolSwitchWorkbenchKind(kind: 'video' | 'image'): Promise<FlowPoolState>;
   flowPoolSwitchTaskTab(tabId: string): Promise<FlowPoolState>;
-  flowPoolAddTaskTab(name?: string): Promise<FlowPoolState>;
+  flowPoolAddTaskTab(name?: string, kind?: 'video' | 'image'): Promise<FlowPoolState>;
   flowPoolRenameTaskTab(tabId: string, name: string): Promise<FlowPoolState>;
   flowPoolMoveTaskTab(tabId: string, direction: number): Promise<FlowPoolState>;
   flowPoolDeleteTaskTab(tabId: string): Promise<FlowPoolState>;

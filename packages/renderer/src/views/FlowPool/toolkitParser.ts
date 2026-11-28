@@ -15,6 +15,8 @@ export interface ParsedToolkitRow {
   imageName: string;
   /** 第二张图名字（尾帧 / 图2，可选；来自空白列、尾帧列，或图片名格内换行 / | / -> 分隔） */
   endImageName?: string;
+  /** 第 3～N 张参考图名字（生图多参考图支持：用换行 / | / ｜ / 逗号分隔多张图名） */
+  extraImageNames?: string[];
   groupName: string;
   prompt: string;
   /** 独立口播文案列（描述词列后面紧跟的单独文案列，可选；仅用于审核/核对/搜索/VK剪辑，生成视频仍用 prompt） */
@@ -93,17 +95,28 @@ function cleanImageName(raw: string) {
   return v.replace(/\\/g, '/').split('/').pop()!.trim();
 }
 
-/** 拆分同一格内的两张图名（支持换行、|、｜、->、→、=>；不拆分文件名里常见的逗号/加号） */
-function splitImageNamesCell(raw: string): { first: string; second: string } {
+/** 拆分同一格内的多张图名（支持换行、|、｜、->、→、=>，以及带扩展名时的中英文逗号分隔） */
+function splitImageNamesCell(raw: string): { first: string; second: string; extras: string[] } {
   const s = String(raw || '').trim();
-  if (!s || IMAGE_FORMULA_RE.test(s)) return { first: '', second: '' };
-  const parts = s
+  if (!s || IMAGE_FORMULA_RE.test(s)) return { first: '', second: '', extras: [] };
+  let parts = s
     .split(/(?:\r?\n|\s*(?:\||｜|->|→|=>)\s*)+/)
     .map((p) => cleanImageName(p))
     .filter(Boolean);
+  // 若用户用逗号分隔多张图片名（如 "A1.png, S1.png, P1.png"），且每一段都像文件名（含图片后缀或无长句空格），一并拆开
+  if (parts.length === 1 && /[,，]/.test(parts[0])) {
+    const commaParts = parts[0]
+      .split(/\s*[,，]\s*/)
+      .map((p) => cleanImageName(p))
+      .filter(Boolean);
+    if (commaParts.length >= 2 && commaParts.every((p) => IMAGE_EXT_RE.test(p) || p.length <= 48)) {
+      parts = commaParts;
+    }
+  }
   return {
     first: parts[0] || '',
     second: parts[1] || '',
+    extras: parts.slice(2),
   };
 }
 
@@ -271,8 +284,16 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
     }
 
     const splitMain = splitImageNamesCell(imageName || imageCol);
+    const splitEnd = splitImageNamesCell(endImageName);
     imageName = splitMain.first;
-    endImageName = cleanImageName(endImageName) || splitMain.second;
+    let extraImageNames: string[] = [];
+    if (splitEnd.first) {
+      endImageName = splitEnd.first;
+      extraImageNames = [...splitMain.extras, ...(splitMain.second ? [splitMain.second] : []), ...(splitEnd.second ? [splitEnd.second] : []), ...splitEnd.extras];
+    } else {
+      endImageName = splitMain.second;
+      extraImageNames = [...splitMain.extras];
+    }
     groupName = groupName.replace(/[\r\n]+/g, '').replace(VIDEO_EXT_RE, '').trim();
     const rawHadPrompt = Boolean(prompt);
     if (!prompt && segment) prompt = segment;
@@ -280,10 +301,11 @@ export function parseToolkitGrid(grid: string[][]): { rows: ParsedToolkitRow[]; 
     const spokenScript = rawHadPrompt
       ? segment.replace(/\r\n?/g, '\n').replace(/^[\s\n]+|[\s\n]+$/g, '')
       : '';
-    if (!imageName && !endImageName && !groupName && !prompt) continue;
+    if (!imageName && !endImageName && !extraImageNames.length && !groupName && !prompt) continue;
     out.push({
       imageName,
       ...(endImageName ? { endImageName } : {}),
+      ...(extraImageNames.length ? { extraImageNames } : {}),
       groupName,
       prompt,
       ...(spokenScript ? { spokenScript } : {}),

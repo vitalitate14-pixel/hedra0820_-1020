@@ -86,29 +86,195 @@ function WithFileMenu({ path, kind, children }: { path: string; kind: '视频' |
   );
 }
 
-/** 表格里的成片缩略图，鼠标悬浮弹出自动播放的大窗口预览（React.memo 防止轮询刷新时重复重绘视频节点造成卡顿） */
+/**
+ * 视频首帧缩略图内存缓存 + 并发限制提取器：
+ * 表格里不再常驻大量 <video preload="metadata"> 解码器（50~200 行同时挂 <video> 会严重卡顿），
+ * 改为仅在滚动进视口时按最大 3 并发抽取一张 80×128 缩略图并缓存，表格内只渲染轻量 <img>。
+ * 鼠标悬浮依然弹出完整 <PreviewPlayer> 播放原视频。
+ */
+const VIDEO_POSTER_CACHE = new Map<string, string>();
+const VIDEO_POSTER_MAX_CACHE = 450;
+const VIDEO_POSTER_INFLIGHT = new Map<string, Promise<string | null>>();
+const VIDEO_POSTER_QUEUE: Array<() => void> = [];
+let videoPosterActive = 0;
+const VIDEO_POSTER_MAX_CONCURRENT = 3;
+
+function rememberPoster(key: string, dataUrl: string) {
+  if (VIDEO_POSTER_CACHE.has(key)) VIDEO_POSTER_CACHE.delete(key);
+  VIDEO_POSTER_CACHE.set(key, dataUrl);
+  if (VIDEO_POSTER_CACHE.size > VIDEO_POSTER_MAX_CACHE) {
+    const oldest = VIDEO_POSTER_CACHE.keys().next().value;
+    if (oldest !== undefined) VIDEO_POSTER_CACHE.delete(oldest);
+  }
+}
+
+function captureVideoPosterNow(src: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const video = document.createElement('video');
+    let settled = false;
+    const finish = (res: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.onloadeddata = null;
+      video.onseeked = null;
+      video.onerror = null;
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch { }
+      resolve(res);
+    };
+    const grabFrame = () => {
+      try {
+        const vw = video.videoWidth || 80;
+        const vh = video.videoHeight || 128;
+        const targetH = 128;
+        const targetW = Math.max(40, Math.min(180, Math.round((vw / vh) * targetH)));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return finish(null);
+        ctx.drawImage(video, 0, 0, targetW, targetH);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        finish(dataUrl);
+      } catch {
+        finish(null);
+      }
+    };
+    const timer = setTimeout(() => finish(null), 6000);
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.crossOrigin = 'anonymous';
+    video.onerror = () => finish(null);
+    video.onseeked = grabFrame;
+    video.onloadeddata = () => {
+      const targetTime = Number.isFinite(video.duration) && video.duration > 0.6 ? 0.5 : 0;
+      if (targetTime > 0) {
+        try {
+          video.currentTime = targetTime;
+        } catch {
+          grabFrame();
+        }
+      } else {
+        grabFrame();
+      }
+    };
+    video.src = src;
+  });
+}
+
+function pumpPosterQueue() {
+  while (videoPosterActive < VIDEO_POSTER_MAX_CONCURRENT && VIDEO_POSTER_QUEUE.length > 0) {
+    const job = VIDEO_POSTER_QUEUE.shift()!;
+    videoPosterActive++;
+    job();
+  }
+}
+
+function requestVideoPoster(src: string): Promise<string | null> {
+  const cached = VIDEO_POSTER_CACHE.get(src);
+  if (cached) return Promise.resolve(cached);
+  const inflight = VIDEO_POSTER_INFLIGHT.get(src);
+  if (inflight) return inflight;
+  const p = new Promise<string | null>((resolve) => {
+    VIDEO_POSTER_QUEUE.push(() => {
+      void captureVideoPosterNow(src).then((dataUrl) => {
+        videoPosterActive = Math.max(0, videoPosterActive - 1);
+        VIDEO_POSTER_INFLIGHT.delete(src);
+        if (dataUrl) rememberPoster(src, dataUrl);
+        resolve(dataUrl);
+        pumpPosterQueue();
+      });
+    });
+    pumpPosterQueue();
+  });
+  VIDEO_POSTER_INFLIGHT.set(src, p);
+  return p;
+}
+
+/** 表格里的成片缩略图，鼠标悬浮弹出自动播放的大窗口预览（视口懒抽取 + 内存缓存 <img>，杜绝多视频解码器卡顿） */
 export const VideoThumb = React.memo(function VideoThumb({ path, rate, size, mtime, sound = true }: { path: string; rate: number; size: 'large' | 'original'; mtime?: number; sound?: boolean }) {
   const src = mediaUrl(path, mtime);
+  const holderRef = useRef<HTMLDivElement>(null);
+  const [poster, setPoster] = useState<string | null>(() => VIDEO_POSTER_CACHE.get(src) || null);
+
+  useEffect(() => {
+    const hit = VIDEO_POSTER_CACHE.get(src);
+    if (hit) {
+      setPoster(hit);
+      return;
+    }
+    setPoster(null);
+    let cancelled = false;
+    const startLoad = () => {
+      void requestVideoPoster(src).then((url) => {
+        if (!cancelled && url) setPoster(url);
+      });
+    };
+    const el = holderRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      startLoad();
+      return () => { cancelled = true; };
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          io.disconnect();
+          startLoad();
+        }
+      },
+      { rootMargin: '220px 0px' },
+    );
+    io.observe(el);
+    return () => {
+      cancelled = true;
+      io.disconnect();
+    };
+  }, [src]);
+
   return (
     <WithFileMenu path={path} kind="视频">
-    <Popover
-      placement="right"
-      mouseEnterDelay={0.2}
-      mouseLeaveDelay={0.05}
-      autoAdjustOverflow
-      destroyTooltipOnHide
-      overlayStyle={{ pointerEvents: 'none' }}
-      overlayInnerStyle={{ padding: 6, pointerEvents: 'none' }}
-      content={<PreviewPlayer src={src} rate={rate} size={size} sound={sound} />}
-    >
-      <video
-        src={`${src}#t=0.5`}
-        preload="metadata"
-        muted
-        playsInline
-        style={{ width: 40, height: 64, objectFit: 'cover', background: '#000', borderRadius: 4, display: 'block', cursor: 'zoom-in' }}
-      />
-    </Popover>
+      <Popover
+        placement="right"
+        mouseEnterDelay={0.2}
+        mouseLeaveDelay={0.05}
+        autoAdjustOverflow
+        destroyTooltipOnHide
+        overlayStyle={{ pointerEvents: 'none' }}
+        overlayInnerStyle={{ padding: 6, pointerEvents: 'none' }}
+        content={<PreviewPlayer src={src} rate={rate} size={size} sound={sound} />}
+      >
+        <div
+          ref={holderRef}
+          style={{
+            width: 40,
+            height: 64,
+            background: '#0f172a',
+            borderRadius: 4,
+            overflow: 'hidden',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'zoom-in',
+            position: 'relative',
+          }}
+        >
+          {poster ? (
+            <img
+              src={poster}
+              alt=""
+              decoding="async"
+              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+            />
+          ) : (
+            <span style={{ color: '#94a3b8', fontSize: 13, lineHeight: 1 }}>▶</span>
+          )}
+        </div>
+      </Popover>
     </WithFileMenu>
   );
 });

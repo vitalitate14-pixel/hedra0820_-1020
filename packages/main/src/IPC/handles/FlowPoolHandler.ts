@@ -13,6 +13,7 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
     flowPoolManager.refreshImages();
     return flowPoolManager.getState();
   });
+  IPC.on('flowPoolGetAccountSnapshot', async () => flowPoolManager.getAccountSnapshot());
   IPC.on('flowPoolGetVkBatchGroups', async () => flowPoolManager.getVkBatchGroups());
   IPC.on('flowPoolGetVkBatches', async () => flowPoolManager.getVkBatches());
   IPC.on('flowPoolBindTaskOutputFolder', async () => {
@@ -196,8 +197,13 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolPause', async () => flowPoolManager.pause());
   IPC.on('flowPoolResume', async () => flowPoolManager.resume());
   IPC.on('flowPoolStop', async (stopAll) => flowPoolManager.stop(!!stopAll));
+  IPC.on('flowPoolSwitchWorkbenchKind', async (kind) =>
+    flowPoolManager.switchWorkbenchKind(kind === 'image' ? 'image' : 'video'),
+  );
   IPC.on('flowPoolSwitchTaskTab', async (tabId) => flowPoolManager.switchTaskTab(String(tabId || '')));
-  IPC.on('flowPoolAddTaskTab', async (name) => flowPoolManager.addTaskTab(name ? String(name) : undefined));
+  IPC.on('flowPoolAddTaskTab', async (name, kind) =>
+    flowPoolManager.addTaskTab(name ? String(name) : undefined, kind === 'image' ? 'image' : kind === 'video' ? 'video' : undefined),
+  );
   IPC.on('flowPoolRenameTaskTab', async (tabId, name) => flowPoolManager.renameTaskTab(String(tabId || ''), String(name || '')));
   IPC.on('flowPoolMoveTaskTab', async (tabId, direction) => flowPoolManager.moveTaskTab(String(tabId || ''), Number(direction)));
   IPC.on('flowPoolDeleteTaskTab', async (tabId) => flowPoolManager.deleteTaskTab(String(tabId || '')));

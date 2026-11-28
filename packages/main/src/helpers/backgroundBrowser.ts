@@ -49,14 +49,25 @@ export async function createBackgroundPage(browser: Browser, context: BrowserCon
   const session = await browser.newBrowserCDPSession();
   let targetId: string | undefined;
   try {
-    // --no-startup-window 时没有现成窗口：只传 background 会新建“激活”的窗口并把 Chrome 拉到前台，
-    // 必须同时 newWindow+background，Chrome 才会以非激活方式显示窗口（focus 为实验参数，旧版忽略）。
-    ({ targetId } = await session.send('Target.createTarget', {
-      url: 'about:blank',
-      newWindow: true,
-      background: true,
-      focus: false,
-    } as any));
+    // 已有打开的窗口/标签页时，在同一窗口内以新标签页打开（newWindow: false），避免单个账号弹出多个分散窗口；
+    // 仅在 --no-startup-window 尚无任何窗口时才使用 newWindow: true + background: true 创建首个后台窗口。
+    const hasExistingWindow = context.pages().some((p) => !p.isClosed());
+    try {
+      ({ targetId } = await session.send('Target.createTarget', {
+        url: 'about:blank',
+        newWindow: !hasExistingWindow,
+        background: true,
+        focus: false,
+      } as any));
+    } catch (error) {
+      if (!hasExistingWindow) throw error;
+      ({ targetId } = await session.send('Target.createTarget', {
+        url: 'about:blank',
+        newWindow: true,
+        background: true,
+        focus: false,
+      } as any));
+    }
     const deadline = Date.now() + 10_000;
     const checked = new WeakSet<Page>();
     while (Date.now() < deadline && browser.isConnected()) {

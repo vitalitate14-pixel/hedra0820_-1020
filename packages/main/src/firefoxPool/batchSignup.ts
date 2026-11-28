@@ -1775,6 +1775,7 @@ class FirefoxBatchSignupRunner {
           museTabId,
           baselineCodes,
           usedOtpCodes: this.usedOtpCodes,
+          targetEmail: creds.email,
           isAborted: () => this.aborted || this.manualAbandonSet.has(item.index),
           onStage: (st) => {
             item.stage = st;
@@ -1806,6 +1807,7 @@ class FirefoxBatchSignupRunner {
             museTabId: museTabId!,
             baselineCodes,
             usedOtpCodes: this.usedOtpCodes,
+            targetEmail: creds.email,
             isAborted: () => this.aborted || this.manualAbandonSet.has(item.index),
             onStage: (st) => {
               item.stage = st;

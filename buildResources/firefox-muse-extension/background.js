@@ -20,6 +20,103 @@
   /** reqId -> { resolve, timer } 用于向主进程发起反向查询（如实时计算 2FA TOTP） */
   const pendingServerCalls = new Map();
 
+  const ERROR_PAGE_TITLE_RE = /页面载入出错|頁面載入錯誤|无法连接|無法連線|找不到服务器|找不到伺服器|连接超时|連線逾時|Problem loading page|Server Not Found|Unable to connect|Secure Connection Failed|The connection has timed out/i;
+
+  function isErrorTab(tab) {
+    if (!tab) return false;
+    const url = String(tab.url || '');
+    if (/^about:(?:neterror|certerror|blocked)/i.test(url)) return true;
+    const title = String(tab.title || '');
+    if (title && ERROR_PAGE_TITLE_RE.test(title)) return true;
+    return false;
+  }
+
+  async function setTabAutoDiscardable(tabId, allowDiscard) {
+    if (!Number.isFinite(Number(tabId)) || Number(tabId) <= 0) return;
+    try {
+      await browser.tabs.update(Number(tabId), { autoDiscardable: Boolean(allowDiscard) });
+    } catch (_) {}
+  }
+
+  function waitForTabReady(tabId, timeoutMs = 10000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (tab) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(poller);
+        try { browser.tabs.onUpdated.removeListener(onUpdated); } catch (_) {}
+        try { browser.tabs.onRemoved.removeListener(onRemoved); } catch (_) {}
+        resolve(tab || null);
+      };
+      const checkNow = async () => {
+        const t = await browser.tabs.get(tabId).catch(() => null);
+        if (!t) { done(null); return; }
+        if (!t.discarded && t.status === 'complete') done(t);
+      };
+      const onUpdated = (id, changeInfo, tab) => {
+        if (id !== tabId) return;
+        if (changeInfo.status === 'complete' && tab && !tab.discarded) {
+          done(tab);
+        }
+      };
+      const onRemoved = (id) => {
+        if (id === tabId) done(null);
+      };
+      try { browser.tabs.onUpdated.addListener(onUpdated); } catch (_) {}
+      try { browser.tabs.onRemoved.addListener(onRemoved); } catch (_) {}
+      const poller = setInterval(checkNow, 400);
+      const timer = setTimeout(async () => {
+        const latest = await browser.tabs.get(tabId).catch(() => null);
+        done(latest);
+      }, Math.max(1500, Number(timeoutMs) || 10000));
+      checkNow();
+    });
+  }
+
+  async function ensureTabAwake(tabId, opts = {}) {
+    const id = Number(tabId);
+    if (!Number.isFinite(id) || id <= 0) {
+      return { ok: false, error: '无效 tabId' };
+    }
+    const tabInfo = await browser.tabs.get(id).catch(() => null);
+    if (!tabInfo) {
+      return { ok: false, error: '标签页已关闭' };
+    }
+    // 正在干活的标签一律设为禁止自动休眠，防止运行中被系统卸载
+    await setTabAutoDiscardable(id, false);
+
+    const forceReload = Boolean(opts.forceReload);
+    const fallbackUrl = String(opts.fallbackUrl || '').trim();
+    const timeoutMs = Math.max(2000, Math.min(20000, Number(opts.timeoutMs) || 10000));
+    const needsWake = forceReload || Boolean(tabInfo.discarded) || isErrorTab(tabInfo);
+    if (!needsWake) {
+      return { ok: true, woken: false, tab: tabInfo };
+    }
+
+    try {
+      const isBlankOrErr = isErrorTab(tabInfo) || !tabInfo.url || tabInfo.url === 'about:blank' || tabInfo.url === 'about:newtab';
+      if (fallbackUrl && isBlankOrErr) {
+        await browser.tabs.update(id, { url: fallbackUrl, autoDiscardable: false });
+      } else {
+        await browser.tabs.reload(id);
+      }
+    } catch (e) {
+      if (fallbackUrl) {
+        await browser.tabs.update(id, { url: fallbackUrl, autoDiscardable: false }).catch(() => {});
+      }
+    }
+
+    const readyTab = await waitForTabReady(id, timeoutMs);
+    if (!readyTab) {
+      return { ok: false, error: '标签页唤醒期间已关闭' };
+    }
+    await setTabAutoDiscardable(id, false);
+    scheduleStatePush(250);
+    return { ok: true, woken: true, tab: readyTab };
+  }
+
   async function loadMeta() {
     try {
       const resp = await fetch(browser.runtime.getURL('ff-meta.json'));
@@ -245,6 +342,7 @@
       const newTab = created && Array.isArray(created.tabs) ? created.tabs[0] : null;
       if (created && newTab) {
         signupWindowIds.add(created.id);
+        await setTabAutoDiscardable(newTab.id, false);
         scheduleStatePush(300);
         return {
           ok: true,
@@ -281,10 +379,14 @@
       });
       const chosen = matching || (reuseOnlySameHost ? null : existingTabs[0]);
       if (chosen) {
-        if (!matching) {
-          await browser.tabs.update(chosen.id, { url: targetUrl, active });
+        await setTabAutoDiscardable(chosen.id, false);
+        if (!matching || isErrorTab(chosen)) {
+          await browser.tabs.update(chosen.id, { url: targetUrl, active, autoDiscardable: false });
         } else if (active) {
-          await browser.tabs.update(chosen.id, { active: true });
+          await browser.tabs.update(chosen.id, { active: true, autoDiscardable: false });
+          if (chosen.discarded) {
+            await browser.tabs.reload(chosen.id).catch(() => {});
+          }
         } else if (chosen.discarded) {
           await browser.tabs.reload(chosen.id).catch(() => {});
         }
@@ -309,6 +411,7 @@
       cookieStoreId: storeId,
       active,
     });
+    await setTabAutoDiscardable(tab.id, false);
 
     // 关闭默认新建窗口自带的空白 about:blank 标签页（保留新容器标签即可）
     try {
@@ -536,10 +639,26 @@
         const allTabs = await browser.tabs.query({});
         const targets = allTabs.filter((t) => !t.active && !t.discarded && storeIdSet.has(t.cookieStoreId));
         if (targets.length > 0 && typeof browser.tabs.discard === 'function') {
+          // 显式休眠闲置标签前先解除免休眠保护，保证主动回收能正常生效
+          await Promise.all(targets.map((t) => setTabAutoDiscardable(t.id, true)));
           await browser.tabs.discard(targets.map((t) => t.id)).catch(() => {});
         }
         scheduleStatePush(250);
         if (reqId) sendWs({ request_id: reqId, ok: true, discardedCount: targets.length, resolvedStoreMap });
+        return;
+      }
+
+      if (action === 'ff_set_tab_discardable') {
+        const allow = Boolean(params?.autoDiscardable);
+        const tabIds = Array.isArray(params?.tabIds) ? params.tabIds.map(Number).filter(Number.isFinite) : [];
+        const { storeIdSet } = await resolveStoreIdsFromParams(params);
+        const allTabs = await browser.tabs.query({});
+        const targets =
+          tabIds.length > 0
+            ? allTabs.filter((t) => tabIds.includes(t.id))
+            : allTabs.filter((t) => storeIdSet.has(t.cookieStoreId));
+        await Promise.all(targets.map((t) => setTabAutoDiscardable(t.id, allow)));
+        if (reqId) sendWs({ request_id: reqId, ok: true, updatedCount: targets.length });
         return;
       }
 
@@ -552,9 +671,10 @@
             ? allTabs.filter((t) => tabIds.includes(t.id))
             : allTabs.filter((t) => storeIdSet.has(t.cookieStoreId));
         for (const t of targets) {
-          const isMuse = /muse\.ai/i.test(t.url || '');
+          await setTabAutoDiscardable(t.id, false);
+          const isMuse = /muse\.ai/i.test(t.url || '') && !isErrorTab(t);
           if (!isMuse && params?.fallbackUrl) {
-            await browser.tabs.update(t.id, { url: params.fallbackUrl });
+            await browser.tabs.update(t.id, { url: params.fallbackUrl, autoDiscardable: false });
           } else {
             await browser.tabs.reload(t.id);
           }
@@ -617,8 +737,12 @@
           if (reqId) sendWs({ request_id: reqId, ok: false, error: '无效 tabId' });
           return;
         }
-        // 仅在火狐窗口内部切换当前可见标签页以完成渲染；若窗口被最小化则静默恢复 normal（绝不抢系统焦点）
-        const updatedTab = await browser.tabs.update(tabId, { active: true }).catch(() => null);
+        // 仅在火狐窗口内部切换当前可见标签页以完成渲染；若标签已休眠或处于网络错误页，顺便自动唤醒并设为禁止休眠
+        const before = await browser.tabs.get(tabId).catch(() => null);
+        const updatedTab = await browser.tabs.update(tabId, { active: true, autoDiscardable: false }).catch(() => null);
+        if (before && (before.discarded || isErrorTab(before))) {
+          await browser.tabs.reload(tabId).catch(() => {});
+        }
         if (updatedTab && updatedTab.windowId) {
           const win = await browser.windows.get(updatedTab.windowId).catch(() => null);
           if (win && win.state === 'minimized') {
@@ -645,7 +769,10 @@
           if (reqId) sendWs({ request_id: reqId, ok: false, error: '未找到对应容器标签页', resolvedStoreMap });
           return;
         }
-        await browser.tabs.update(targetTab.id, { active: true });
+        await browser.tabs.update(targetTab.id, { active: true, autoDiscardable: false });
+        if (targetTab.discarded || isErrorTab(targetTab)) {
+          await browser.tabs.reload(targetTab.id).catch(() => {});
+        }
         await browser.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
         if (reqId) {
           sendWs({
@@ -673,10 +800,26 @@
           if (reqId) sendWs({ request_id: reqId, ok: false, error: '无法定位可截图的容器标签页' });
           return;
         }
-        const tabInfo = await browser.tabs.get(tabId).catch(() => null);
-        if (!tabInfo || tabInfo.discarded) {
-          if (reqId) sendWs({ request_id: reqId, ok: false, error: '标签页已休眠或关闭' });
+        let tabInfo = await browser.tabs.get(tabId).catch(() => null);
+        if (!tabInfo) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '标签页已关闭' });
           return;
+        }
+        if (tabInfo.discarded) {
+          if (params?.wakeIfDiscarded) {
+            const wake = await ensureTabAwake(tabId, {
+              fallbackUrl: params?.fallbackUrl,
+              timeoutMs: Number(params?.wakeTimeoutMs) || 8000,
+            });
+            if (!wake.ok || !wake.tab || wake.tab.discarded) {
+              if (reqId) sendWs({ request_id: reqId, ok: false, error: wake.error || '标签页唤醒失败' });
+              return;
+            }
+            tabInfo = wake.tab;
+          } else {
+            if (reqId) sendWs({ request_id: reqId, ok: false, error: '标签页已休眠或关闭' });
+            return;
+          }
         }
         const quality = Math.max(25, Math.min(92, Math.round(Number(params?.quality) || 60)));
         const reqWidth = Math.max(120, Math.min(1920, Number(params?.width) || 360));
@@ -739,8 +882,31 @@
           return;
         }
         const runAt = String(params?.runAt || 'document_start');
-        const results = await browser.tabs.executeScript(tabId, { code, runAt });
-        if (reqId) sendWs({ request_id: reqId, ok: true, result: results && results[0] });
+        const wakeTimeoutMs = Number(params?.wakeTimeoutMs) || 10000;
+        const wake = await ensureTabAwake(tabId, {
+          fallbackUrl: params?.fallbackUrl,
+          timeoutMs: wakeTimeoutMs,
+        });
+        if (!wake.ok) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: wake.error || '标签页已关闭' });
+          return;
+        }
+        let results;
+        try {
+          results = await browser.tabs.executeScript(tabId, { code, runAt });
+        } catch (execErr) {
+          const errText = String(execErr && execErr.message ? execErr.message : execErr);
+          const recoverable = /missing host permission|discarded|no matching window|cannot access/i.test(errText);
+          if (!recoverable || wake.woken) throw execErr;
+          const retryWake = await ensureTabAwake(tabId, {
+            fallbackUrl: params?.fallbackUrl,
+            forceReload: true,
+            timeoutMs: wakeTimeoutMs,
+          });
+          if (!retryWake.ok) throw execErr;
+          results = await browser.tabs.executeScript(tabId, { code, runAt });
+        }
+        if (reqId) sendWs({ request_id: reqId, ok: true, result: results && results[0], woken: Boolean(wake.woken) });
         return;
       }
     } catch (err) {

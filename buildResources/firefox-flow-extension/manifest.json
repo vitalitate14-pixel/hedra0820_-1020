@@ -1,0 +1,40 @@
+{
+  "manifest_version": 2,
+  "name": "FlowPool Firefox Multi-Container Engine",
+  "version": "1.0.0",
+  "description": "Isolate multiple Google Flow accounts per Firefox container tab in one browser window for Flow Image Generation.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "flow-image-pool@flowcue.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "contextualIdentities",
+    "cookies",
+    "storage",
+    "downloads",
+    "webNavigation",
+    "webRequest",
+    "webRequestBlocking",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://accounts.google.com/*",
+        "https://myaccount.google.com/*",
+        "https://gds.google.com/*",
+        "https://consent.google.com/*"
+      ],
+      "js": ["content-login.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

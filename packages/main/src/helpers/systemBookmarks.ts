@@ -12,7 +12,7 @@
 import { existsSync, readFileSync, readdirSync, copyFileSync, unlinkSync, mkdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { homedir, tmpdir, platform } from 'node:os';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 
 // ─── Types ───
 
@@ -259,23 +259,24 @@ function readFirefoxPlaces(dbPath: string, profileName: string): SystemBookmarkE
     // Firefox 锁定数据库，需要复制
     const tempDir = join(tmpdir(), 'hedra-firefox-bm');
     mkdirSync(tempDir, { recursive: true });
-    const tempDb = join(tempDir, `places_${profileName}_${Date.now()}.sqlite`);
+    const safeProf = profileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const tempDb = join(tempDir, `places_${safeProf}_${Date.now()}.sqlite`);
+    const cleanup = () => {
+        for (const f of [tempDb, `${tempDb}-wal`, `${tempDb}-shm`]) {
+            try { if (existsSync(f)) unlinkSync(f); } catch { }
+        }
+    };
 
     try {
         copyFileSync(dbPath, tempDb);
-
-        // 尝试使用 better-sqlite3（项目已有依赖）
-        let Database: any;
-        try {
-            Database = require('better-sqlite3');
-        } catch {
-            console.warn('[SystemBookmarks] better-sqlite3 not available for Firefox reading');
-            return [];
+        for (const suffix of ['-wal', '-shm']) {
+            const srcSidecar = `${dbPath}${suffix}`;
+            if (existsSync(srcSidecar)) {
+                try { copyFileSync(srcSidecar, `${tempDb}${suffix}`); } catch { }
+            }
         }
 
-        const db = new Database(tempDb, { readonly: true });
-
-        const rows = db.prepare(`
+        const sql = `
       SELECT b.title, p.url, b.dateAdded,
              (SELECT GROUP_CONCAT(pp.title, '/')
               FROM moz_bookmarks AS bb
@@ -284,20 +285,34 @@ function readFirefoxPlaces(dbPath: string, profileName: string): SystemBookmarkE
       FROM moz_bookmarks b
       JOIN moz_places p ON b.fk = p.id
       WHERE b.type = 1 AND p.url NOT LIKE 'place:%'
-      ORDER BY b.dateAdded DESC
-    `).all() as any[];
+      ORDER BY b.dateAdded DESC;
+    `;
 
-        db.close();
-        try { unlinkSync(tempDb); } catch { }
+        // 优先使用系统自带 sqlite3 CLI（子进程隔离，避免 Electron 与 Node ABI 不匹配导致 better-sqlite3 原生崩溃闪退）
+        let rows: any[] = [];
+        const sqliteBin = platform() === 'darwin' && existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3';
+        try {
+            const out = execFileSync(sqliteBin, ['-readonly', '-json', tempDb, sql], {
+                encoding: 'utf-8',
+                timeout: 10_000,
+                maxBuffer: 20 * 1024 * 1024,
+            }).trim();
+            rows = out ? JSON.parse(out) : [];
+        } catch (cliErr: any) {
+            console.warn(`[SystemBookmarks] sqlite3 CLI 读取 Firefox 书签失败 (${profileName}):`, cliErr?.message || cliErr);
+            return [];
+        }
 
-        return rows.map((r: any) => ({
-            name: (r.title || '').trim() || r.url,
-            url: r.url,
-            folder: r.folderPath || 'Firefox',
-            dateAdded: r.dateAdded ? Math.floor(r.dateAdded / 1000) : undefined, // Firefox 用微秒
-        }));
+        cleanup();
+
+        return (Array.isArray(rows) ? rows : []).map((r: any) => ({
+            name: String(r.title || '').trim() || String(r.url || ''),
+            url: String(r.url || ''),
+            folder: String(r.folderPath || 'Firefox'),
+            dateAdded: r.dateAdded ? Math.floor(Number(r.dateAdded) / 1000) : undefined, // Firefox 用微秒
+        })).filter((r) => Boolean(r.url));
     } catch (err: any) {
-        try { unlinkSync(tempDb); } catch { }
+        cleanup();
         throw err;
     }
 }

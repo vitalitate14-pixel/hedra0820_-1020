@@ -10,7 +10,7 @@ import { spawn, ChildProcess } from 'child_process';
 import getPort from 'get-port';
 import { db } from '@main/db/DBServer';
 import { app } from 'electron';
-import { existsSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { ensureSeedProfileForEmail, getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { autoInstallExtensions, getExtensionsToInstall } from './ExtensionInstaller';
 import { injectNoteHelperToContext } from '@main/helpers/noteInjector';
@@ -241,6 +241,43 @@ export function calculateWindowPosition(port: number, email?: string): { x: numb
   };
 }
 
+/**
+ * 启动前写入 Chrome Default/Preferences，彻底关闭「要保存密码吗?」气泡（等效于永久点击「一律不」）。
+ * Chrome 新版本已废弃 --disable-save-password-bubble 启动参数，需通过 Preferences 字段关闭。
+ */
+function disableSavePasswordBubbleInPrefs(profilePath: string): void {
+  try {
+    mkdirSync(profilePath, { recursive: true });
+    const prefPath = path.join(profilePath, 'Preferences');
+    let pref: Record<string, any> = {};
+    if (existsSync(prefPath)) {
+      pref = JSON.parse(readFileSync(prefPath, 'utf-8'));
+    }
+    let changed = false;
+    if (pref.credentials_enable_service !== false) {
+      pref.credentials_enable_service = false;
+      changed = true;
+    }
+    if (!pref.profile || typeof pref.profile !== 'object') {
+      pref.profile = {};
+      changed = true;
+    }
+    if (pref.profile.password_manager_enabled !== false) {
+      pref.profile.password_manager_enabled = false;
+      changed = true;
+    }
+    if (pref.profile.password_manager_leak_detection !== false) {
+      pref.profile.password_manager_leak_detection = false;
+      changed = true;
+    }
+    if (changed) {
+      writeFileSync(prefPath, JSON.stringify(pref));
+    }
+  } catch {
+    // 忽略配置文件读写异常，不阻断浏览器启动
+  }
+}
+
 // 启动浏览器进程
 export async function launchBrowserProcess(
   port: number,
@@ -249,6 +286,7 @@ export async function launchBrowserProcess(
   email: string,
   options?: { background?: boolean },
 ): Promise<ChildProcess | BackgroundBrowserProcess> {
+  disableSavePasswordBubbleInPrefs(profilePath);
   const windowPosition = calculateWindowPosition(port, email);
 
   // Chrome 139+ 已移除 --load-extension 命令行参数

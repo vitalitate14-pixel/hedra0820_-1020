@@ -234,23 +234,36 @@ export function refreshExistingImages(rows: FlowRow[]): number {
   return updated;
 }
 
-export function findAssets(rows: FlowRow[], materialDir?: string) {
+export function findAssets(rows: FlowRow[], materialDir?: string, isImageMode = false) {
   const files = indexImages(materialDir);
   const pool = buildImagePool(files, materialDir);
   let found = 0;
   let missing = 0;
   const stamp = Date.now();
   for (const r of rows) {
-    let primaryOk = false;
-    const p = resolveImage(r.imageName, r.groupName, pool);
-    if (p) {
-      if (r.imagePath !== p) {
+    const cleanMainName = String(r.imageName || '').trim();
+    const cleanEndName = String(r.endImageName || '').trim();
+    const extraNames = Array.isArray(r.extraImageNames)
+      ? r.extraImageNames.map((n) => String(n || '').trim()).filter(Boolean)
+      : [];
+    const noRefImageTask = isImageMode && !cleanMainName && !cleanEndName && extraNames.length === 0;
+
+    let primaryOk = noRefImageTask;
+    if (!noRefImageTask) {
+      const p = cleanMainName ? resolveImage(cleanMainName, r.groupName, pool) : (isImageMode ? null : resolveImage('', r.groupName, pool));
+      if (p) {
+        if (r.imagePath !== p) {
+          r.flippedPath = undefined;
+        }
+        r.imagePath = p;
+        primaryOk = true;
+      } else if (r.imagePath && existsSync(r.imagePath)) {
+        primaryOk = true;
+      } else {
+        r.imagePath = undefined;
         r.flippedPath = undefined;
+        r.uploadName = undefined;
       }
-      r.imagePath = p;
-      primaryOk = true;
-    } else if (r.imagePath && existsSync(r.imagePath)) {
-      primaryOk = true;
     } else {
       r.imagePath = undefined;
       r.flippedPath = undefined;
@@ -258,7 +271,6 @@ export function findAssets(rows: FlowRow[], materialDir?: string) {
     }
 
     let endOk = true;
-    const cleanEndName = String(r.endImageName || '').trim();
     if (cleanEndName) {
       let ep = resolveImage(cleanEndName, r.groupName, pool);
       if (!ep && r.imagePath && existsSync(r.imagePath)) {
@@ -285,8 +297,35 @@ export function findAssets(rows: FlowRow[], materialDir?: string) {
       r.endUploadName = undefined;
     }
 
-    if (primaryOk && endOk) {
-      refreshRowImageMeta(r, true);
+    let extrasOk = true;
+    if (extraNames.length > 0) {
+      const prevPaths = Array.isArray(r.extraImagePaths) ? r.extraImagePaths : [];
+      const resolvedExtras: string[] = [];
+      for (let idx = 0; idx < extraNames.length; idx++) {
+        const ename = extraNames[idx];
+        let ep = resolveImage(ename, r.groupName, pool);
+        if (!ep && r.imagePath && existsSync(r.imagePath)) {
+          const sibling = join(dirname(r.imagePath), basename(ename.replace(/\\/g, '/')));
+          if (existsSync(sibling)) ep = sibling;
+        }
+        if (!ep && prevPaths[idx] && existsSync(prevPaths[idx])) {
+          ep = prevPaths[idx];
+        }
+        if (ep) {
+          resolvedExtras.push(ep);
+        } else {
+          resolvedExtras.push('');
+          extrasOk = false;
+        }
+      }
+      r.extraImagePaths = resolvedExtras;
+    } else {
+      r.extraImagePaths = undefined;
+      r.extraUploadNames = undefined;
+    }
+
+    if (primaryOk && endOk && extrasOk) {
+      if (!noRefImageTask) refreshRowImageMeta(r, true);
       r.updatedAt = stamp;
       found++;
     } else {
@@ -301,9 +340,9 @@ export function findAssets(rows: FlowRow[], materialDir?: string) {
 }
 
 /** 输出目录里已存在同名视频（且不是空文件）就视为已生成 */
-/** 文件夹名使用生成名称中第一个「-」之前的文字。 */
+/** 文件夹名使用生成名称中第一个「-」之前的文字（视频与生图完全一致，绝不为同一张图的多版本再建子目录）。 */
 export function groupFolderName(groupName: string) {
-  const g = String(groupName || '').replace(/\.mp4$/i, '').trim();
+  const g = String(groupName || '').replace(/\.(mp4|jpe?g|png|webp)$/i, '').trim();
   const i = g.indexOf('-');
   const prefix = (i > 0 ? g.slice(0, i) : g).trim();
   return sanitizeFileName(prefix) || 'video';
@@ -312,6 +351,62 @@ export function groupFolderName(groupName: string) {
 /** 成片保存位置：保存目录/图片组前缀/图片组名字.mp4 */
 export function outputPathFor(outputDir: string, groupName: string) {
   return join(outputDir, groupFolderName(groupName), outputFileName(groupName));
+}
+
+/** 生图输出文件名（与视频同一子目录；多张输出平铺在同目录，如 镜01_1.jpg、镜01_2.jpg，不再新建子文件夹） */
+export function imageOutputFileName(groupName: string, index1Based = 1, totalCount = 1, ext = '.jpg') {
+  const base = sanitizeFileName(String(groupName || '').replace(/\.(mp4|jpe?g|png|webp)$/i, '')) || 'image';
+  const cleanExt = ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
+  return totalCount > 1 || index1Based > 1 ? `${base}_${index1Based}${cleanExt}` : `${base}${cleanExt}`;
+}
+
+/** 生图输出完整路径：保存目录/图片组前缀/图片组名字[_N].jpg（与视频分文件夹规则完全一致） */
+export function imageOutputPathFor(outputDir: string, groupName: string, index1Based = 1, totalCount = 1, ext = '.jpg') {
+  return join(outputDir, groupFolderName(groupName), imageOutputFileName(groupName, index1Based, totalCount, ext));
+}
+
+/** 扫描同一子目录下属于该 groupName 的全部已生成图片（兼容单张 组名.jpg 及多张 组名_1.jpg、组名_2.jpg） */
+export function findGeneratedImagePaths(outputDir: string, groupName: string): string[] {
+  if (!outputDir || !groupName) return [];
+  const base = sanitizeFileName(String(groupName || '').replace(/\.(mp4|jpe?g|png|webp)$/i, '')) || 'image';
+  const folder = join(outputDir, groupFolderName(groupName));
+  if (!existsSync(folder)) return [];
+  const lowerBase = base.toLowerCase();
+  const found: Array<{ path: string; order: number }> = [];
+  try {
+    for (const ent of readdirSync(folder, { withFileTypes: true })) {
+      if (!ent.isFile() || !IMAGE_EXT_RE.test(ent.name)) continue;
+      const e = extname(ent.name);
+      const stem = ent.name.slice(0, -e.length);
+      const lowerStem = stem.toLowerCase();
+      let order = -1;
+      if (lowerStem === lowerBase) {
+        order = 0;
+      } else if (lowerStem.startsWith(`${lowerBase}_`)) {
+        const tail = lowerStem.slice(lowerBase.length + 1);
+        if (/^\d+$/.test(tail)) order = Number(tail);
+      } else if (lowerStem.startsWith(`${lowerBase} (`)) {
+        const m = lowerStem.slice(lowerBase.length).match(/^\s*\((\d+)\)$/);
+        if (m) order = Number(m[1]);
+      }
+      if (order >= 0) {
+        const full = join(folder, ent.name);
+        try {
+          if (statSync(full).size > 4 * 1024) {
+            found.push({ path: full, order });
+          }
+        } catch { }
+      }
+    }
+  } catch { }
+  found.sort((a, b) => a.order - b.order);
+  return found.map((x) => x.path);
+}
+
+/** 生图模式：检查该组名是否已有生成的图片 */
+export function isGeneratedImage(outputDir: string, groupName: string): string | null {
+  const list = findGeneratedImagePaths(outputDir, groupName);
+  return list[0] || null;
 }
 
 /** 保存目录里已存在同名视频（且不是空文件）就视为已生成；兼容旧版直接放在保存目录根下的视频（自动挪进子文件夹） */

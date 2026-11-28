@@ -12,7 +12,14 @@ import {
 } from '@main/modules/MuseInviteStore';
 import { firefoxPoolManager } from './manager';
 
-export type FirefoxTaskType = 'gmail' | 'muse' | 'muse_invite' | 'muse_connect' | 'muse_collect' | 'muse_privacy';
+export type FirefoxTaskType =
+  | 'gmail'
+  | 'muse'
+  | 'muse_invite'
+  | 'muse_connect'
+  | 'muse_collect'
+  | 'muse_privacy'
+  | 'muse_reset';
 
 export interface FirefoxVirtualBrowserSession extends BrowserSession {
   isFirefoxVirtualSession: true;
@@ -58,7 +65,8 @@ export function isFirefoxSupportedTaskType(type: string): type is FirefoxTaskTyp
     type === 'muse_invite' ||
     type === 'muse_connect' ||
     type === 'muse_collect' ||
-    type === 'muse_privacy'
+    type === 'muse_privacy' ||
+    type === 'muse_reset'
   );
 }
 
@@ -75,6 +83,7 @@ async function execInTab<T = any>(
 export type MuseStage =
   | 'session_expired'
   | 'chat'
+  | 'age_verify'
   | 'disclosure'
   | 'birthday'
   | 'otp'
@@ -232,6 +241,12 @@ export async function detectMuseStageInTab(
       const hasDock = isVis(document.querySelector('button[data-testid="hatch-dock-more"], button[data-pel-click="settings_menu_open_click"]'));
       const hasInviteModal = isVis(document.querySelector('button[data-pel-click="invite_redeem_submit_click"], button[data-pel-click="invite_redeem_dismiss_click"]'));
       if (hasComposer || hasDock || hasInviteModal) return 'chat';
+      if (
+        /age[_-]?verif|verify[_-]?age/i.test(location.href) ||
+        /验证年龄|驗證年齡|verify your age|confirm your age|上传身份证件照片|上傳身分證件相片|上传身份证件|使用信用卡.*验证|绑定\\s*Instagram\\s*主页|添加\\s*Facebook\\s*个人主页|新增\\s*Facebook\\s*個人檔案/i.test(authText)
+      ) {
+        return 'age_verify';
+      }
       if (/\\/access\\/disclosure/i.test(location.href)) return 'disclosure';
       const hasDisclosureBtn = isVis(document.querySelector('button[data-pel-click="access_disclosure_continue_click"], a[href*="legal/ai-terms"]'));
       const hasFormInput = Array.from(document.querySelectorAll('form input, form button[role="combobox"]')).some(isVis);
@@ -1117,6 +1132,7 @@ export interface FinishPostOtpOptions {
 export const MUSE_STAGE_LABELS: Record<MuseStage, string> = {
   session_expired: '登录会话过期（需刷新）',
   chat: '已进入 Muse 主界面',
+  age_verify: '触发年龄验证（失败）',
   disclosure: '协议须知页',
   birthday: '姓名生日页',
   otp: '验证码页',
@@ -1220,6 +1236,9 @@ export async function finishPostOtpStepsInTab(
     if (stage === 'checkpoint') {
       opts?.onAuthConfirmed?.();
       throw new Error('触发 Meta 风控检查点 (auth.meta.com/checkpoints)');
+    }
+    if (stage === 'age_verify') {
+      throw new Error('Muse 注册失败：触发年龄验证（需身份证/信用卡/绑定 FB）');
     }
 
     if (stage === 'platform_home') {
@@ -1638,7 +1657,9 @@ export async function finishPostOtpStepsInTab(
               const r = el.getBoundingClientRect();
               if (r.width < 48 || r.height < 24) return false;
               const aria = (el.getAttribute('aria-label') || '').trim();
+              const label = aria + ' ' + (el.innerText || '').trim();
               if (/^(设置|設定|settings|关闭|關閉|close|返回|back)$/i.test(aria)) return false;
+              if (/facebook|instagram|身份证|身分證|信用卡|credit\\s*card|upload.*id|上传|上傳|等候名单|waitlist/i.test(label)) return false;
               return true;
             };
             const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVis);
@@ -2640,6 +2661,514 @@ async function runMuseDisableAiImproveTask(
   }
 }
 
+async function runMuseResetTask(
+  account: Account,
+  callbacks: LoginCallbacks | undefined,
+  options: MuseRunOptions | undefined,
+  isAborted: () => boolean,
+) {
+  const customAgentName = String(options?.resetAgentName || '').trim();
+  const { ffInstanceId, tabId } = await ensureMuseChatInContainer(account, callbacks, isAborted);
+
+  const inspectResetBtnCode = `(() => {
+    const isVis = (el) => {
+      if (!el || !(el instanceof HTMLElement)) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const dlgs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isVis);
+    const dlg = dlgs[dlgs.length - 1];
+    if (!dlg) return { inDataControls: false, foundResetBtn: false, detectedName: '' };
+    const dlgRect = dlg.getBoundingClientRect();
+    const rightMinX = dlgRect.left + Math.min(200, dlgRect.width * 0.25);
+
+    for (const sc of Array.from(dlg.querySelectorAll('div, section, main'))) {
+      if (!isVis(sc)) continue;
+      const r = sc.getBoundingClientRect();
+      if (r.left < rightMinX - 40) continue;
+      const st = window.getComputedStyle(sc);
+      if (/(auto|scroll)/.test(st.overflowY) && sc.scrollHeight > sc.clientHeight + 4) {
+        try { sc.scrollTop = sc.scrollHeight; } catch {}
+      }
+    }
+
+    const rightText = Array.from(dlg.querySelectorAll('h1,h2,h3,p,span,div,button'))
+      .filter((el) => isVis(el) && el.getBoundingClientRect().left >= rightMinX)
+      .map((el) => (el.textContent || '').trim())
+      .join(' ');
+    const hasPanelSignal = /数据控制|資料控制|數據控制|Data controls?|帮助改进|協助改進|improve.*AI|AI\\s*at\\s*Meta|重置\\s*Muse|Reset\\s*Muse|永久删除|永久刪除|permanently\\s+delete/i.test(rightText);
+
+    const isRedColor = (colorStr) => {
+      const m = String(colorStr || '').match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i);
+      if (!m) return false;
+      const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+      return r >= 150 && g <= 115 && b <= 115 && r - g >= 50;
+    };
+    const resetBtnRe = /^(重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)\\s*(.+)$/i;
+
+    const cands = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter((el) => {
+      if (!isVis(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.left >= rightMinX && r.width >= 60 && r.height >= 24 && r.height <= 120;
+    });
+    let hit = cands.find((el) => {
+      const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return resetBtnRe.test(t) && !/密码|密碼|password|默认|預設|default/i.test(t);
+    });
+    if (!hit && hasPanelSignal) {
+      hit = cands.find((el) => {
+        if (isRedColor(window.getComputedStyle(el).color)) return true;
+        return Array.from(el.querySelectorAll('span, div, p')).some((c) => isVis(c) && isRedColor(window.getComputedStyle(c).color));
+      });
+    }
+    if (!hit && hasPanelSignal) {
+      const els = Array.from(dlg.querySelectorAll('span, div, p, a')).filter((el) => {
+        if (!isVis(el)) return false;
+        const r = el.getBoundingClientRect();
+        if (r.left < rightMinX || r.height > 80) return false;
+        const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        return Boolean(t && t.length <= 40 && (resetBtnRe.test(t) || isRedColor(window.getComputedStyle(el).color)));
+      });
+      const leaf = els.find((el) => el.children.length === 0) || els[0];
+      if (leaf) hit = leaf.closest('button, [role="button"]') || leaf;
+    }
+    if (!hit) return { inDataControls: hasPanelSignal, foundResetBtn: false, detectedName: '' };
+    const label = (hit.innerText || hit.textContent || '').replace(/\\s+/g, ' ').trim();
+    let detectedName = '';
+    const m = label.match(resetBtnRe);
+    if (m && m[2]) {
+      const cleaned = m[2].replace(/^[\\s"'“”‘’]+|[\\s"'“”‘’?.!？。！]+$/g, '').trim();
+      if (cleaned && cleaned.length <= 40 && !/^(数据|資料|數據|data)$/i.test(cleaned)) detectedName = cleaned;
+    }
+    return { inDataControls: true, foundResetBtn: true, detectedName };
+  })()`;
+
+  const inspectConfirmModalCode = `(() => {
+    const isVis = (el) => {
+      if (!el || !(el instanceof HTMLElement)) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const modals = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter(isVis);
+    const signalRe = /重置|重設|Reset|永久删除|永久刪除|permanently\\s+delete|智能体名称|智能體名稱|智能体的名字|智能體的名字|agent\\s*name|Réinitialiser|Restablecer|Zurücksetzen/i;
+    let modal = null;
+    let inp = null;
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      const txt = (m.innerText || m.textContent || '').trim();
+      const inps = Array.from(m.querySelectorAll('input')).filter((el) => {
+        if (!isVis(el)) return false;
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
+        return t !== 'checkbox' && t !== 'radio' && t !== 'hidden' && t !== 'submit' && t !== 'button';
+      });
+      if (inps.length > 0 && signalRe.test(txt)) {
+        modal = m;
+        inp = inps[0];
+        break;
+      }
+    }
+    if (!modal || !inp) return { found: false, detectedName: '', confirmDisabled: true, confirmFound: false };
+    const mRect = modal.getBoundingClientRect();
+    const inRect = inp.getBoundingClientRect();
+    const fullText = (modal.innerText || modal.textContent || '').replace(/\\s+/g, ' ').trim();
+    const cleanName = (raw) => {
+      const s = String(raw || '').replace(/^[\\s"'“”‘’「」『』【】]+|[\\s"'“”‘’「」『』【】?.!？。！:：]+$/g, '').trim();
+      if (!s || s.length > 40 || /^(数据|資料|數據|your\\s+data|data|智能体|智能體|agent)$/i.test(s)) return '';
+      return s;
+    };
+    let detectedName = '';
+    const headingRe = /^(?:重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)\\s*(.+)$/i;
+    for (const el of Array.from(modal.querySelectorAll('h1, h2, h3, [role="heading"], header, div, span'))) {
+      if (!isVis(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.top > mRect.top + 90 || r.height > 60) continue;
+      const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!t || t.length > 50) continue;
+      const m = t.match(headingRe);
+      if (m && m[1]) {
+        const c = cleanName(m[1]);
+        if (c) { detectedName = c; break; }
+      }
+    }
+    if (!detectedName) {
+      for (const pat of [/这将重置\\s*([^\\s，。,.]+?)\\s*并永久删除/, /這將重設\\s*([^\\s，。,.]+?)\\s*並永久刪除/, /this\\s+will\\s+reset\\s+(.+?)\\s+and\\s+permanently\\s+delete/i]) {
+        const m = fullText.match(pat);
+        if (m && m[1]) {
+          const c = cleanName(m[1]);
+          if (c) { detectedName = c; break; }
+        }
+      }
+    }
+    const confirmTextRe = /^(重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)(\\s+.*)?$/i;
+    const cancelTextRe = /^(取消|关闭|關閉|Cancel|Close|Annuler|Abbrechen)$/i;
+    const btns = Array.from(modal.querySelectorAll('button, [role="button"]')).filter((b) => {
+      if (!isVis(b)) return false;
+      const r = b.getBoundingClientRect();
+      const label = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      if (!label && (r.top < mRect.top + 80 || /close|关闭|關閉/i.test(aria))) return false;
+      if (cancelTextRe.test(label)) return false;
+      return r.top >= inRect.top;
+    });
+    let confirmBtn = btns.find((b) => confirmTextRe.test((b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim()));
+    if (!confirmBtn) {
+      const wide = btns.filter((b) => b.getBoundingClientRect().width >= mRect.width * 0.35);
+      confirmBtn = wide[wide.length - 1] || btns[btns.length - 1];
+    }
+    const confirmDisabled = !confirmBtn || Boolean(confirmBtn.disabled) || confirmBtn.getAttribute('aria-disabled') === 'true' || confirmBtn.hasAttribute('disabled') || window.getComputedStyle(confirmBtn).pointerEvents === 'none';
+    return { found: true, detectedName, confirmFound: Boolean(confirmBtn), confirmDisabled };
+  })()`;
+
+  // 1) 打开设置弹窗并切到「数据控制」
+  let panelReady = false;
+  let btnDetectedName = '';
+  for (let attempt = 0; attempt < 4 && !panelReady; attempt++) {
+    if (isAborted()) return;
+    const modalAlready = await execInTab<any>(ffInstanceId, tabId, `return ${inspectConfirmModalCode};`).catch(() => null);
+    if (modalAlready?.found) {
+      panelReady = true;
+      break;
+    }
+    const snap = await execInTab<any>(ffInstanceId, tabId, `return ${inspectResetBtnCode};`).catch(() => null);
+    if (snap?.inDataControls && snap?.foundResetBtn) {
+      btnDetectedName = snap.detectedName || '';
+      panelReady = true;
+      break;
+    }
+
+    await execInTab(
+      ffInstanceId,
+      tabId,
+      `
+      const dlg = document.querySelector('[role="dialog"]');
+      if (!dlg) {
+        const promo = document.querySelector('button[data-pel-click="status_close_panel"], button[data-testid="hatch-status-panel-close"]');
+        if (promo) try { promo.click(); } catch {}
+        const dock = document.querySelector('button[data-testid="hatch-dock-more"], button[data-pel-click="settings_menu_open_click"]');
+        if (dock) {
+          const rect = dock.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+          dock.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 }));
+          dock.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 }));
+          dock.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 0 }));
+          dock.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 0 }));
+          dock.click();
+        }
+      }
+      `,
+    ).catch(() => {});
+    await sleep(450);
+
+    await execInTab(
+      ffInstanceId,
+      tabId,
+      `
+      const item = document.querySelector('[role="menu"] [role="menuitem"][data-pel-click="settings_nav_click"]') ||
+        Array.from(document.querySelectorAll('[role="menuitem"]')).find((e) => /^(设置|設定|Settings)/i.test((e.innerText || '').trim()));
+      if (item) item.click();
+      `,
+    ).catch(() => {});
+    await sleep(750);
+
+    await execInTab(
+      ffInstanceId,
+      tabId,
+      `
+      const dlgs = Array.from(document.querySelectorAll('[role="dialog"]')).filter((el) => el.getBoundingClientRect().width > 0);
+      const dlg = dlgs[dlgs.length - 1];
+      if (!dlg) return;
+      const dlgRect = dlg.getBoundingClientRect();
+      const leftBtns = Array.from(dlg.querySelectorAll('button')).filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 50 && r.height >= 20 && r.height <= 48 && r.left < dlgRect.left + Math.min(260, dlgRect.width * 0.38);
+      });
+      const re = /^(数据控制|資料控制|數據控制|Data controls?|Contrôles? des données|Controles? de datos|Controlli (?:dei )?dati|Datenkontrollen?|Datensteuerung|Gegevensbeheer|データ(?:管理|コントロール)|데이터 제어|Управление данными|Kiểm soát dữ liệu|การควบคุมข้อมูล|Veri kontrolleri|Kontrola danych|Kontrol data|Controles de dados)$/i;
+      let hit = leftBtns.find((b) => re.test((b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim()));
+      if (!hit) {
+        const logoutRe = /^(退出|登出|Log out|Sign out|Déconnexion|Cerrar sesión|Abmelden|Esci|ログアウト|로그아웃|Выйти)$/i;
+        const navs = leftBtns.filter((b) => !logoutRe.test((b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim()));
+        const offsets = [4, 3, 5, 2];
+        const idx = navs.length - offsets[${attempt} % offsets.length];
+        if (idx >= 0 && idx < navs.length) hit = navs[idx];
+      }
+      if (hit) {
+        hit.scrollIntoView({ block: 'nearest' });
+        hit.click();
+      }
+      `,
+    ).catch(() => {});
+    await sleep(700);
+
+    const afterNav = await execInTab<any>(ffInstanceId, tabId, `return ${inspectResetBtnCode};`).catch(() => null);
+    if (afterNav?.inDataControls && afterNav?.foundResetBtn) {
+      btnDetectedName = afterNav.detectedName || '';
+      panelReady = true;
+    }
+  }
+
+  if (!panelReady) {
+    throw new Error('未能打开 Muse「设置 → 数据控制」或未找到「重置Muse」按钮');
+  }
+
+  // 2) 点击红色「重置Muse」打开确认弹窗
+  let confirmSnap = await execInTab<any>(ffInstanceId, tabId, `return ${inspectConfirmModalCode};`).catch(() => null);
+  for (let clickTry = 0; clickTry < 3 && !confirmSnap?.found; clickTry++) {
+    if (isAborted()) return;
+    await execInTab(
+      ffInstanceId,
+      tabId,
+      `
+      const isVis = (el) => {
+        if (!el || !(el instanceof HTMLElement)) return false;
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const dlgs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isVis);
+      const dlg = dlgs[dlgs.length - 1];
+      if (!dlg) return;
+      const dlgRect = dlg.getBoundingClientRect();
+      const rightMinX = dlgRect.left + Math.min(200, dlgRect.width * 0.25);
+      const isRedColor = (colorStr) => {
+        const m = String(colorStr || '').match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i);
+        if (!m) return false;
+        const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+        return r >= 150 && g <= 115 && b <= 115 && r - g >= 50;
+      };
+      const resetBtnRe = /^(重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)\\s*(.+)$/i;
+      const cands = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter((el) => {
+        if (!isVis(el)) return false;
+        const r = el.getBoundingClientRect();
+        return r.left >= rightMinX && r.width >= 60 && r.height >= 24 && r.height <= 120;
+      });
+      let hit = cands.find((el) => {
+        const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        return resetBtnRe.test(t) && !/密码|密碼|password|默认|預設|default/i.test(t);
+      }) || cands.find((el) => isRedColor(window.getComputedStyle(el).color) || Array.from(el.querySelectorAll('span, div, p')).some((c) => isVis(c) && isRedColor(window.getComputedStyle(c).color)));
+      if (!hit) {
+        const els = Array.from(dlg.querySelectorAll('span, div, p, a')).filter((el) => {
+          if (!isVis(el)) return false;
+          const r = el.getBoundingClientRect();
+          if (r.left < rightMinX || r.height > 80) return false;
+          const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+          return Boolean(t && t.length <= 40 && (resetBtnRe.test(t) || isRedColor(window.getComputedStyle(el).color)));
+        });
+        const leaf = els.find((el) => el.children.length === 0) || els[0];
+        if (leaf) hit = leaf.closest('button, [role="button"]') || leaf;
+      }
+      if (hit) {
+        hit.scrollIntoView({ block: 'center' });
+        const r = hit.getBoundingClientRect();
+        const cx = r.left + Math.min(r.width / 2, 120), cy = r.top + r.height / 2;
+        hit.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 }));
+        hit.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 }));
+        hit.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 0 }));
+        hit.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 0 }));
+        hit.click();
+      }
+      `,
+    ).catch(() => {});
+
+    for (let poll = 0; poll < 8; poll++) {
+      await sleep(350);
+      confirmSnap = await execInTab<any>(ffInstanceId, tabId, `return ${inspectConfirmModalCode};`).catch(() => null);
+      if (confirmSnap?.found) break;
+    }
+  }
+
+  if (!confirmSnap?.found) {
+    throw new Error('点击「重置Muse」后未弹出确认弹窗');
+  }
+
+  // 3) 依次尝试填入智能体名称直到红色「重置」按钮变为可点击
+  const nameCandidates = Array.from(
+    new Set(
+      [customAgentName, confirmSnap.detectedName, btnDetectedName, 'Muse']
+        .map((s) => String(s || '').trim())
+        .filter(Boolean),
+    ),
+  );
+
+  let usedName = '';
+  let readyToSubmit = false;
+  for (const candidate of nameCandidates) {
+    if (isAborted()) return;
+    const safeVal = JSON.stringify(candidate);
+    await execInTab(
+      ffInstanceId,
+      tabId,
+      `
+      const val = ${safeVal};
+      const isVis = (el) => {
+        if (!el || !(el instanceof HTMLElement)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const modals = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter(isVis);
+      let inp = null;
+      for (let i = modals.length - 1; i >= 0; i--) {
+        const list = Array.from(modals[i].querySelectorAll('input')).filter((el) => {
+          if (!isVis(el)) return false;
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          return t !== 'checkbox' && t !== 'radio' && t !== 'hidden' && t !== 'submit' && t !== 'button';
+        });
+        if (list.length) { inp = list[0]; break; }
+      }
+      if (!inp) return false;
+      const toPage = (obj) => (typeof cloneInto === 'function' ? cloneInto(obj, window) : obj);
+      const rawWin = window.wrappedJSObject || window;
+      const rawInp = inp.wrappedJSObject || inp;
+      try { inp.focus(); } catch {}
+      const prev = inp.value || '';
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      if (setter) setter.call(inp, val);
+      else inp.value = val;
+      try {
+        if (rawInp && rawInp._valueTracker && typeof rawInp._valueTracker.setValue === 'function') {
+          rawInp._valueTracker.setValue(prev === val ? '' : prev);
+        }
+      } catch {}
+      let dispatchedPage = false;
+      try {
+        if (rawWin && rawWin !== window && typeof cloneInto === 'function') {
+          rawInp.dispatchEvent(new rawWin.InputEvent('input', toPage({ bubbles: true, cancelable: true, composed: true, data: val, inputType: 'insertText' })));
+          rawInp.dispatchEvent(new rawWin.Event('change', toPage({ bubbles: true, cancelable: true })));
+          dispatchedPage = true;
+        }
+      } catch {}
+      if (!dispatchedPage) {
+        inp.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, composed: true, data: val, inputType: 'insertText' }));
+        inp.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+      }
+      try {
+        if (rawInp) {
+          const propKey = Object.keys(rawInp).find((k) => k.startsWith('__reactProps$'));
+          const reactProps = propKey ? rawInp[propKey] : null;
+          if (reactProps && typeof reactProps.value === 'string' && reactProps.value.trim() !== val && typeof reactProps.onChange === 'function') {
+            reactProps.onChange(toPage({ target: rawInp, currentTarget: rawInp, type: 'change' }));
+          }
+        }
+      } catch {}
+      return (inp.value || '').trim() === val;
+      `,
+    ).catch(() => false);
+
+    for (let poll = 0; poll < 6; poll++) {
+      await sleep(280);
+      const check = await execInTab<any>(ffInstanceId, tabId, `return ${inspectConfirmModalCode};`).catch(() => null);
+      if (check?.found && check.confirmFound && !check.confirmDisabled) {
+        usedName = candidate;
+        readyToSubmit = true;
+        break;
+      }
+    }
+    if (readyToSubmit) break;
+  }
+
+  if (!readyToSubmit) {
+    throw new Error(`已尝试输入智能体名称（${nameCandidates.join(' / ')}），但红色「重置」按钮仍不可点击`);
+  }
+
+  // 4) 点击红色「重置」按钮提交并等待弹窗关闭
+  let submitted = false;
+  for (let submitTry = 0; submitTry < 2 && !submitted; submitTry++) {
+    if (isAborted()) return;
+    await execInTab(
+      ffInstanceId,
+      tabId,
+      `
+      const isVis = (el) => {
+        if (!el || !(el instanceof HTMLElement)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const modals = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter(isVis);
+      const signalRe = /重置|重設|Reset|永久删除|永久刪除|permanently\\s+delete|智能体名称|智能體名稱|agent\\s*name/i;
+      let modal = null, inp = null;
+      for (let i = modals.length - 1; i >= 0; i--) {
+        const m = modals[i];
+        const inps = Array.from(m.querySelectorAll('input')).filter((el) => isVis(el) && !/checkbox|radio|hidden/i.test(el.type || ''));
+        if (inps.length && signalRe.test(m.innerText || m.textContent || '')) { modal = m; inp = inps[0]; break; }
+      }
+      if (!modal || !inp) return;
+      const mRect = modal.getBoundingClientRect();
+      const inRect = inp.getBoundingClientRect();
+      const confirmTextRe = /^(重置|重設|Reset|Réinitialiser|Restablecer|Zurücksetzen|Ripristina|Opnieuw instellen|Resetuj|Sıfırla|Atur ulang|รีเซ็ต|リセット|재설정|Сбросить|Đặt lại)(\\s+.*)?$/i;
+      const cancelTextRe = /^(取消|关闭|關閉|Cancel|Close|Annuler|Abbrechen)$/i;
+      const btns = Array.from(modal.querySelectorAll('button, [role="button"]')).filter((b) => {
+        if (!isVis(b)) return false;
+        const r = b.getBoundingClientRect();
+        const label = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!label || cancelTextRe.test(label)) return false;
+        return r.top >= inRect.top;
+      });
+      let btn = btns.find((b) => confirmTextRe.test((b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim()));
+      if (!btn) {
+        const wide = btns.filter((b) => b.getBoundingClientRect().width >= mRect.width * 0.35);
+        btn = wide[wide.length - 1] || btns[btns.length - 1];
+      }
+      if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+        const r = btn.getBoundingClientRect();
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 }));
+        btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 }));
+        btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 0 }));
+        btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 0 }));
+        btn.click();
+      }
+      `,
+    ).catch(() => {});
+
+    const deadline = Date.now() + (submitTry === 0 ? 12_000 : 8_000);
+    while (Date.now() < deadline) {
+      if (isAborted()) return;
+      await sleep(500);
+      const after = await execInTab<any>(ffInstanceId, tabId, `return ${inspectConfirmModalCode};`).catch(() => ({ found: false }));
+      if (!after?.found) {
+        submitted = true;
+        break;
+      }
+    }
+  }
+
+  if (!submitted) {
+    throw new Error('点击「重置」确认按钮后弹窗长时间未关闭，未能确认重置是否生效');
+  }
+
+  await sleep(1400);
+  // 若设置弹窗仍停留则关闭
+  await execInTab(
+    ffInstanceId,
+    tabId,
+    `
+    const dlgs = Array.from(document.querySelectorAll('[role="dialog"]')).filter((el) => el.getBoundingClientRect().width > 0);
+    const dlg = dlgs[dlgs.length - 1];
+    if (!dlg) return;
+    const dlgRect = dlg.getBoundingClientRect();
+    const cb = dlg.querySelector('button[aria-label="关闭"],button[aria-label="關閉"],button[aria-label="Close"]') ||
+      Array.from(dlg.querySelectorAll('button')).find((b) => {
+        const r = b.getBoundingClientRect();
+        return Boolean(b.querySelector('svg')) && !(b.innerText || '').trim() && r.top < dlgRect.top + 80 && r.left > dlgRect.left + dlgRect.width * 0.7;
+      });
+    if (cb) cb.click();
+    `,
+  ).catch(() => {});
+
+  const finalLog = `已重置 Muse（输入智能体：${usedName || 'Muse'}）`;
+  renderLog(`[FirefoxTask] ${account.email} ${finalLog} (Firefox 容器)`, 'success');
+  await db.Account.updateAccount(account.id, { logs: finalLog }).catch(() => {});
+  await callbacks?.onSuccess?.();
+  if (options?.autoCloseAfterReset !== false) {
+    await sleep(900);
+    await firefoxPoolManager.closeAccountTabs([account.id]);
+  }
+}
+
 export function launchFirefoxContainerTask(
   account: Account,
   type: FirefoxTaskType,
@@ -2668,6 +3197,8 @@ export function launchFirefoxContainerTask(
         await runMuseConnectTask(account, callbacks, options, isAborted);
       } else if (type === 'muse_privacy') {
         await runMuseDisableAiImproveTask(account, callbacks, options, isAborted);
+      } else if (type === 'muse_reset') {
+        await runMuseResetTask(account, callbacks, options, isAborted);
       }
       taskDone = true;
     } catch (err: any) {

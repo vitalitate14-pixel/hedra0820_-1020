@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "MusePool Firefox Multi-Container Bridge",
-  "version": "1.4.2",
-  "description": "Isolate multiple Muse / Google accounts per Firefox container tab and bridge to Hedra MusePool.",
+  "version": "1.5.3",
+  "description": "Isolate multiple Muse / Google / Flow accounts per Firefox container tab and bridge to Hedra.",
   "browser_specific_settings": {
     "gecko": {
       "id": "muse-pool-bridge@flowcue.local",
@@ -15,10 +15,15 @@
     "cookies",
     "storage",
     "unlimitedStorage",
+    "downloads",
     "webNavigation",
+    "webRequest",
+    "webRequestBlocking",
     "<all_urls>",
     "https://muse.ai/*",
     "https://*.muse.ai/*",
+    "https://flow.google.com/*",
+    "https://*.googleusercontent.com/*",
     "https://accounts.google.com/*",
     "https://myaccount.google.com/*",
     "https://mail.google.com/*",
@@ -33,6 +38,12 @@
   },
   "content_scripts": [
     {
+      "matches": ["https://flow.google.com/*"],
+      "js": ["flow-hook-loader.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
       "matches": ["https://muse.ai/*", "https://*.muse.ai/*"],
       "js": ["page-shim.js"],
       "run_at": "document_start",
@@ -45,10 +56,18 @@
       "all_frames": false
     },
     {
-      "matches": ["https://accounts.google.com/*", "https://myaccount.google.com/*"],
+      "matches": [
+        "https://accounts.google.com/*",
+        "https://myaccount.google.com/*",
+        "https://gds.google.com/*",
+        "https://consent.google.com/*"
+      ],
       "js": ["content-login.js"],
       "run_at": "document_idle",
       "all_frames": false
     }
+  ],
+  "web_accessible_resources": [
+    "flow-page-hook.js"
   ]
 }

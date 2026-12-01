@@ -4,7 +4,8 @@ import { IPC } from '@renderer/IPC';
 
 /** 本地视频/图片 → hedra-media:// 地址（主进程 mediaProtocol 提供，支持 version/mtime 破除浏览器缓存） */
 export function mediaUrl(p: string, mtime?: number | string) {
-  const enc = p.split('/').map(encodeURIComponent).join('/');
+  const normalized = String(p || '').replace(/\\/g, '/');
+  const enc = normalized.split('/').map(encodeURIComponent).join('/');
   return `hedra-media://local${enc.startsWith('/') ? '' : '/'}${enc}${mtime !== undefined && mtime !== '' ? `?v=${encodeURIComponent(String(mtime))}` : ''}`;
 }
 

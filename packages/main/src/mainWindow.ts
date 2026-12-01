@@ -26,6 +26,31 @@ function buildRendererPageUrl(query?: Record<string, string>): string {
   }
 }
 
+function attachRendererRecovery(win: InstanceType<typeof BrowserWindow>, getUrl: () => string, label: string) {
+  let recentReloads: number[] = [];
+  win.webContents.on('render-process-gone', (_event, details) => {
+    console.error(`[${label}] render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`);
+    if (details.reason === 'clean-exit') return;
+    const now = Date.now();
+    recentReloads = recentReloads.filter((ts) => now - ts < 60_000);
+    if (recentReloads.length >= 3) {
+      console.error(`[${label}] 1 分钟内渲染进程连续崩溃 >=3 次，停止自动重载避免死循环`);
+      return;
+    }
+    recentReloads.push(now);
+    setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      console.warn(`[${label}] 自动重载崩溃的界面窗口（后台任务不受影响）…`);
+      win.loadURL(getUrl()).catch((err) => {
+        console.error(`[${label}] 自动重载失败:`, err);
+      });
+    }, 600);
+  });
+  win.on('unresponsive', () => {
+    console.warn(`[${label}] 渲染窗口暂时无响应`);
+  });
+}
+
 async function createWindow() {
   const isDev = !app.isPackaged;
 
@@ -45,18 +70,11 @@ async function createWindow() {
     minHeight: 500,
   });
 
-  /**
-   * If the 'show' property of the BrowserWindow's constructor is omitted from the initialization options,
-   * it then defaults to 'true'. This can cause flickering as the window loads the html content,
-   * and it also has show problematic behaviour with the closing of the window.
-   * Use `show: false` and listen to the  `ready-to-show` event to show the window.
-   *
-   * @see https://github.com/electron/electron/issues/25012 for the afford mentioned issue.
-   */
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show();
 
-    if (isDev) {
+    // 仅在显式指定 OPEN_DEVTOOLS=1 时自动打开 DevTools，避免开发模式下常驻 Inspector 持续占用大量渲染进程内存
+    if (isDev && process.env.OPEN_DEVTOOLS === '1') {
       mainWindow?.webContents.openDevTools({
         mode: 'bottom',
       });
@@ -68,6 +86,7 @@ async function createWindow() {
   });
 
   const pageUrl = buildRendererPageUrl();
+  attachRendererRecovery(mainWindow, () => pageUrl, 'MainWindow');
 
   await mainWindow.loadURL(pageUrl);
 
@@ -131,6 +150,7 @@ export async function createSecondaryWindow(options?: {
     secondaryWindow: String(seq),
     initialRoute: options?.route ? String(options.route).trim() : '',
   });
+  attachRendererRecovery(win, () => pageUrl, `SecondaryWindow#${seq}`);
   await win.loadURL(pageUrl);
 
   const mainAlive = mainWindow && !mainWindow.isDestroyed() ? 1 : 0;

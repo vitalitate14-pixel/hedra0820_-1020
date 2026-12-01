@@ -8,6 +8,8 @@ import { db } from '@main/db/DBServer';
 import { ensureSeedProfileForEmail, getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { renderLog } from '@main/helpers/LogsHelper';
 import { clickLoadUnpackedExpression } from '@main/helpers/openChromeInternalPage';
+import { runBrowserWindowNative } from '@main/helpers/browserWindowNative';
+import { findWindowsChromePidByUserDataDir, isPidAliveCrossPlatform } from '@main/helpers/win32ProcessHelper';
 import { getAvailablePort, loadConfigs } from './LoginCommon';
 
 export interface BatchInstallExtensionSummary {
@@ -98,17 +100,12 @@ export async function pickUnpackedExtensionDir(defaultPath?: string): Promise<{
 function normalizeExtPath(p: string): string {
   const trimmed = String(p || '').trim();
   if (!trimmed) return '';
-  return resolvePath(trimmed).replace(/\/+$/, '');
+  const cleaned = resolvePath(trimmed).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
 }
 
 function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  return isPidAliveCrossPlatform(pid);
 }
 
 function readAliveSingletonPid(userDataDir: string): number | null {
@@ -350,7 +347,9 @@ async function launchLightweightChrome(
   }
 
   // 检查是否已有该账号的 Chrome 在运行
-  const existingPid = readAliveSingletonPid(userDataDir);
+  const existingPid = process.platform === 'win32'
+    ? await findWindowsChromePidByUserDataDir(userDataDir, true)
+    : readAliveSingletonPid(userDataDir);
   if (existingPid) {
     const existingPort = readActiveDebugPort(userDataDir);
     if (existingPort) {
@@ -467,9 +466,11 @@ async function installSingleAccount(
     }
     const beforeIds = new Set(beforeList.map((e) => e.id));
 
-    if (process.platform !== 'darwin') {
-      throw new Error('当前批量原生目录安装仅支持 macOS');
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      throw new Error('当前批量原生目录安装仅支持 macOS 与 Windows');
     }
+
+    const rawTargetExtPath = normalizedExtPath ? resolvePath(normalizedExtPath) : '';
 
     let installedOk = false;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -478,10 +479,24 @@ async function installSingleAccount(
         await pageCdp!.eval(`(() => { try { document.body?.click(); } catch {} return true; })()`).catch(() => {});
         await pageCdp!.eval(clickLoadUnpackedExpression);
         try {
-          fastConfirmMacDialog(pid, normalizedExtPath, directConfirmDefaultDir);
+          if (process.platform === 'darwin') {
+            fastConfirmMacDialog(pid, normalizedExtPath, directConfirmDefaultDir);
+          } else {
+            const res = await runBrowserWindowNative([
+              'confirm-folder-dialog',
+              String(pid),
+              rawTargetExtPath,
+              directConfirmDefaultDir ? '1' : '0',
+            ]);
+            if (res?.error) throw new Error(res.error);
+          }
           return null;
         } catch (e: any) {
-          dismissMacDialog(pid);
+          if (process.platform === 'darwin') {
+            dismissMacDialog(pid);
+          } else {
+            await runBrowserWindowNative(['dismiss-dialog', String(pid)]).catch(() => {});
+          }
           return e;
         }
       });
@@ -506,7 +521,13 @@ async function installSingleAccount(
         await sleep(150);
       }
       if (installedOk) break;
-      await withMacDialogLock(async () => { dismissMacDialog(pid); });
+      await withMacDialogLock(async () => {
+        if (process.platform === 'darwin') {
+          dismissMacDialog(pid);
+        } else {
+          await runBrowserWindowNative(['dismiss-dialog', String(pid)]).catch(() => {});
+        }
+      });
       await sleep(250);
     }
 

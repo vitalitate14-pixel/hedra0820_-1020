@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { runBrowserWindowNative } from './browserWindowNative';
 import { browserProfilePath, filterOwnedBrowserWindows, collapseDedicatedBrowserWindows, parseBrowserProcesses, OwnedWindowRecord, BrowserProcessInfo } from './browserWindowScope';
 import { ensureBaseDataPath, getProfilesRoot } from './bookmarksTemplate';
+import { findWindowsChromePidByUserDataDir, listWindowsProcesses } from './win32ProcessHelper';
 const run = promisify(execFile);
 const registryFile = () => path.join(app.getPath('userData'), 'hedra-owned-browser-windows.json');
 let records: OwnedWindowRecord[] | undefined;
@@ -24,12 +25,22 @@ function saveRegistry() {
 }
 async function processes() {
   try {
-    const { stdout } = await run('ps', ['-axo', 'pid=,lstart=,command='], { timeout: 8000, maxBuffer: 12 * 1024 * 1024 });
-    const parsed = parseBrowserProcesses(stdout);
+    let parsed: BrowserProcessInfo[];
+    if (process.platform === 'win32') {
+      const winProcs = await listWindowsProcesses();
+      parsed = winProcs.map((p) => ({
+        pid: p.pid,
+        started: p.creationDate || '',
+        command: p.commandLine || '',
+      }));
+    } else {
+      const { stdout } = await run('ps', ['-axo', 'pid=,lstart=,command='], { timeout: 8000, maxBuffer: 12 * 1024 * 1024 });
+      parsed = parseBrowserProcesses(stdout);
+    }
     lastProcessSnapshot = { at: Date.now(), list: parsed };
     return parsed;
   } catch (err) {
-    // 批量拉起多个浏览器瞬间若 ps 偶发超时，短暂复用最近一次进程快照，防止 Mini 悬浮窗图标整排闪烁消失
+    // 批量拉起多个浏览器瞬间若 ps / PowerShell 偶发超时，短暂复用最近一次进程快照，防止 Mini 悬浮窗图标整排闪烁消失
     if (lastProcessSnapshot && Date.now() - lastProcessSnapshot.at < 12000) {
       return lastProcessSnapshot.list;
     }
@@ -37,21 +48,24 @@ async function processes() {
   }
 }
 function canonical(directory: string) {
-  try { return fs.realpathSync(directory); } catch { return path.resolve(directory); }
+  let out: string;
+  try { out = fs.realpathSync(directory); } catch { out = path.resolve(directory); }
+  return process.platform === 'win32' ? out.toLowerCase() : out;
 }
 function isDedicatedAccountProfile(profile: string, baseRoot: string, profilesRoot: string): boolean {
   if (profile.startsWith(profilesRoot + path.sep) && profile !== profilesRoot) return true;
   for (const sub of ['UserData', 'ChromeProfiles']) {
-    const subRoot = path.join(baseRoot, sub);
+    const subRoot = canonical(path.join(baseRoot, sub));
     if (profile.startsWith(subRoot + path.sep) && profile !== subRoot) return true;
   }
-  if (path.dirname(profile) === baseRoot && !['Profiles', 'UserData', 'ChromeProfiles', 'BookmarksTemplate'].includes(path.basename(profile))) {
+  const baseName = path.basename(profile).toLowerCase();
+  if (path.dirname(profile) === baseRoot && !['profiles', 'userdata', 'chromeprofiles', 'bookmarkstemplate'].includes(baseName)) {
     return true;
   }
   return false;
 }
 export async function scopedBrowserWindowList() {
-  if (process.platform !== 'darwin') return runBrowserWindowNative();
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return runBrowserWindowNative();
   try {
     const [raw, running] = await Promise.all([runBrowserWindowNative(), processes()]);
     if (raw.error) return raw;
@@ -63,7 +77,7 @@ export async function scopedBrowserWindowList() {
       if (!directory) continue;
       const profile = canonical(directory);
       // Dedicated account profiles created by Hedra. Normal system Chrome roots never qualify.
-      if (isDedicatedAccountProfile(profile, baseRoot, root)) privatePids.set(process.pid, path.basename(profile));
+      if (isDedicatedAccountProfile(profile, baseRoot, root)) privatePids.set(process.pid, path.basename(directory));
     }
     const stamps = new Map(running.map(process => [process.pid, process.started]));
     const current = readRegistry().filter(record => stamps.get(record.pid) === record.started);
@@ -80,7 +94,7 @@ export async function scopedBrowserWindowList() {
 }
 
 export async function captureBrowserWindowsBeforeLaunch(): Promise<Set<string> | null> {
-  if (process.platform !== 'darwin') return null;
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return null;
   const result = await runBrowserWindowNative();
   return result.error ? null : new Set((result.windows || []).map(row => String(row.id)));
 }
@@ -109,22 +123,28 @@ export async function closeDedicatedHedraBrowsers(pids: number[]): Promise<numbe
 }
 
 export function recordNewHedraBrowserWindows(before: Set<string> | null, pid: number, userDataDir: string, label: string) {
-  if (!before || process.platform !== 'darwin') return;
+  const isWin = process.platform === 'win32';
+  if (!before || (process.platform !== 'darwin' && !isWin)) return;
   void (async () => {
     for (let attempt = 0; attempt < 15; attempt++) {
       let actualPid = pid;
-      try {
-        const lock = fs.readlinkSync(path.join(userDataDir, 'SingletonLock'));
-        const resolved = Number(lock.slice(lock.lastIndexOf('-') + 1));
-        if (Number.isInteger(resolved) && resolved > 0) actualPid = resolved;
-      } catch {}
+      if (isWin) {
+        const resolvedWinPid = await findWindowsChromePidByUserDataDir(userDataDir, attempt > 0).catch(() => null);
+        if (resolvedWinPid) actualPid = resolvedWinPid;
+      } else {
+        try {
+          const lock = fs.readlinkSync(path.join(userDataDir, 'SingletonLock'));
+          const resolved = Number(lock.slice(lock.lastIndexOf('-') + 1));
+          if (Number.isInteger(resolved) && resolved > 0) actualPid = resolved;
+        } catch {}
+      }
       const [raw, running] = await Promise.all([runBrowserWindowNative(), processes()]);
-      const process = running.find(row => row.pid === actualPid);
-      if (process) {
+      const proc = running.find(row => row.pid === actualPid);
+      if (proc) {
         const newWindows = (raw.windows || []).filter(row => row.pid === actualPid && !before.has(row.id));
         if (newWindows.length) {
           const existing = readRegistry();
-          for (const row of newWindows) if (!existing.some(record => record.id === row.id && record.started === process.started)) existing.push({ id: row.id, pid: actualPid, started: process.started, label });
+          for (const row of newWindows) if (!existing.some(record => record.id === row.id && record.started === proc.started)) existing.push({ id: row.id, pid: actualPid, started: proc.started, label });
           saveRegistry();
           return;
         }

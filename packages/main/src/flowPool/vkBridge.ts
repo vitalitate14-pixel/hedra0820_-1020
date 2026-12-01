@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { app, BrowserWindow } from 'electron';
+import { runBrowserWindowNative } from '@main/helpers/browserWindowNative';
+import { listWindowsProcesses } from '@main/helpers/win32ProcessHelper';
 import type { VkReturnRow, VkReturnReceipt } from './vkReturnRouting';
 
 // Stable across restarts; dev/packaged stores remain distinct.
@@ -227,6 +229,16 @@ async function detectRunningVideoKitModes(): Promise<Array<'dev' | 'packaged'>> 
     if (lines.some((l) => /字幕整合.*\/VideoKit/i.test(l) && /Electron\.app\/Contents\/MacOS\/Electron/i.test(l) && !l.includes('--type='))) {
       modes.add('dev');
     }
+  } else if (process.platform === 'win32') {
+    const procs = await listWindowsProcesses();
+    for (const p of procs) {
+      if (/\s--type=/i.test(p.commandLine)) continue;
+      if (/videokit\s*studio/i.test(p.name) || /videokit\s*studio\.exe/i.test(p.commandLine)) {
+        modes.add('packaged');
+      } else if (/electron\.exe/i.test(p.name) && /videokit/i.test(p.commandLine)) {
+        modes.add('dev');
+      }
+    }
   }
   return Array.from(modes);
 }
@@ -256,11 +268,44 @@ async function focusOrLaunchVideoKit(
           'tell application "System Events" to set frontmost of (first process whose unix id is (do shell script "pgrep -f \\"Electron.app/Contents/MacOS/Electron .*VideoKit\\" | head -n 1" as integer)) to true',
         ]).catch(() => {});
       }
+    } else if (process.platform === 'win32') {
+      const procs = await listWindowsProcesses();
+      const targetProc = procs.find((p) => {
+        if (/\s--type=/i.test(p.commandLine)) return false;
+        if (targetMode === 'dev') return /electron\.exe/i.test(p.name) && /videokit/i.test(p.commandLine);
+        return /videokit\s*studio/i.test(p.name) || /videokit\s*studio\.exe/i.test(p.commandLine);
+      });
+      if (targetProc?.pid) {
+        await runBrowserWindowNative(['activate-app', String(targetProc.pid)]).catch(() => {});
+      }
     }
     return { launched: false, alreadyRunning: true, target: targetMode || 'running' };
   }
 
-  if (!autoLaunch || process.platform !== 'darwin') {
+  if (!autoLaunch || (process.platform !== 'darwin' && process.platform !== 'win32')) {
+    return { launched: false, alreadyRunning: false };
+  }
+
+  if (process.platform === 'win32') {
+    const local = process.env.LOCALAPPDATA || '';
+    const pf = process.env.PROGRAMFILES || 'C:\\Program Files';
+    const pf86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+    const exeCandidates = [
+      process.env.VIDEOKIT_EXE || '',
+      join(local, 'Programs', 'VideoKit Studio', 'VideoKit Studio.exe'),
+      join(local, 'Programs', 'videokit-studio', 'VideoKit Studio.exe'),
+      join(pf, 'VideoKit Studio', 'VideoKit Studio.exe'),
+      join(pf86, 'VideoKit Studio', 'VideoKit Studio.exe'),
+    ].filter(Boolean);
+    for (const exePath of exeCandidates) {
+      if (existsSync(exePath)) {
+        try {
+          const child = spawn(exePath, [], { detached: true, stdio: 'ignore' });
+          child.unref();
+          return { launched: true, target: exePath };
+        } catch {}
+      }
+    }
     return { launched: false, alreadyRunning: false };
   }
 

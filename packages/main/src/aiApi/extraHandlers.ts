@@ -4,7 +4,14 @@
 import { db } from '@main/db/DBServer';
 import { firefoxBatchSignupRunner } from '@main/firefoxPool/batchSignup';
 import { firefoxPoolManager } from '@main/firefoxPool/manager';
-import { cancelFirefoxMuseSyncLogin, detectMuseStageInTab, syncFirefoxMuseLoginFromChrome } from '@main/firefoxPool/taskRunner';
+import {
+  cancelFirefoxGoogleLogin,
+  cancelFirefoxMuseSyncLogin,
+  checkFirefoxGoogleLogin,
+  detectMuseStageInTab,
+  loginFirefoxGoogleAccount,
+  syncFirefoxMuseLoginFromChrome,
+} from '@main/firefoxPool/taskRunner';
 import { musePoolManager } from '@main/musePool/manager';
 import type { MuseWorkerCard } from '@main/musePool/types';
 
@@ -15,14 +22,42 @@ export interface AiApiSharedCtx {
   startBgJob: (kind: string, fn: () => Promise<any>) => { id: string };
 }
 
-function parseAccountIds(body: any, workers: MuseWorkerCard[]): number[] {
-  const fromBody = Array.isArray(body?.accountIds)
-    ? body.accountIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
-    : [];
-  const fromWorkers = workers
-    .map((w) => w.accountId ?? (w.key.startsWith('acc:') ? Number(w.key.slice(4)) : 0))
-    .filter((n) => Number.isInteger(n) && n > 0);
-  return Array.from(new Set([...fromBody, ...fromWorkers]));
+async function resolveFirefoxAccountIds(body: any, workers: MuseWorkerCard[]): Promise<number[]> {
+  const out = new Set<number>();
+  if (Array.isArray(body?.accountIds)) {
+    for (const n of body.accountIds.map(Number)) {
+      if (Number.isInteger(n) && n > 0) out.add(n);
+    }
+  }
+  if (body?.accountId != null) {
+    const n = Number(body.accountId);
+    if (Number.isInteger(n) && n > 0) out.add(n);
+  }
+  for (const w of workers) {
+    const id = w.accountId ?? (w.key.startsWith('acc:') ? Number(w.key.slice(4)) : 0);
+    if (Number.isInteger(id) && id > 0) out.add(id);
+  }
+  const rawEmails: string[] = [];
+  if (Array.isArray(body?.emails)) {
+    for (const e of body.emails) {
+      const s = String(e || '').trim().toLowerCase();
+      if (s) rawEmails.push(s);
+    }
+  }
+  if (body?.email) {
+    const s = String(body.email).trim().toLowerCase();
+    if (s) rawEmails.push(s);
+  }
+  if (rawEmails.length > 0) {
+    const emailSet = new Set(rawEmails);
+    const all = await db.Account.getAllAccounts().catch(() => []);
+    for (const a of all) {
+      if (emailSet.has(String(a.email || '').trim().toLowerCase()) && Number.isInteger(Number(a.id))) {
+        out.add(Number(a.id));
+      }
+    }
+  }
+  return Array.from(out);
 }
 
 export function createExtraHandlers(ctx: AiApiSharedCtx): Record<string, (body: any) => Promise<any>> {
@@ -208,17 +243,43 @@ export function createExtraHandlers(ctx: AiApiSharedCtx): Record<string, (body: 
         for (const w of poolState?.workers || []) {
           if (w.accountId && w.employeeName) empByAcc.set(w.accountId, w.employeeName);
         }
+        const filterInst = body?.instanceId ? String(body.instanceId).trim() : '';
+        const filterKw = body?.search ? String(body.search).trim().toLowerCase() : '';
+        const instances = filterInst
+          ? (ffState.instances || []).filter((i: any) => i.id === filterInst || String(i.name || '').includes(filterInst))
+          : ffState.instances || [];
+        let bindingsList = Object.values(ffState.bindings || {}).map((b: any) => ({
+          accountId: b.accountId,
+          emp: empByAcc.get(b.accountId) || '',
+          email: b.email,
+          inst: b.ffInstanceId,
+          container: b.containerName,
+          museLogin: b.museLoginStatus || null,
+          googleLogin: b.googleLoginStatus || null,
+          googleLoggedInAt: b.googleLoggedInAt || null,
+        }));
+        if (filterInst) {
+          const instIds = new Set(instances.map((i: any) => i.id));
+          bindingsList = bindingsList.filter((b) => instIds.has(b.inst) || b.inst === filterInst);
+        }
+        if (filterKw) {
+          bindingsList = bindingsList.filter(
+            (b) =>
+              String(b.accountId).includes(filterKw) ||
+              String(b.email || '').toLowerCase().includes(filterKw) ||
+              String(b.emp || '').toLowerCase().includes(filterKw) ||
+              String(b.container || '').toLowerCase().includes(filterKw),
+          );
+        }
         return {
-          ...ffState,
+          settings: ffState.settings,
+          resolvedExecutablePath: ffState.resolvedExecutablePath,
+          executableExists: ffState.executableExists,
+          editionWarning: ffState.editionWarning || null,
+          instances,
           bindingsCount: Object.keys(ffState.bindings || {}).length,
-          bindingsSummary: Object.values(ffState.bindings || {}).slice(0, 300).map((b: any) => ({
-            accountId: b.accountId,
-            emp: empByAcc.get(b.accountId) || '',
-            email: b.email,
-            inst: b.ffInstanceId,
-            container: b.containerName,
-            loginCheck: b.loginCheckStatus || null,
-          })),
+          filteredBindingsCount: bindingsList.length,
+          bindingsSummary: bindingsList.slice(0, 300),
         };
       }
       if (action === 'update_settings') {
@@ -249,8 +310,8 @@ export function createExtraHandlers(ctx: AiApiSharedCtx): Record<string, (body: 
 
       if (action === 'assign_accounts') {
         const { workers } = body?.employees || body?.group ? await ctx.resolveKeys(body) : { workers: [] };
-        const ids = parseAccountIds(body, workers);
-        if (!ids.length) throw new Error('请指定要分配的账号（employees 或 accountIds）');
+        const ids = await resolveFirefoxAccountIds(body, workers);
+        if (!ids.length) throw new Error('请指定要分配的账号（employees / accountIds / emails）');
         const list: Array<{ accountId: number; email: string; preferredLabel?: string }> = [];
         for (const id of ids) {
           const w = workers.find((x) => x.accountId === id);
@@ -269,13 +330,13 @@ export function createExtraHandlers(ctx: AiApiSharedCtx): Record<string, (body: 
       if (action === 'unassign_accounts') {
         if (body?.confirm !== true) throw new Error('取消分配容器需要传入 confirm: true');
         const { workers } = body?.employees || body?.group ? await ctx.resolveKeys(body) : { workers: [] };
-        const ids = parseAccountIds(body, workers);
+        const ids = await resolveFirefoxAccountIds(body, workers);
         return firefoxPoolManager.unassignAccounts(ids);
       }
       if (action === 'open_tab' || action === 'open_login_helper') {
         const { workers } = body?.employees ? await ctx.resolveKeys(body) : { workers: [] };
-        const ids = parseAccountIds(body, workers);
-        if (!ids.length) throw new Error('请指定账号');
+        const ids = await resolveFirefoxAccountIds(body, workers);
+        if (!ids.length) throw new Error('请指定账号（employees / accountId / accountIds / email / emails）');
         if (action === 'open_login_helper') {
           return firefoxPoolManager.openAccountLoginHelper(
             ids[0],
@@ -293,12 +354,12 @@ export function createExtraHandlers(ctx: AiApiSharedCtx): Record<string, (body: 
       }
       if (action === 'close_tabs') {
         const { workers } = body?.employees || body?.group ? await ctx.resolveKeys(body) : { workers: [] };
-        const ids = parseAccountIds(body, workers);
+        const ids = await resolveFirefoxAccountIds(body, workers);
         return { closed: await firefoxPoolManager.closeAccountTabs(ids) };
       }
       if (action === 'check_login') {
         const { workers } = body?.employees || body?.group ? await ctx.resolveKeys(body) : { workers: [] };
-        const ids = parseAccountIds(body, workers).slice(0, 20);
+        const ids = (await resolveFirefoxAccountIds(body, workers)).slice(0, 20);
         if (!ids.length) throw new Error('请指定要检测登录态的账号');
         const job = ctx.startBgJob('ff_check_login', async () => {
           const results: any[] = [];
@@ -322,11 +383,54 @@ export function createExtraHandlers(ctx: AiApiSharedCtx): Record<string, (body: 
           }
           return { total: ids.length, results };
         });
-        return { jobId: job.id, total: ids.length, tip: '正在后台检测登录态，用 hedra_job 查看结果。' };
+        return { jobId: job.id, total: ids.length, tip: '正在后台检测 Muse 登录态，用 hedra_job 查看结果。' };
+      }
+      if (action === 'check_google_login') {
+        const { workers } = body?.employees || body?.group ? await ctx.resolveKeys(body) : { workers: [] };
+        const ids = (await resolveFirefoxAccountIds(body, workers)).slice(0, 20);
+        if (!ids.length) throw new Error('请指定要检测 Google 登录态的账号');
+        const job = ctx.startBgJob('ff_check_google_login', async () => {
+          const results: any[] = [];
+          for (const id of ids) {
+            try {
+              const r = await checkFirefoxGoogleLogin(id);
+              results.push({ accountId: id, ...r });
+            } catch (e: any) {
+              results.push({ accountId: id, status: 'unknown', error: String(e?.message || e) });
+            }
+          }
+          return { total: ids.length, results };
+        });
+        return { jobId: job.id, total: ids.length, tip: '正在后台检测火狐容器 Google 登录态，用 hedra_job 查看结果。' };
+      }
+      if (action === 'login_google') {
+        const { workers } = body?.employees || body?.group ? await ctx.resolveKeys(body) : { workers: [] };
+        const ids = (await resolveFirefoxAccountIds(body, workers)).slice(0, 10);
+        if (!ids.length) throw new Error('请指定要登录 Google 的账号');
+        const job = ctx.startBgJob('ff_login_google', async () => {
+          const out: any[] = [];
+          for (const id of ids) {
+            out.push({
+              accountId: id,
+              ...(await loginFirefoxGoogleAccount(id, {
+                focusWindow: Boolean(body?.focusWindow),
+                closeTabAfterLogin: Boolean(body?.closeTabAfterLogin),
+                timeoutSec: body?.timeoutSec != null ? Number(body.timeoutSec) : undefined,
+              })),
+            });
+          }
+          return out;
+        });
+        return { jobId: job.id, total: ids.length, tip: '正在火狐容器后台自动登录 Google，用 hedra_job 查看结果。' };
+      }
+      if (action === 'cancel_login_google') {
+        const { workers } = body?.employees || body?.group ? await ctx.resolveKeys(body) : { workers: [] };
+        const ids = await resolveFirefoxAccountIds(body, workers);
+        return cancelFirefoxGoogleLogin(ids.length ? ids : undefined);
       }
       if (action === 'sync_muse_login') {
         const { workers } = body?.employees ? await ctx.resolveKeys(body) : { workers: [] };
-        const ids = parseAccountIds(body, workers);
+        const ids = await resolveFirefoxAccountIds(body, workers);
         if (!ids.length) throw new Error('请指定账号');
         const job = ctx.startBgJob('ff_sync_muse_login', async () => {
           const out: any[] = [];
@@ -346,7 +450,7 @@ export function createExtraHandlers(ctx: AiApiSharedCtx): Record<string, (body: 
       }
       if (action === 'cancel_sync_muse_login') {
         const { workers } = body?.employees ? await ctx.resolveKeys(body) : { workers: [] };
-        const ids = parseAccountIds(body, workers);
+        const ids = await resolveFirefoxAccountIds(body, workers);
         return cancelFirefoxMuseSyncLogin(ids.length ? ids : undefined);
       }
       if (action === 'batch_signup_state') {

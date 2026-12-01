@@ -139,7 +139,12 @@ export default function CopyExtensionsModal({
                                 <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                     {ext.icon && (
                                         <img
-                                            src={`file://${ext.icon}`}
+                                            src={(() => {
+                                                const normalized = String(ext.icon).replace(/\\/g, '/');
+                                                return normalized.startsWith('file://')
+                                                    ? normalized
+                                                    : `file://${normalized.startsWith('/') ? '' : '/'}${normalized}`;
+                                            })()}
                                             alt=""
                                             style={{ width: 16, height: 16 }}
                                             onError={(e) => {

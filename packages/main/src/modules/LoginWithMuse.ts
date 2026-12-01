@@ -19,6 +19,7 @@ import {
 } from './LoginCommon';
 import totp from 'totp-generator';
 import { lowDb } from '@main/lowdb';
+import { findCachedWindowsChromePidByUserDataDir, listWindowsProcesses } from '@main/helpers/win32ProcessHelper';
 import { performGoogleAccountLogin } from './LoginWithGmail';
 import {
   ensureOutlookReadyAndSnapshot,
@@ -100,15 +101,20 @@ function randomInt(min: number, max: number): number {
 }
 
 function findAliveProfilePid(userDataDir: string, email: string): number | undefined {
-  try {
-    const lockPath = path.join(userDataDir, 'SingletonLock');
-    const lockTarget = readlinkSync(lockPath);
-    const lockPid = Number(lockTarget.slice(lockTarget.lastIndexOf('-') + 1));
-    if (Number.isInteger(lockPid) && lockPid > 0 && isPidAlive(lockPid)) {
-      return lockPid;
+  if (process.platform === 'win32') {
+    const winPid = findCachedWindowsChromePidByUserDataDir(userDataDir);
+    if (winPid && isPidAlive(winPid)) return winPid;
+  } else {
+    try {
+      const lockPath = path.join(userDataDir, 'SingletonLock');
+      const lockTarget = readlinkSync(lockPath);
+      const lockPid = Number(lockTarget.slice(lockTarget.lastIndexOf('-') + 1));
+      if (Number.isInteger(lockPid) && lockPid > 0 && isPidAlive(lockPid)) {
+        return lockPid;
+      }
+    } catch {
+      // SingletonLock 不存在或不是符号链接
     }
-  } catch {
-    // SingletonLock 不存在或不是符号链接
   }
 
   const mappedPid = emailToPidMap.get(email);
@@ -139,8 +145,22 @@ async function findDebugPortForExistingChrome(userDataDir: string, pid: number):
     }
   }
 
-  // 2) macOS / Linux 下通过 ps 命令行提取 --remote-debugging-port
-  if (process.platform !== 'win32') {
+  // 2) 通过进程命令行提取 --remote-debugging-port（支持 Windows 与 macOS / Linux）
+  if (process.platform === 'win32') {
+    try {
+      const procs = await listWindowsProcesses();
+      const cmd = procs.find((p) => p.pid === pid)?.commandLine || '';
+      const match = cmd.match(/--remote-debugging-port=(\d+)/i);
+      if (match) {
+        const port = Number(match[1]);
+        if (Number.isInteger(port) && port > 0 && (await checkPortAvailable(port, 2500))) {
+          return port;
+        }
+      }
+    } catch {
+      // 忽略进程查询异常
+    }
+  } else {
     try {
       const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'command='], {
         timeout: 4000,
@@ -409,7 +429,7 @@ export async function attachOrLaunchMuseBrowserSession(
       // 后台静默模式：不把已打开的浏览器拉到前台，交给焦点保安；关闭后台模式时保持原来的“恢复可见”行为
       if (useBgExisting) {
         protectBrowserPid(existingPid, 'soft');
-      } else if (process.platform === 'darwin') {
+      } else if (process.platform === 'darwin' || process.platform === 'win32') {
         void runBrowserWindowNative(['activate-app', String(existingPid)]).catch(() => {});
       }
 

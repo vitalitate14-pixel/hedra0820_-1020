@@ -9,6 +9,7 @@ import RichNoteEditor from '../components/RichNoteEditor';
 import ColorableTag from '../components/ColorableTag';
 import { AccountExtensionIcons, AccountHistoryBadge } from '../components/AccountExtensionIcons';
 import { stripOrdTags } from '@renderer/utils/tags';
+import { buildGroupedRunMenuItems } from '../components/AiPlatformRunBar';
 
 const statusColors: Record<string, string> = {
     waiting: '#f59e0b', running: '#3b82f6', waiting_for_action: '#f97316', error: '#ef4444', success: '#22c55e',
@@ -519,12 +520,16 @@ export default function AccountDetailPanel({
                     onClick={() => IPC.send('toggleNoteWidget', { email: account.email, systemDir: account.directory })} block>置顶备注</Button>
                 <Button icon={<Icon icon="mdi:close-circle-outline" width={16} />}
                     onClick={() => onCloseBrowser(account.id)} block>关闭浏览器</Button>
-                <Dropdown menu={{
-                    items: runOrder.map(type => ({
-                        key: type, label: runConfig[type]?.tooltip || type,
-                        onClick: () => onRun(account.id, type), disabled: !runFlag,
-                    }))
-                }}>
+                <Dropdown
+                    menu={{
+                        items: buildGroupedRunMenuItems({
+                            email: account.email,
+                            runConfig,
+                            runFlag,
+                            onRun: (type) => onRun(account.id, type),
+                        }),
+                    }}
+                >
                     <Button type="primary" ghost icon={<Icon icon="mdi:play-circle-outline" width={16} />} block>
                         运行任务 <Icon icon="mdi:chevron-down" width={14} />
                     </Button>

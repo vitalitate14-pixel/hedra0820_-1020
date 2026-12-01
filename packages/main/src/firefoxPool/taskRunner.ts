@@ -333,7 +333,7 @@ async function isGoogleLoggedInByTabs(accountId: number): Promise<boolean> {
   const tabs = await firefoxPoolManager.listTabsForAccount(accountId);
   return tabs.some((t) => {
     const u = String(t.url || '');
-    if (/^https?:\/\/myaccount\.google\.com/i.test(u)) return true;
+    if (/^https?:\/\/myaccount\.google\.com(?!\/intro(?:\/|$|\?))/i.test(u)) return true;
     if (/^https?:\/\/mail\.google\.com\/mail\/u\/\d+/i.test(u) && !/accounts\.google\.com/i.test(u)) return true;
     return false;
   });
@@ -350,50 +350,228 @@ async function findTabByHost(accountId: number, hostRegex: RegExp) {
   });
 }
 
-async function detectFirefoxGoogleBlocker(ffInstanceId: string, tabId: number): Promise<string | null> {
+async function detectFirefoxGoogleBlocker(
+  ffInstanceId: string,
+  tabId: number,
+  opts?: { allowManualRecaptcha?: boolean; hasTotp?: boolean },
+): Promise<string | null> {
+  const allowManualRecaptcha = Boolean(opts?.allowManualRecaptcha);
+  const hasTotp = opts?.hasTotp !== false;
   return execInTab<string | null>(
     ffInstanceId,
     tabId,
     `
     const href = location.href || '';
-    if (!href.includes('accounts.google.com')) return null;
+    const host = location.hostname || '';
+    const path = location.pathname || '';
+    if (!/(?:accounts|myaccount|gds|consent)\\.google\\.com$/i.test(host)) return null;
+
+    const allowManualRecaptcha = ${allowManualRecaptcha ? 'true' : 'false'};
+    const hasTotp = ${hasTotp ? 'true' : 'false'};
+
     const isVis = (el) => {
       if (!el) return false;
-      const st = getComputedStyle(el);
-      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const st = getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        cur = cur.parentElement;
+      }
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     };
-    const hasInput = Boolean(
-      Array.from(document.querySelectorAll('input[type="password"], input[name="Passwd"], input[type="email"], input#identifierId, input#totpPin, input[name="totpPin"]')).find(isVis),
+
+    // 0) 登录后可选资料补充页（gds.google.com / interstitials / speedbump / 住址/辅助邮箱/简化登录）：自动点多语言跳过或直跳个人资料页
+    const SKIP_RE = /^\\s*(?:跳过|跳過|略過|暂不|暫不|暂时不要|暫時不要|以后再说|以後再說|稍后再说|稍後再說|稍后|稍後|不用了|不，谢谢|不，謝謝|以后提醒我|以後提醒我|取消|Skip|Not now|No thanks|No, thanks|Remind me later|Maybe later|Cancel|スキップ|後で|今はしない|건너뛰기|나중에|Omitir|Saltar|Ahora no|Pular|Ignorar|Agora não|Passer|Pas maintenant|Non merci|Überspringen|Nicht jetzt|Nein danke|Salta|Non ora|Overslaan|Niet nu|Pomiń|Nie teraz|Пропустить|Не сейчас|Bỏ qua|Để sau|Lewati|Atla|Şimdi değil|ข้าม)\\s*$/i;
+    const isPostLoginOptional =
+      host === 'gds.google.com' ||
+      (host === 'myaccount.google.com' &&
+        /^\\/(?:u\\/\\d+\\/)?(?:interstitials|signinoptions\\/recovery-options-collection|recovery-options-collection)(?:\\/|$)/.test(path));
+    if (!path.includes('/challenge/') && (isPostLoginOptional || path.includes('/speedbump'))) {
+      const skipBtn = Array.from(document.querySelectorAll('button, a, [role="button"], [role="link"]')).find(
+        (el) => isVis(el) && !el.disabled && SKIP_RE.test((el.innerText || el.textContent || '').trim()),
+      );
+      if (skipBtn) {
+        try { skipBtn.click(); } catch (_) {}
+        return null;
+      }
+      if (isPostLoginOptional) {
+        location.href = 'https://myaccount.google.com/personal-info?hl=zh-CN';
+        return null;
+      }
+    }
+
+    if (host !== 'accounts.google.com') return null;
+
+    const text = (document.body?.innerText || '').replace(/\\s+/g, ' ').slice(0, 2000);
+    const headings = Array.from(document.querySelectorAll('h1, [role="heading"]'))
+      .filter(isVis)
+      .map((el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim())
+      .join(' ');
+
+    // 1) Google 偶发「出了点问题 / Something went wrong」临时报错页：自动点「下一步/重试」最多 3 次
+    const hasAuthInput = Boolean(
+      Array.from(
+        document.querySelectorAll(
+          'input[type="password"], input[name="Passwd"], input[type="email"], input#identifierId, input[name="identifier"], input#totpPin, input[name="totpPin"]',
+        ),
+      ).find(isVis),
     );
-    if (hasInput) {
-      const errTxt = (document.body?.innerText || '').slice(0, 1000);
-      if (/找不到您的 Google 账号|找不到您的 Google 帳戶|Couldn['’]t find your Google Account|该账号已被删除|account was deleted/i.test(errTxt)) {
-        return '账号已注销：Google 提示账号不存在或已被删除';
+    const isTransientErr =
+      /\\/(?:unknownerror|error)(?:\\/|$)/i.test(path) ||
+      (!hasAuthInput &&
+        /(出了点问题|出了點問題|发生错误|發生錯誤|Something went wrong|Sorry,\\s*something went wrong|Une erreur s.?est produite|Se ha producido un error|Ein Fehler ist aufgetreten|Si è verificato un errore|問題が発生しました|문제가 발생했습니다|Произошла ошибка)/i.test(
+          text,
+        ));
+    if (isTransientErr) {
+      const tries = Number(window.__HEDRA_FF_ERR_RETRY__ || 0);
+      if (tries < 3) {
+        window.__HEDRA_FF_ERR_RETRY__ = tries + 1;
+        const nextBtn = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"]')).find(
+          (el) =>
+            isVis(el) &&
+            !el.disabled &&
+            /^(下一步|继续|繼續|重试|重試|再试一次|再試一次|Next|Try again|Retry|Continue)$/i.test(
+              (el.innerText || el.textContent || '').trim(),
+            ),
+        );
+        if (nextBtn) {
+          try { nextBtn.click(); } catch (_) {}
+          return null;
+        }
+      }
+      return '登录异常：Google 页面反复提示「出了点问题」';
+    }
+
+    // 2) 人机验证（含嵌入在邮箱/密码页里的可见图片验证码与非隐形 reCAPTCHA）
+    // 注意：人机验证页绝不能自动点击「试试其他方式」（否则会被 Google 踢进无法登录/账号恢复页）！
+    const captchaEls = Array.from(
+      document.querySelectorAll(
+        '#captchaimg, img[src*="/Captcha?"], input[name="ca"], iframe[src*="recaptcha"][src*="anchor"]:not([src*="size=invisible"]), iframe[src*="recaptcha"][src*="bframe"]',
+      ),
+    );
+    const captchaVisible = captchaEls.some((el) => {
+      if (!isVis(el)) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 30 || r.height <= 30) return false;
+      return r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+    });
+    const hasPwdOrTotpVis = Boolean(
+      Array.from(document.querySelectorAll('input[type="password"], input[name="Passwd"], input#totpPin, input[name="totpPin"]')).find(isVis),
+    );
+    const isRecaptchaPage =
+      !hasPwdOrTotpVis &&
+      (path.includes('/challenge/recaptcha') ||
+        captchaVisible ||
+        (path.includes('/challenge/') && /人机验证|人機驗證|不是机器人|不是機器人|not a robot|prove you.?re not a robot/i.test(text)));
+    if (isRecaptchaPage) {
+      if (!allowManualRecaptcha) {
+        return '人机验证：Google 要求人机验证，已跳过';
+      }
+      // 已开启人工处理人机验证：停留在当前页面等待用户手动点选对勾，绝不触发后续「试试其他方式」
+      return '__WAIT_MANUAL_RECAPTCHA__';
+    }
+
+    // 3) 账号已被删除 / 已停用 / 不存在（多语言标题 + 邮箱框 aria-invalid）
+    const DELETED_RE =
+      /(?:账号|帐号|帳號|帳戶|账户)(?:已被|已遭|已)(?:删除|刪除|注销|註銷|停用)|account (?:was |has been )?(?:recently )?(?:deleted|disabled|suspended)|this account (?:was|has been) (?:recently )?(?:deleted|disabled)|アカウント(?:は|が)?削除されました|계정이 삭제|cuenta (?:se ha )?eliminad[ao]|compte supprimé|konto gelöscht|аккаунт удален/i;
+    if (DELETED_RE.test(headings) || DELETED_RE.test(text)) {
+      return '账号已注销：Google 提示该账号已被删除或停用';
+    }
+
+    // 4) 密码错误 / 账号不存在 / 2FA 错误或未配置（有输入框时的精确校验）
+    if (hasAuthInput) {
+      const invalidEmail = document.querySelector('#identifierId[aria-invalid="true"], input[name="identifier"][aria-invalid="true"]');
+      if (
+        (invalidEmail && isVis(invalidEmail)) ||
+        /找不到您的 Google 账号|找不到您的 Google 帳戶|Couldn['’]t find your Google Account|请输入有效的电子邮件地址|Enter a valid email/i.test(text)
+      ) {
+        return '账号不存在：Google 提示找不到该账号或邮箱无效';
+      }
+
+      const invalidPwd = document.querySelector('input[type="password"][aria-invalid="true"], input[name="Passwd"][aria-invalid="true"]');
+      if (
+        (invalidPwd && isVis(invalidPwd)) ||
+        (path.includes('/challenge/pwd') &&
+          /(?:密码|密碼)(?:错误|錯誤|不正确|不正確)|(?:您的|你的|您輸入的|您输入的)?(?:密码|密碼)\\s*(?:在\\s*.{0,30}?(?:前|之前)\\s*)?(?:发生了更改|已被更改|已更改|已變更|不正确|不正確)|wrong password|incorrect password|(?:your )?password (?:was|has been) changed|Try again or click Forgot password/i.test(
+            text,
+          ))
+      ) {
+        return '密码错误：密码不正确或已被更改';
+      }
+
+      const totpInput = document.querySelector('input#totpPin, input[name="totpPin"]');
+      if (totpInput && isVis(totpInput)) {
+        if (!hasTotp) {
+          return '二步验证码未配置！但却要输入二步验证码！';
+        }
+        const totpExhausted = document.documentElement?.dataset?.hedraFfTotpExhausted === 'true';
+        const totpAlertText = Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"]'))
+          .map((el) => el.innerText || '')
+          .join(' ');
+        const totpFailed =
+          totpInput.getAttribute('aria-invalid') === 'true' ||
+          /验证码错误|驗證碼錯誤|Wrong code|Try again/i.test(totpAlertText);
+        if (totpExhausted && totpFailed) {
+          return '二步验证码错误！';
+        }
       }
       return null;
     }
-    const canSwitch2FA = Boolean(
-      Array.from(document.querySelectorAll('[data-challengetype="6"], button, [role="button"]')).find((el) => {
-        if (!isVis(el)) return false;
-        if (el.getAttribute('data-challengetype') === '6') return true;
-        const t = (el.innerText || '').trim();
-        return /^(试试其他|尝试其他|其他登录方式|其他登入方式|改用其他|嘗試其他|使用其他方式|Try another way|More ways to verify)/i.test(t)
-          || /Google Authenticator|身份验证器|驗證器|verification code from/i.test(t);
-      }),
-    );
-    if (canSwitch2FA) return null;
 
-    const text = (document.body?.innerText || '').slice(0, 1500);
-    if (/扫描.*二维码|扫.*二维码|使用.*手机.*扫描|Scan.*QR\\s*code|QR\\s*code/i.test(text) || href.includes('challenge/qr')) {
+    // 5) 无法登录 / Google 无法验证此账号归您所有（含「恢复账号」页、/signin/rejected）
+    if (
+      /\\/(?:rejected|ootp|recovery)(?:\\/|$)/i.test(path) ||
+      /(?:无法登录|無法登入|Couldn['’]t sign you in)/i.test(headings) ||
+      /Google\\s*无法验证此账号归您所有|Google\\s*無法驗證這個帳戶是您所有|Google\\s*couldn['’]t verify this account belongs to you|couldn['’]t verify it['’]s you|前往[“"「]?账号恢复[”"」]?页面|前往[“"「]?帳戶救援[”"」]?頁面|Account recovery/i.test(
+        text,
+      )
+    ) {
+      return '无法登录：Google 无法验证此账号归您所有';
+    }
+
+    // 6) 若存在可切换到 2FA（身份验证器 / 试试其他方式）的按钮，先自动点切换，不误判阻断
+    const tryOtherRe =
+      /^(试试其他|尝试其他|其他登录方式|其他登入方式|改用其他|嘗試其他|使用其他方式|Try another way|More ways to verify|別の方法|다른 방법|otra manera|otra forma|outra forma|autre méthode|andere Option|altro metodo|другой способ|cara lain|başka bir yöntem)/i;
+    const authItem = Array.from(document.querySelectorAll('[data-challengetype="6"], li, div[role="link"], div[role="button"]')).find((el) => {
+      if (!isVis(el)) return false;
+      if (el.getAttribute('data-challengetype') === '6') return true;
+      const t = (el.innerText || '').trim();
+      return t.length < 90 && /Google Authenticator|身份验证器|驗證器|verification code from/i.test(t);
+    });
+    if (authItem && hasTotp) {
+      if (!window.__HEDRA_FF_CLICKED_TOTP_OPT__) {
+        window.__HEDRA_FF_CLICKED_TOTP_OPT__ = true;
+        try { authItem.click(); } catch (_) {}
+      }
+      return null;
+    }
+    const isTryOtherAllowedPath = /\\/challenge\\/(?:pk\\/|dp(?:\\/|$)|az(?:\\/|$)|qr(?:\\/|$)|selection(?:\\/|$))/i.test(path);
+    const tryOtherBtn = isTryOtherAllowedPath
+      ? Array.from(document.querySelectorAll('button, [role="button"], a')).find(
+          (el) => isVis(el) && !el.disabled && tryOtherRe.test((el.innerText || '').trim()),
+        )
+      : null;
+    if (tryOtherBtn && hasTotp && !window.__HEDRA_FF_CLICKED_TRY_OTHER__) {
+      window.__HEDRA_FF_CLICKED_TRY_OTHER__ = true;
+      try { tryOtherBtn.click(); } catch (_) {}
+      return null;
+    }
+
+    // 7) 不可自动通过的验证拦截（手机设备确认 / 短信验证 / 扫码验证 / 绑手机号）
+    if (/扫描.*二维码|扫.*二维码|使用.*手机.*扫描|Scan.*QR\\s*code|QR\\s*code/i.test(text) || path.includes('/challenge/qr')) {
       return '需要二维码验证：Google 登录需要手机扫描二维码';
     }
-    if (/该账号已被删除|账号已停用|account was deleted|Account disabled|Couldn['’]t find your Google Account/i.test(text)) {
-      return '账号已注销：Google 账号已删除或停用';
-    }
-    if (href.includes('challenge/iap')) {
+    if (path.includes('/challenge/iap')) {
       return '需要绑定手机号进行验证，无法自动登录！';
+    }
+    if (
+      /\\/challenge\\/(?:dp|az)(?:\\/|$)/.test(path) ||
+      /\\/challenge\\/ipp\\/(?:consent|verify)/.test(path) ||
+      (/(?:发送|發送|傳送|已向).{0,100}(?:通知|提示)/.test(text) && /(?:手机|手機|iPhone|iPad|Android)/i.test(text)) ||
+      /(?:check your phone|tap yes on your phone|sent a notification to|open the Gmail app)/i.test(text)
+    ) {
+      return '需要手机验证：Google 要求手机确认或短信验证，已跳过';
     }
     return null;
     `,
@@ -401,11 +579,15 @@ async function detectFirefoxGoogleBlocker(ffInstanceId: string, tabId: number): 
   ).catch(() => null);
 }
 
-async function inspectAccountGoogleBlockers(accountId: number, ffInstanceId: string): Promise<string | null> {
+async function inspectAccountGoogleBlockers(
+  accountId: number,
+  ffInstanceId: string,
+  opts?: { allowManualRecaptcha?: boolean; hasTotp?: boolean },
+): Promise<string | null> {
   const tabs = await firefoxPoolManager.listTabsForAccount(accountId);
   for (const t of tabs) {
-    if (!/accounts\.google\.com/i.test(String(t.url || ''))) continue;
-    const msg = await detectFirefoxGoogleBlocker(ffInstanceId, t.tabId);
+    if (!/(?:accounts|myaccount|gds|consent)\.google\.com/i.test(String(t.url || ''))) continue;
+    const msg = await detectFirefoxGoogleBlocker(ffInstanceId, t.tabId, opts);
     if (msg) return msg;
   }
   return null;
@@ -450,7 +632,15 @@ async function ensureGmailLoggedInTab(
     }
     if (/accounts\.google\.com/i.test(url)) {
       const hit = await detectFirefoxGoogleBlocker(ffInstanceId, gmailTabId);
-      if (hit) {
+      if (hit === '__WAIT_MANUAL_RECAPTCHA__') {
+        blockerReason = '';
+        blockerSince = 0;
+        if (!notifiedManual) {
+          notifiedManual = true;
+          renderLog(`[FirefoxTask] ${account.email} 检测到人机验证，等待手动勾选验证…`, 'warn');
+          callbacks?.onWaitingForActions?.('检测到人机验证，请在火狐窗口手动勾选验证');
+        }
+      } else if (hit) {
         if (blockerReason !== hit) {
           blockerReason = hit;
           blockerSince = Date.now();
@@ -1742,9 +1932,21 @@ export async function finishPostOtpStepsInTab(
   throw new Error('进入 Muse 主界面超时，请检查该火狐容器窗口');
 }
 
-async function runGmailTask(account: Account, callbacks: LoginCallbacks | undefined, isAborted: () => boolean) {
+const FIREFOX_GOOGLE_LOGIN_URL =
+  'https://accounts.google.com/ServiceLogin?hl=zh-CN&continue=https%3A%2F%2Fmyaccount.google.com%2Fpersonal-info';
+const FIREFOX_GOOGLE_CHECK_URL = 'https://myaccount.google.com/personal-info?hl=zh-CN';
+
+async function runGmailTask(
+  account: Account,
+  callbacks: LoginCallbacks | undefined,
+  isAborted: () => boolean,
+  onOpenedTab?: (ffInstanceId: string, tabId?: number) => void,
+) {
+  if (!firefoxPoolManager.getBinding(account.id)) {
+    await firefoxPoolManager.assignAccounts([{ accountId: account.id, email: account.email }]);
+  }
   const openRes = await firefoxPoolManager.armLoginHelperForAccount(account.id, {
-    url: 'https://accounts.google.com/ServiceLogin?hl=zh-CN',
+    url: FIREFOX_GOOGLE_LOGIN_URL,
     active: true,
     focusWindow: false,
     autoRedirectMuse: false,
@@ -1753,37 +1955,57 @@ async function runGmailTask(account: Account, callbacks: LoginCallbacks | undefi
   if (!openRes.ok || !openRes.ffInstanceId) {
     throw new Error(openRes.error || '打开 Firefox Google 登录容器失败');
   }
+  onOpenedTab?.(openRes.ffInstanceId, openRes.tabId);
 
-  const deadline = Date.now() + 10 * 60 * 1000;
+  const settings = await db.Settings.getSettings().catch(() => null);
+  const blockerOpts = {
+    allowManualRecaptcha: Boolean((settings as any)?.allowManualGoogleRecaptcha),
+    hasTotp: Boolean(String(account.twoFactorCode || '').trim()),
+  };
+
+  const startedAt = Date.now();
+  const deadline = startedAt + 10 * 60 * 1000;
   let notifiedWait = false;
   let blockerReason = '';
   let blockerSince = 0;
   while (!isAborted() && Date.now() < deadline) {
     if (await isGoogleLoggedInByTabs(account.id)) {
-      renderLog(`[FirefoxTask] ${account.email} Firefox 容器 Google 登录完成`, 'success');
-      callbacks?.onSuccess?.();
+      firefoxPoolManager.setAccountGoogleLoginCheck(account.id, 'logged_in');
+      renderLog(`[FirefoxTask] ${account.email} Firefox 容器 Google 邮箱登录完成`, 'success');
+      await callbacks?.onSuccess?.('火狐邮箱已登录');
       return;
     }
-    const hit = await inspectAccountGoogleBlockers(account.id, openRes.ffInstanceId);
-    if (hit) {
+    const hit = await inspectAccountGoogleBlockers(account.id, openRes.ffInstanceId, blockerOpts);
+    if (hit === '__WAIT_MANUAL_RECAPTCHA__') {
+      blockerReason = '';
+      blockerSince = 0;
+      if (!notifiedWait) {
+        notifiedWait = true;
+        renderLog(`[FirefoxTask] ${account.email} 检测到人机验证，已置前窗口等待手动勾选验证…`, 'warn');
+        callbacks?.onWaitingForActions?.('检测到人机验证，请在火狐窗口手动勾选验证');
+        await firefoxPoolManager.focusSpecificTab(openRes.ffInstanceId, openRes.tabId).catch(() => {});
+      }
+    } else if (hit) {
       if (blockerReason !== hit) {
         blockerReason = hit;
         blockerSince = Date.now();
-      } else if (Date.now() - blockerSince >= 4500) {
+      } else if (Date.now() - blockerSince >= 2500) {
+        firefoxPoolManager.setAccountGoogleLoginCheck(account.id, 'login_required');
         throw new Error(hit);
       }
     } else {
       blockerReason = '';
       blockerSince = 0;
     }
-    if (!notifiedWait && Date.now() - (deadline - 10 * 60 * 1000) > 28_000) {
+    if (!notifiedWait && Date.now() - startedAt > 28_000) {
       notifiedWait = true;
       renderLog(`[FirefoxTask] ${account.email} 等待在 Firefox 容器中完成 Google 验证…`, 'warn');
-      callbacks?.onWaitingForActions?.();
+      callbacks?.onWaitingForActions?.('等待在 Firefox 容器中完成 Google 验证');
     }
     await sleep(1200);
   }
   if (!isAborted()) {
+    firefoxPoolManager.setAccountGoogleLoginCheck(account.id, 'login_required');
     throw new Error('Firefox 容器 Google 登录超时');
   }
 }
@@ -3179,6 +3401,7 @@ export function launchFirefoxContainerTask(
   let closedManually = false;
   let taskDone = false;
   let everConnected = false;
+  let gmailTabRef: { ffInstanceId: string; tabId: number } | null = null;
   const startedAt = Date.now();
 
   const isAborted = () => aborted || closedManually;
@@ -3186,7 +3409,9 @@ export function launchFirefoxContainerTask(
   void (async () => {
     try {
       if (type === 'gmail') {
-        await runGmailTask(account, callbacks, isAborted);
+        await runGmailTask(account, callbacks, isAborted, (ffInstId, tabId) => {
+          if (tabId) gmailTabRef = { ffInstanceId: ffInstId, tabId };
+        });
       } else if (type === 'muse') {
         await runMuseSignupTask(account, callbacks, options, isAborted);
       } else if (type === 'muse_invite') {
@@ -3234,6 +3459,12 @@ export function launchFirefoxContainerTask(
     },
     closeBrowser: async () => {
       closedManually = true;
+      if (type === 'gmail' && gmailTabRef) {
+        await firefoxPoolManager
+          .closeTabInInstance(gmailTabRef.ffInstanceId, gmailTabRef.tabId)
+          .catch(() => false);
+        return;
+      }
       await firefoxPoolManager.closeAccountTabs([account.id]).catch(() => 0);
     },
   };
@@ -3689,5 +3920,203 @@ export async function syncFirefoxMuseLoginFromChrome(
     if (!succeeded && syncTab && (opts?.closeTabAfterLogin || isAborted())) {
       await firefoxPoolManager.closeAccountTabs([accountId]).catch(() => 0);
     }
+  }
+}
+
+const activeGoogleLoginAborts = new Map<number, { aborted: boolean }>();
+
+export function cancelFirefoxGoogleLogin(accountIds?: number[]): { ok: boolean; cancelled: number } {
+  const targets =
+    Array.isArray(accountIds) && accountIds.length > 0
+      ? accountIds.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      : Array.from(activeGoogleLoginAborts.keys());
+
+  let cancelled = 0;
+  for (const accId of targets) {
+    const h = activeGoogleLoginAborts.get(accId);
+    if (h && !h.aborted) {
+      h.aborted = true;
+      cancelled += 1;
+    }
+  }
+  return { ok: true, cancelled };
+}
+
+/**
+ * 在指定账号的 Firefox 专属容器内自动登录 Google / Gmail 邮箱（自动填邮箱、密码、实时 2FA，独立于 Muse 同步登录）
+ */
+export async function loginFirefoxGoogleAccount(
+  accountId: number,
+  opts?: { focusWindow?: boolean; closeTabAfterLogin?: boolean; timeoutSec?: number },
+): Promise<{ ok: boolean; alreadyLoggedIn?: boolean; aborted?: boolean; error?: string }> {
+  const acc = await db.Account.getAccountById(accountId).catch(() => null);
+  if (!acc?.email) {
+    return { ok: false, error: '未在账号库中找到该账号' };
+  }
+  if (!firefoxPoolManager.getBinding(accountId)) {
+    await firefoxPoolManager.assignAccounts([{ accountId, email: acc.email }]);
+  }
+
+  const prevAbort = activeGoogleLoginAborts.get(accountId);
+  if (prevAbort) prevAbort.aborted = true;
+  const abortHandle = { aborted: false };
+  activeGoogleLoginAborts.set(accountId, abortHandle);
+  const isAborted = () => abortHandle.aborted;
+
+  let openedTab: { ffInstanceId: string; tabId?: number } | null = null;
+  let succeeded = false;
+  const timeoutMs = Math.max(30, Math.min(600, Number(opts?.timeoutSec) || 180)) * 1000;
+
+  try {
+    // 若容器内已存在已登录 Google 的页面，直接标记成功
+    if (await isGoogleLoggedInByTabs(accountId)) {
+      firefoxPoolManager.setAccountGoogleLoginCheck(accountId, 'logged_in');
+      succeeded = true;
+      return { ok: true, alreadyLoggedIn: true };
+    }
+
+    const openRes = await firefoxPoolManager.armLoginHelperForAccount(accountId, {
+      url: FIREFOX_GOOGLE_LOGIN_URL,
+      active: true,
+      focusWindow: Boolean(opts?.focusWindow),
+      autoRedirectMuse: false,
+      reuseOnlySameHost: true,
+    });
+    if (!openRes.ok || !openRes.ffInstanceId) {
+      return { ok: false, error: openRes.error || '打开 Firefox Google 登录容器失败' };
+    }
+    openedTab = { ffInstanceId: openRes.ffInstanceId, tabId: openRes.tabId };
+
+    const settings = await db.Settings.getSettings().catch(() => null);
+    const blockerOpts = {
+      allowManualRecaptcha: Boolean((settings as any)?.allowManualGoogleRecaptcha),
+      hasTotp: Boolean(String(acc.twoFactorCode || '').trim()),
+    };
+
+    const deadline = Date.now() + timeoutMs;
+    let blockerReason = '';
+    let blockerSince = 0;
+    let focusedForCaptcha = false;
+
+    while (!isAborted() && Date.now() < deadline) {
+      if (await isGoogleLoggedInByTabs(accountId)) {
+        firefoxPoolManager.setAccountGoogleLoginCheck(accountId, 'logged_in');
+        succeeded = true;
+        await sleep(900);
+        if (opts?.closeTabAfterLogin && openedTab?.tabId && !isAborted()) {
+          await firefoxPoolManager
+            .closeTabInInstance(openedTab.ffInstanceId, openedTab.tabId)
+            .catch(() => false);
+        }
+        renderLog(`[FirefoxGoogle] ${acc.email} 火狐容器 Google 邮箱登录成功`, 'success');
+        return { ok: true };
+      }
+
+      const hit = await inspectAccountGoogleBlockers(accountId, openRes.ffInstanceId, blockerOpts);
+      if (hit === '__WAIT_MANUAL_RECAPTCHA__') {
+        blockerReason = '';
+        blockerSince = 0;
+        if (!focusedForCaptcha) {
+          focusedForCaptcha = true;
+          renderLog(`[FirefoxGoogle] ${acc.email} 检测到人机验证，已置前窗口等待手动勾选验证…`, 'warn');
+          await firefoxPoolManager.focusSpecificTab(openRes.ffInstanceId, openRes.tabId).catch(() => {});
+        }
+      } else if (hit) {
+        if (blockerReason !== hit) {
+          blockerReason = hit;
+          blockerSince = Date.now();
+        } else if (Date.now() - blockerSince >= 2500) {
+          firefoxPoolManager.setAccountGoogleLoginCheck(accountId, 'login_required');
+          return { ok: false, error: hit };
+        }
+      } else {
+        blockerReason = '';
+        blockerSince = 0;
+      }
+
+      await sleep(1100);
+    }
+
+    if (isAborted()) {
+      return { ok: false, aborted: true, error: '已停止登录' };
+    }
+    firefoxPoolManager.setAccountGoogleLoginCheck(accountId, 'login_required');
+    return { ok: false, error: '等待 Google 邮箱登录超时（可能卡在验证码或人工确认页）' };
+  } catch (e: any) {
+    if (isAborted()) return { ok: false, aborted: true, error: '已停止登录' };
+    const errMsg = String(e?.message || e || '火狐登录谷歌失败');
+    renderLog(`[FirefoxGoogle] ${acc.email} 登录失败: ${errMsg}`, 'error');
+    return { ok: false, error: errMsg };
+  } finally {
+    if (activeGoogleLoginAborts.get(accountId) === abortHandle) {
+      activeGoogleLoginAborts.delete(accountId);
+    }
+    if (!succeeded && openedTab?.tabId && (isAborted() || opts?.closeTabAfterLogin)) {
+      await firefoxPoolManager
+        .closeTabInInstance(openedTab.ffInstanceId, openedTab.tabId)
+        .catch(() => false);
+    }
+  }
+}
+
+/**
+ * 核验指定账号的 Firefox 容器当前是否真正处于 Google 邮箱登录态（独立于 Muse 检测，不影响 Muse 标签页）
+ */
+export async function checkFirefoxGoogleLogin(
+  accountId: number,
+  opts?: { closeTabAfterCheck?: boolean },
+): Promise<{ status: 'logged_in' | 'login_required' | 'unknown'; error?: string }> {
+  const binding = firefoxPoolManager.getBinding(accountId);
+  if (!binding) {
+    return { status: 'unknown', error: '该账号尚未绑定 Firefox 容器' };
+  }
+  try {
+    if (await isGoogleLoggedInByTabs(accountId)) {
+      firefoxPoolManager.setAccountGoogleLoginCheck(accountId, 'logged_in');
+      return { status: 'logged_in' };
+    }
+    const opened = await firefoxPoolManager.openSecondTabInContainer(accountId, FIREFOX_GOOGLE_CHECK_URL, {
+      active: false,
+      focusWindow: false,
+      reuseOnlySameHost: true,
+    });
+    if (!opened.ok || !opened.ffInstanceId || !opened.tabId) {
+      firefoxPoolManager.setAccountGoogleLoginCheck(accountId, 'unknown');
+      return { status: 'unknown', error: opened.error || '无法打开检测标签页' };
+    }
+
+    const deadline = Date.now() + 24_000;
+    let status: 'logged_in' | 'login_required' | 'unknown' = 'unknown';
+    let myAccountStableAt = 0;
+
+    while (Date.now() < deadline) {
+      const tabs = await firefoxPoolManager.listTabsForAccount(accountId);
+      const cur = tabs.find((t) => t.tabId === opened.tabId);
+      const u = String(cur?.url || '');
+      if (/^https?:\/\/accounts\.google\.com/i.test(u) || /^https?:\/\/myaccount\.google\.com\/intro/i.test(u)) {
+        status = 'login_required';
+        break;
+      }
+      if (/^https?:\/\/myaccount\.google\.com\/personal-info/i.test(u)) {
+        if (!myAccountStableAt) {
+          myAccountStableAt = Date.now();
+        } else if (Date.now() - myAccountStableAt >= 1800) {
+          status = 'logged_in';
+          break;
+        }
+      } else {
+        myAccountStableAt = 0;
+      }
+      await sleep(800);
+    }
+
+    firefoxPoolManager.setAccountGoogleLoginCheck(accountId, status);
+    if (opts?.closeTabAfterCheck !== false) {
+      await firefoxPoolManager.closeTabInInstance(opened.ffInstanceId, opened.tabId).catch(() => false);
+    }
+    return { status };
+  } catch (e: any) {
+    firefoxPoolManager.setAccountGoogleLoginCheck(accountId, 'unknown');
+    return { status: 'unknown', error: String(e?.message || e) };
   }
 }

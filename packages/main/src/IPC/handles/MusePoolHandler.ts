@@ -6,7 +6,14 @@ import { db } from '@main/db/DBServer';
 import { musePoolManager } from '@main/musePool/manager';
 import { authSheetMonitor } from '@main/musePool/authSheetMonitor';
 import { firefoxPoolManager } from '@main/firefoxPool/manager';
-import { cancelFirefoxMuseSyncLogin, syncFirefoxMuseLoginFromChrome, detectMuseStageInTab } from '@main/firefoxPool/taskRunner';
+import {
+  cancelFirefoxGoogleLogin,
+  cancelFirefoxMuseSyncLogin,
+  checkFirefoxGoogleLogin,
+  detectMuseStageInTab,
+  loginFirefoxGoogleAccount,
+  syncFirefoxMuseLoginFromChrome,
+} from '@main/firefoxPool/taskRunner';
 import { firefoxBatchSignupRunner } from '@main/firefoxPool/batchSignup';
 import {
   ackDesktopPetAlerts,
@@ -353,6 +360,24 @@ export function MusePoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       firefoxPoolManager.setAccountLoginCheck(id, 'unknown');
       return { status: 'unknown' as const, error: String(e?.message || e) };
     }
+  });
+  IPC.on('firefoxPoolCheckGoogleLogin', async (accountId) => {
+    await musePoolManager.ensureStarted();
+    return checkFirefoxGoogleLogin(Number(accountId));
+  });
+  IPC.on('firefoxPoolLoginGoogle', async (payload) => {
+    await musePoolManager.ensureStarted();
+    return loginFirefoxGoogleAccount(Number(payload?.accountId || 0), {
+      focusWindow: Boolean(payload?.focusWindow),
+      closeTabAfterLogin: Boolean(payload?.closeTabAfterLogin),
+      timeoutSec: payload?.timeoutSec,
+    });
+  });
+  IPC.on('firefoxPoolCancelLoginGoogle', async (payload) => {
+    const ids = Array.isArray(payload?.accountIds)
+      ? payload.accountIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      : undefined;
+    return cancelFirefoxGoogleLogin(ids);
   });
   IPC.on('firefoxPoolGetState', async () => {
     await musePoolManager.ensureStarted();

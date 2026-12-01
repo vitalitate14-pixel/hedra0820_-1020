@@ -10,6 +10,8 @@ import { emailToPidMap, sysDirToPidMap, isPidAlive } from './chromeOperator';
 import { findRunningPidForAccountEmail } from './runningAccountBrowsers';
 import { exec } from 'node:child_process';
 import { platform } from 'node:process';
+import { runBrowserWindowNative } from './browserWindowNative';
+import { listWindowsProcesses } from './win32ProcessHelper';
 
 function resolveNoteWidgetPid(identifier: { email?: string; systemDir?: string }): number {
   if (identifier.email) {
@@ -1362,10 +1364,91 @@ function checkActiveProcess() {
     return;
   }
 
-  const cmd = platform === 'darwin'
-    ? `osascript -e 'tell application "System Events" to get the unix id of first process whose frontmost is true'`
-    : `powershell -Command "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class Win32 { [DllImport(\\"user32.dll\\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\\"user32.dll\\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId); }'; $hwnd = [Win32]::GetForegroundWindow(); $pid = 0; [Win32]::GetWindowThreadProcessId($hwnd, [ref]$pid); $pid"`;
+  const handleCommandLine = async (pid: number, rawCmdLine: string) => {
+    const cmdLine = rawCmdLine.toLowerCase();
 
+    // Loosen browser name checks to handle chromium, edge, and helpers
+    const isBrowser = cmdLine.includes('chrome') || cmdLine.includes('chromium') || cmdLine.includes('edge') || cmdLine.includes('helper');
+    if (!isBrowser) return;
+
+    // Normalize path slashes and strip quotes for reliable comparison
+    const normalizedCmdLine = cmdLine.replace(/\\/g, '/').replace(/['"\\]/g, '');
+
+    // 1. Check if it matches a regular account
+    try {
+      const accounts = await db.Account.getAllAccounts();
+      for (const account of accounts) {
+        const profilePath = getStableProfilePath(account.email).toLowerCase();
+        const normProfilePath = profilePath.replace(/\\/g, '/').replace(/['"\\]/g, '');
+
+        let isMatch = normalizedCmdLine.includes(normProfilePath);
+        if (!isMatch) {
+          // Fallback: check candidate/legacy directories
+          try {
+            const candidates = candidateProfileDirs(account.email);
+            for (const c of candidates) {
+              const normC = c.toLowerCase().replace(/\\/g, '/').replace(/['"\\]/g, '');
+              if (normalizedCmdLine.includes(normC)) {
+                isMatch = true;
+                break;
+              }
+            }
+          } catch (err) {
+            console.error('[NoteWidget] Error checking candidate profile dirs:', err);
+          }
+        }
+
+        if (isMatch) {
+          const matchedIdentifier = { email: account.email };
+          const isCurrent = currentActiveIdentifier && currentActiveIdentifier.email === account.email;
+          if (!isCurrent && unifiedNoteWindow && !unifiedNoteWindow.isDestroyed()) {
+            currentActiveIdentifier = matchedIdentifier;
+            unifiedNoteWindow.webContents.send('init-data', matchedIdentifier);
+          }
+          return;
+        }
+      }
+    } catch (e) {
+      console.error('[NoteWidget] Error checking regular accounts:', e);
+    }
+
+    // 2. Check if it matches a system profile
+    for (const sysDir of sysDirToPidMap.keys()) {
+      const sysDirLower = sysDir.toLowerCase();
+      if (normalizedCmdLine.includes(`--profile-directory=${sysDirLower}`)) {
+        const matchedIdentifier = { systemDir: sysDir };
+        const isCurrent = currentActiveIdentifier && currentActiveIdentifier.systemDir === sysDir;
+        if (!isCurrent && unifiedNoteWindow && !unifiedNoteWindow.isDestroyed()) {
+          currentActiveIdentifier = matchedIdentifier;
+          unifiedNoteWindow.webContents.send('init-data', matchedIdentifier);
+        }
+        return;
+      }
+    }
+    void pid;
+  };
+
+  if (platform === 'win32') {
+    void (async () => {
+      try {
+        const front = await runBrowserWindowNative(['front-process']);
+        const pid = Number(front?.pid);
+        if (!Number.isInteger(pid) || pid <= 0 || pid === lastCheckedPid) return;
+        lastCheckedPid = pid;
+        const procs = await listWindowsProcesses();
+        const hit = procs.find((p) => p.pid === pid);
+        if (!hit?.commandLine) return;
+        await handleCommandLine(pid, hit.commandLine);
+      } catch (error) {
+        console.error('[NoteWidget] win32 checkActiveProcess error:', error);
+      }
+    })();
+    return;
+  }
+
+  if (platform !== 'darwin') return;
+
+  const cmd = `osascript -e 'tell application "System Events" to get the unix id of first process whose frontmost is true'`;
   exec(cmd, (error, stdout) => {
     if (error) {
       console.error('[NoteWidget] getForegroundWindow PID error:', error);
@@ -1375,74 +1458,9 @@ function checkActiveProcess() {
     if (isNaN(pid) || pid === 0 || pid === lastCheckedPid) return;
     lastCheckedPid = pid;
 
-    // Get the command line of this process
-    const psCmd = platform === 'darwin'
-      ? `ps -p ${pid} -o command=`
-      : `wmic process where processid=${pid} get commandline`;
-
-    exec(psCmd, async (psErr, psStdout) => {
+    exec(`ps -p ${pid} -o command=`, async (psErr, psStdout) => {
       if (psErr || !psStdout) return;
-      const cmdLine = psStdout.toLowerCase();
-
-      // Loosen browser name checks to handle chromium, edge, and helpers
-      const isBrowser = cmdLine.includes('chrome') || cmdLine.includes('chromium') || cmdLine.includes('edge') || cmdLine.includes('helper');
-      
-      if (!isBrowser) return;
-
-      // Normalize path slashes and strip quotes for reliable comparison
-      const normalizedCmdLine = cmdLine.replace(/\\/g, '/').replace(/['"\\]/g, '');
-
-      // 1. Check if it matches a regular account
-      try {
-        const accounts = await db.Account.getAllAccounts();
-        for (const account of accounts) {
-          const profilePath = getStableProfilePath(account.email).toLowerCase();
-          const normProfilePath = profilePath.replace(/\\/g, '/').replace(/['"\\]/g, '');
-          
-          let isMatch = normalizedCmdLine.includes(normProfilePath);
-          if (!isMatch) {
-            // Fallback: check candidate/legacy directories
-            try {
-              const candidates = candidateProfileDirs(account.email);
-              for (const c of candidates) {
-                const normC = c.toLowerCase().replace(/\\/g, '/').replace(/['"\\]/g, '');
-                if (normalizedCmdLine.includes(normC)) {
-                  isMatch = true;
-                  break;
-                }
-              }
-            } catch (err) {
-              console.error('[NoteWidget] Error checking candidate profile dirs:', err);
-            }
-          }
-
-          if (isMatch) {
-            const matchedIdentifier = { email: account.email };
-            const isCurrent = currentActiveIdentifier && currentActiveIdentifier.email === account.email;
-            if (!isCurrent && unifiedNoteWindow && !unifiedNoteWindow.isDestroyed()) {
-              currentActiveIdentifier = matchedIdentifier;
-              unifiedNoteWindow.webContents.send('init-data', matchedIdentifier);
-            }
-            return;
-          }
-        }
-      } catch (e) {
-        console.error('[NoteWidget] Error checking regular accounts:', e);
-      }
-
-      // 2. Check if it matches a system profile
-      for (const sysDir of sysDirToPidMap.keys()) {
-        const sysDirLower = sysDir.toLowerCase();
-        if (normalizedCmdLine.includes(`--profile-directory=${sysDirLower}`)) {
-          const matchedIdentifier = { systemDir: sysDir };
-          const isCurrent = currentActiveIdentifier && currentActiveIdentifier.systemDir === sysDir;
-          if (!isCurrent && unifiedNoteWindow && !unifiedNoteWindow.isDestroyed()) {
-            currentActiveIdentifier = matchedIdentifier;
-            unifiedNoteWindow.webContents.send('init-data', matchedIdentifier);
-          }
-          return;
-        }
-      }
+      await handleCommandLine(pid, psStdout);
     });
   });
 }

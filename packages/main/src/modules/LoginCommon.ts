@@ -334,9 +334,18 @@ export async function launchBrowserProcess(
   console.log('='.repeat(60));
 
   // 使用 spawn 代替 exec，避免 stdout 缓冲溢出（exec 默认 1MB 限制）
-  const browserProcess = options?.background && process.platform === 'darwin'
-    ? await launchMacBackgroundBrowser(executablePath, launchArgs)
-    : spawn(executablePath, launchArgs, { detached: true, stdio: 'ignore' });
+  let browserProcess: ChildProcess | Awaited<ReturnType<typeof launchMacBackgroundBrowser>>;
+  if (options?.background && (process.platform === 'darwin' || process.platform === 'win32')) {
+    try {
+      browserProcess = await launchMacBackgroundBrowser(executablePath, launchArgs);
+    } catch (bgErr) {
+      if (process.platform === 'darwin') throw bgErr;
+      console.warn('[Browser Launch] Windows 后台启动助手回退普通 spawn:', bgErr);
+      browserProcess = spawn(executablePath, launchArgs, { detached: true, stdio: 'ignore' });
+    }
+  } else {
+    browserProcess = spawn(executablePath, launchArgs, { detached: true, stdio: 'ignore' });
+  }
   if (browserProcess instanceof ChildProcess) browserProcess.unref();
 
   // 后台启动的浏览器交给焦点保安：之后若自己跳到前台 / 露出窗口，会被立即藏回去

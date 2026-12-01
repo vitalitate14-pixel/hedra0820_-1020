@@ -3,9 +3,10 @@ import { join } from 'node:path';
 import { appendFileSync, existsSync } from 'node:fs';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { db } from '@main/db/DBServer';
+import { resolveNativeHelperBinary } from './browserWindowNative';
 
 /**
- * 焦点保安（仅 macOS）
+ * 焦点保安（支持 macOS 与 Windows）
  *
  * 后台运行的账号浏览器（后台登录、后台开窗、滑窗群发、自动分配、Flow 后台启动等）启动后登记为「受保护」。
  * 受保护的 Chrome 如果自己跳到前台（例如网页弹出 Google 授权小窗），保安会立即把它藏回去，
@@ -14,7 +15,7 @@ import { db } from '@main/db/DBServer';
  * 用户主动查看时自动放行：
  *  - 软件里点「切窗」等按钮（所有 activate-app 调用都会先解除保护，见 browserWindowNative.ts）
  *  - 需要人工处理（验证码等）时的置顶
- *  - 从 Dock 点击该 Chrome 图标 / Cmd+Tab 切过去（由原生保安识别并解除保护）
+ *  - 从 Dock / 任务栏点击该 Chrome 图标 / Cmd+Tab / Alt+Tab 切过去（由原生保安识别并解除保护）
  */
 
 export interface FocusGuardStatus {
@@ -29,7 +30,7 @@ export interface FocusGuardStatus {
   lastInterceptAt: number;
 }
 
-const isMac = process.platform === 'darwin';
+const isSupportedPlatform = process.platform === 'darwin' || process.platform === 'win32';
 /** hide = 隐藏式（批量登录等纯自动化）；soft = 轻保护，只还焦点不隐藏（Muse 工作台 / Flow 池，隐藏后网页会被暂停导致消息发不出去） */
 export type FocusGuardMode = 'hide' | 'soft';
 const protectedPids = new Map<number, FocusGuardMode>();
@@ -41,8 +42,8 @@ let settingsTimer: NodeJS.Timeout | null = null;
 let started = false;
 const stats = { interceptCount: 0, rehideCount: 0, allowCount: 0, lastInterceptAt: 0 };
 
-function binaryPath() {
-  return join(app.getAppPath(), 'buildResources/browser-switcher/focus-guard');
+function binaryPath(): string | null {
+  return resolveNativeHelperBinary('focus-guard');
 }
 
 function logFilePath() {
@@ -109,14 +110,14 @@ function handleEvent(raw: string) {
 }
 
 function spawnGuard() {
-  if (!isMac || proc) return;
+  if (!isSupportedPlatform || proc) return;
   const bin = binaryPath();
-  if (!existsSync(bin)) {
+  if (!bin || !existsSync(bin)) {
     console.warn('[FocusGuard] 未找到保安程序：', bin);
     return;
   }
   try {
-    const child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     proc = child;
     let buf = '';
     child.stdout.setEncoding('utf8');
@@ -171,7 +172,7 @@ async function syncEnabledFromSettings() {
 }
 
 export function startFocusGuard() {
-  if (!isMac || started) return;
+  if (!isSupportedPlatform || started) return;
   started = true;
   void syncEnabledFromSettings().finally(() => spawnGuard());
   settingsTimer = setInterval(() => void syncEnabledFromSettings(), 5000);
@@ -193,7 +194,7 @@ export function startFocusGuard() {
  * @param mode hide = 隐藏式（默认，批量登录）；soft = 只还焦点不隐藏（需要网页持续运行的 Muse / Flow）
  */
 export function protectBrowserPid(pid?: number | null, mode: FocusGuardMode = 'hide') {
-  if (!isMac || !pid || pid <= 0) return;
+  if (!isSupportedPlatform || !pid || pid <= 0) return;
   protectedPids.set(pid, mode);
   if (!proc && started) spawnGuard();
   send(`${mode === 'soft' ? 'soft' : 'protect'} ${pid}`);
@@ -201,7 +202,7 @@ export function protectBrowserPid(pid?: number | null, mode: FocusGuardMode = 'h
 
 /** 解除保护（用户主动查看 / 需要人工处理）。等待片刻确保指令已送达，再执行激活。 */
 export async function unprotectBrowserPid(pid?: number | null) {
-  if (!isMac || !pid || pid <= 0) return;
+  if (!isSupportedPlatform || !pid || pid <= 0) return;
   const had = protectedPids.delete(pid);
   if (send(`unprotect ${pid}`) && had) {
     await new Promise((r) => setTimeout(r, 60));
@@ -222,7 +223,7 @@ export function pauseFocusGuard(minutes: number) {
 
 export function getFocusGuardStatus(): FocusGuardStatus {
   return {
-    supported: isMac,
+    supported: isSupportedPlatform,
     running: Boolean(proc),
     enabled,
     pausedUntil: pausedUntil > Date.now() ? pausedUntil : 0,

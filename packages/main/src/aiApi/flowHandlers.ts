@@ -1,9 +1,16 @@
 /**
- * AI 操作接口扩展：覆盖 Flow 批量视频工作台（轮换池、任务表、版本管理、视觉审核、VK 回传）全部操作
+ * AI 操作接口扩展：覆盖多模式工作台（Flow生视频 / Flow生图 / GPT生图 / Dola生视频 / RH生视频 · Chrome/火狐双引擎 · 强制使用 · 任务表 · 审核 · VK 回传）全部操作
  */
 import { existsSync } from 'node:fs';
+import { db } from '@main/db/DBServer';
+import { firefoxPoolManager } from '@main/firefoxPool/manager';
+import { getAccountMeta } from '@main/helpers/metaStore';
 import { flowPoolManager } from '@main/flowPool/manager';
-import type { FlowRow } from '@main/flowPool/types';
+import type { FlowRow, FlowWorkbenchKind } from '@main/flowPool/types';
+
+function normWorkbenchKind(raw: unknown): FlowWorkbenchKind {
+  return raw === 'image' || raw === 'gpt_image' || raw === 'dola_video' || raw === 'rh_video' ? raw : 'video';
+}
 
 function toNumberList(body: any): number[] {
   if (Array.isArray(body?.accountIds)) {
@@ -14,6 +21,32 @@ function toNumberList(body: any): number[] {
     if (Number.isInteger(n) && n > 0) return [n];
   }
   return [];
+}
+
+async function resolveAccountIdsFromBody(body: any): Promise<number[]> {
+  const ids = new Set<number>(toNumberList(body));
+  const rawEmails: string[] = [];
+  if (Array.isArray(body?.emails)) {
+    for (const e of body.emails) {
+      const s = String(e || '').trim().toLowerCase();
+      if (s) rawEmails.push(s);
+    }
+  }
+  if (body?.email) {
+    const s = String(body.email).trim().toLowerCase();
+    if (s) rawEmails.push(s);
+  }
+  if (rawEmails.length > 0) {
+    const emailSet = new Set(rawEmails);
+    const all = await db.Account.getAllAccounts().catch(() => []);
+    for (const acc of all) {
+      const em = String(acc.email || '').trim().toLowerCase();
+      if (em && emailSet.has(em) && Number.isInteger(Number(acc.id))) {
+        ids.add(Number(acc.id));
+      }
+    }
+  }
+  return Array.from(ids);
 }
 
 function resolveRowIds(body: any, rows: FlowRow[]): string[] {
@@ -70,6 +103,14 @@ function summarizeRow(r: FlowRow, includePromptVersions = false, globalMode: 'VI
     endImagePath: r.endImagePath || null,
     endFlippedPath: r.endFlippedPath || null,
     endUploadName: r.endUploadName || null,
+    extraImageNames: Array.isArray(r.extraImageNames) ? r.extraImageNames : [],
+    extraImagePaths: Array.isArray(r.extraImagePaths) ? r.extraImagePaths : [],
+    audioName: r.audioName || null,
+    audioPath: r.audioPath || null,
+    audioStartSec: r.audioStartSec ?? null,
+    audioEndSec: r.audioEndSec ?? null,
+    rhRemoteTaskId: r.rhRemoteTaskId || null,
+    dolaConversationId: r.dolaConversationId || null,
     hasDualImages: Boolean(r.endImageName || r.endImagePath),
     mode: r.mode || null,
     effectiveMode: r.mode || globalMode,
@@ -159,11 +200,16 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
           lastVkReturnReceipt: st.lastVkReturnReceipt || null,
           rowCounts: counts,
           activeSlots: st.slots,
+          firefoxFlow: flowPoolManager.firefoxFlowStatus(),
           settingsSummary: {
+            workbenchKind: st.settings.workbenchKind || 'video',
             materialDir: st.settings.materialDir,
             outputDir: st.settings.outputDir,
             outputBatchMode: st.settings.outputBatchMode || 'date_batch',
             currentBatchSubdir: st.settings.currentBatchSubdir || '',
+            forceUseAccounts: Boolean(st.settings.forceUseAccounts),
+            clearBeforeBatch: Boolean(st.settings.clearBeforeBatch),
+            backgroundLaunch: Boolean(st.settings.backgroundLaunch),
             model: st.settings.model,
             aspectRatio: st.settings.aspectRatio,
             duration: st.settings.duration,
@@ -173,6 +219,36 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
             batchSize: st.settings.batchSize,
             maxPerAccount: st.settings.maxPerAccount,
             maxPerChunk: st.settings.maxPerChunk,
+            imageBrowserEngine: st.settings.imageBrowserEngine || 'chrome',
+            imageModel: st.settings.imageModel || 'nano_banana_2_1',
+            imageThinkingLevel: st.settings.imageThinkingLevel || 'low',
+            imageAspectRatio: st.settings.imageAspectRatio || '9:16',
+            imageCount: st.settings.imageCount || 2,
+            imageDownloadRes: st.settings.imageDownloadRes || '2K',
+            imageFallback1k: Boolean(st.settings.imageFallback1k),
+            imageUploadCompressMode: st.settings.imageUploadCompressMode || 'original',
+            imagePerAccountConcurrency: st.settings.imagePerAccountConcurrency ?? 3,
+            imageSubmitDelaySec: st.settings.imageSubmitDelaySec ?? 2,
+            imageMaxConcurrent: st.settings.imageMaxConcurrent ?? st.settings.maxConcurrent,
+            imageBatchSize: st.settings.imageBatchSize ?? st.settings.imageMaxConcurrent ?? st.settings.batchSize,
+            imageRoundBatchSize: st.settings.imageRoundBatchSize ?? 100,
+            imageMaxPerAccount: st.settings.imageMaxPerAccount ?? 0,
+            gptAspectRatio: st.settings.gptAspectRatio || 'auto',
+            gptPerChat: st.settings.gptPerChat ?? 15,
+            gptMaxPerAccount: st.settings.gptMaxPerAccount ?? 0,
+            gptCollageMode: st.settings.gptCollageMode || 'smart',
+            gptWebSearch: Boolean(st.settings.gptWebSearch),
+            dolaModel: st.settings.dolaModel || 'Seedance 2.0 Fast',
+            dolaDuration: st.settings.dolaDuration ?? 5,
+            dolaAspectRatio: st.settings.dolaAspectRatio || '9:16',
+            dolaMaxPerAccount: st.settings.dolaMaxPerAccount ?? 0,
+            rhModule: st.settings.rhModule || 'multi',
+            rhDuration: st.settings.rhDuration ?? 10,
+            rhResolutionMp: st.settings.rhResolutionMp ?? 1.5,
+            rhAspectRatio: st.settings.rhAspectRatio || '9:16',
+            rhPlus: Boolean(st.settings.rhPlus),
+            rhMaxPerAccount: st.settings.rhMaxPerAccount ?? 0,
+            rhDefaultAudioPath: st.settings.rhDefaultAudioPath || null,
             maxRetries: st.settings.maxRetries,
             generateRounds: st.settings.generateRounds || 1,
             multiRoundMode: st.settings.multiRoundMode || 'by_round',
@@ -254,19 +330,40 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
           ]),
         ).filter((n) => Number.isInteger(n) && n > 0);
 
+        const [dbAccounts, metaMap, ffState] = await Promise.all([
+          db.Account.getAllAccounts().catch(() => []),
+          Promise.resolve(getAccountMeta(allIds)),
+          firefoxPoolManager.getState().catch(() => null),
+        ]);
+        const emailById = new Map<number, string>();
+        for (const a of dbAccounts) emailById.set(Number(a.id), String(a.email || ''));
+        const ffBindings = (ffState?.bindings || {}) as Record<string, any>;
+
         const selectedSet = new Set(st.settings.accountIds || []);
+        const today = new Date();
+        const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+
         let list = allIds.map((id) => {
           const stateInfo = st.accountStates?.[id];
           const rec = st.accountRecords?.[id];
           const slot = slotByAcc.get(id);
+          const meta = metaMap[id];
+          const ffBind = ffBindings[`acc:${id}`] || ffBindings[String(id)];
+          const cleanTags = Array.isArray(meta?.tags)
+            ? meta.tags.filter((t: string) => t && !/^\u200bord:/i.test(String(t)))
+            : [];
           return {
             accountId: id,
             selectedInPool: selectedSet.has(id),
-            email: slot?.email || null,
+            email: slot?.email || emailById.get(id) || null,
+            tags: cleanTags,
+            firefoxBound: Boolean(ffBind),
+            firefoxInstanceId: ffBind?.ffInstanceId || null,
             state: stateInfo?.state || (slot ? 'active' : 'idle'),
             message: stateInfo?.message || slot?.message || null,
             points: slot?.points ?? stateInfo?.points ?? rec?.lastPoints ?? null,
             phase: slot?.phase || null,
+            browserEngine: slot?.browserEngine || null,
             assignedCount: slot?.assignedTotal ?? stateInfo?.assignedCount ?? 0,
             doneCount: slot?.doneCount ?? stateInfo?.doneCount ?? 0,
             failCount: slot?.failCount ?? stateInfo?.failCount ?? 0,
@@ -278,7 +375,26 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
             exhaustedAt: rec?.exhaustedAt || null,
             pointsResetTime: rec?.pointsResetTime || null,
             abnormalCount: rec?.abnormalCount || 0,
+            lastAbnormalDay: rec?.lastAbnormalDay || null,
             abnormalRelieved: Boolean(rec?.abnormalRelieved),
+            abnormalForceBypassDay: rec?.abnormalForceBypassDay || null,
+            forceBypassActiveToday: rec?.abnormalForceBypassDay === todayStr,
+            imageTotalGenerated: rec?.imageTotalGenerated || 0,
+            imageDayKey: rec?.imageDayKey || null,
+            imageDayGenerated: rec?.imageDayGenerated || 0,
+            imageExhaustedAt: rec?.imageExhaustedAt || null,
+            lastImageProjectUrl: rec?.lastImageProjectUrl || null,
+            imageProjectUploadedImages: rec?.imageProjectUploadedImages || [],
+            gptDayGenerated: rec?.gptDayGenerated || 0,
+            gptTotalGenerated: rec?.gptTotalGenerated || 0,
+            gptQuotaResetAt: rec?.gptQuotaResetAt || null,
+            gptQuotaResetHint: rec?.gptQuotaResetHint || null,
+            dolaPoints: rec?.dolaPoints ?? null,
+            dolaDayGenerated: rec?.dolaDayGenerated || 0,
+            dolaExhaustedUtcDay: rec?.dolaExhaustedUtcDay || null,
+            rhPoints: rec?.rhPoints ?? null,
+            rhDayGenerated: rec?.rhDayGenerated || 0,
+            rhExhaustedAt: rec?.rhExhaustedAt || null,
             lastError: rec?.lastError || null,
           };
         });
@@ -286,18 +402,27 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
         if (body?.onlySelected === true) list = list.filter((a) => a.selectedInPool);
         if (body?.state) list = list.filter((a) => a.state === String(body.state));
         if (body?.onlyAbnormal === true) list = list.filter((a) => a.abnormalCount > 0 && !a.abnormalRelieved);
-        if (body?.onlyCooldown === true) list = list.filter((a) => a.state === 'cooldown' || Boolean(a.exhaustedAt));
+        if (body?.onlyCooldown === true) list = list.filter((a) => a.state === 'cooldown' || Boolean(a.exhaustedAt) || Boolean(a.imageExhaustedAt));
+        if (body?.onlyForceBypass === true) list = list.filter((a) => a.forceBypassActiveToday);
+        if (body?.onlyImageExhausted === true) list = list.filter((a) => Boolean(a.imageExhaustedAt));
+        if (body?.group) {
+          const gkw = String(body.group).trim().toLowerCase();
+          list = list.filter((a) => a.tags.some((t: string) => t.toLowerCase().includes(gkw)));
+        }
         if (body?.search) {
           const kw = String(body.search).trim().toLowerCase();
           list = list.filter(
             (a) =>
               String(a.accountId).includes(kw) ||
               (a.email || '').toLowerCase().includes(kw) ||
+              a.tags.some((t: string) => t.toLowerCase().includes(kw)) ||
               (a.lastError || '').toLowerCase().includes(kw),
           );
         }
         const limit = Math.min(500, Math.max(1, Number(body?.limit || 200)));
         return {
+          workbenchKind: st.settings.workbenchKind || 'video',
+          forceUseAccounts: Boolean(st.settings.forceUseAccounts),
           total: list.length,
           activeSlotCount: st.slots.length,
           activeBatchId: st.settings.activeBatchId || null,
@@ -306,6 +431,10 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
           excludedGroups: st.settings.excludedGroups || [],
           accounts: list.slice(0, limit),
         };
+      }
+
+      if (action === 'firefox_status') {
+        return flowPoolManager.firefoxFlowStatus();
       }
 
       if (action === 'get_settings') {
@@ -323,7 +452,7 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
         return { total: logs.length, logs: logs.slice(-limit) };
       }
 
-      throw new Error('未知 action，支持：summary / list_rows / get_row / list_accounts / get_settings / logs');
+      throw new Error('未知 action，支持：summary / list_rows / get_row / list_accounts / firefox_status / get_settings / logs');
     },
 
     /** Flow 任务标签页、目录绑定、文件整理与设置修改 */
@@ -340,8 +469,21 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
         const st = flowPoolManager.getState();
         return { ok: true, activeTaskTabId: st.activeTaskTabId, taskTabs: st.taskTabs || [] };
       }
+      if (action === 'switch_workbench') {
+        const kind = normWorkbenchKind(body?.kind);
+        flowPoolManager.switchWorkbenchKind(kind);
+        const st = flowPoolManager.getState();
+        return {
+          ok: true,
+          workbenchKind: st.settings.workbenchKind || kind,
+          activeTaskTabId: st.activeTaskTabId,
+          taskTabs: st.taskTabs || [],
+          selectedAccountCount: st.settings.accountIds?.length || 0,
+        };
+      }
       if (action === 'add') {
-        const tab = flowPoolManager.addTaskTab(body?.name ? String(body.name) : undefined);
+        const kind = body?.kind ? normWorkbenchKind(body.kind) : undefined;
+        const tab = flowPoolManager.addTaskTab(body?.name ? String(body.name) : undefined, kind);
         const st = flowPoolManager.getState();
         return { ok: true, tab, activeTaskTabId: st.activeTaskTabId, taskTabs: st.taskTabs || [] };
       }
@@ -351,6 +493,14 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
         if (!tabId || !name) throw new Error('请传入 tabId 和 name');
         flowPoolManager.renameTaskTab(tabId, name);
         return { ok: true, tabId, name };
+      }
+      if (action === 'move') {
+        const tabId = String(body?.tabId || '').trim();
+        const direction = Number(body?.direction);
+        if (!tabId || !Number.isFinite(direction) || direction === 0) throw new Error('请传入 tabId 和 direction（-1 左移 / 1 右移）');
+        flowPoolManager.moveTaskTab(tabId, direction);
+        const st = flowPoolManager.getState();
+        return { ok: true, taskTabs: st.taskTabs || [] };
       }
       if (action === 'delete') {
         if (body?.confirm !== true) throw new Error('删除任务标签需要传入 confirm: true 确认');
@@ -388,7 +538,7 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
         return { ok: true, settings: flowPoolManager.getState().settings };
       }
       throw new Error(
-        '未知 action，支持：list / switch / add / rename / delete / bind_output_dir / new_batch_folder / organize_output_dir / organize_task_media / update_settings',
+        '未知 action，支持：list / switch / switch_workbench / add / rename / move / delete / bind_output_dir / new_batch_folder / organize_output_dir / organize_task_media / update_settings',
       );
     },
 
@@ -410,9 +560,13 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
               ? (r.mode as 'VIDEO_FRAMES' | 'VIDEO_REFERENCES')
               : undefined;
           const endImageName = String(r?.endImageName || r?.end_image_name || '').trim();
+          const extraImageNames = Array.isArray(r?.extraImageNames)
+            ? r.extraImageNames.map((x: any) => String(x || '').trim()).filter(Boolean)
+            : [];
           return {
             imageName: String(r?.imageName || '').trim(),
             ...(endImageName ? { endImageName } : {}),
+            ...(extraImageNames.length ? { extraImageNames } : {}),
             ...(rowMode ? { mode: rowMode } : {}),
             groupName: String(r?.groupName || '').trim(),
             prompt: String(r?.prompt || '').trim(),
@@ -606,6 +760,14 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
         return { ok: true, scope: ids.length ? ids : 'all' };
       }
 
+      if (action === 'set_row_audio') {
+        const target = resolveSingleRow(body, st.rows);
+        const audioPath = String(body?.audioPath || '').trim();
+        if (!audioPath) throw new Error('请传入音频绝对路径 audioPath');
+        if (!existsSync(audioPath)) throw new Error(`音频文件不存在：${audioPath}`);
+        return flowPoolManager.setRowAudio(target.id, audioPath);
+      }
+
       if (action === 'mark_problem_rows') {
         const rows = Array.isArray(body?.rows) ? body.rows : [];
         if (!rows.length) throw new Error('请传入要匹配标记的 rows 数组');
@@ -613,7 +775,7 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
       }
 
       throw new Error(
-        '未知 action，支持：set_rows / delete_rows / find_assets / refresh_images / check_generated / update_row / set_row_image / set_end_image_by_name / clear_end_image / swap_row_images / set_rows_mode / list_sibling_images / switch_prompt_version / split_row / flip_rows / set_replace_old / reset_rows / cancel_regenerate / mark_problem_rows',
+        '未知 action，支持：set_rows / delete_rows / find_assets / refresh_images / check_generated / update_row / set_row_image / set_end_image_by_name / clear_end_image / swap_row_images / set_rows_mode / set_row_audio / list_sibling_images / switch_prompt_version / split_row / flip_rows / set_replace_old / reset_rows / cancel_regenerate / mark_problem_rows',
       );
     },
 
@@ -667,8 +829,8 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
       }
 
       if (action === 'skip_account') {
-        const ids = toNumberList(body);
-        if (!ids.length) throw new Error('请传入 accountId');
+        const ids = await resolveAccountIdsFromBody(body);
+        if (!ids.length) throw new Error('请传入 accountId 或 email');
         await flowPoolManager.skipAccount(ids[0], body?.reason ? String(body.reason) : 'AI 手动跳过');
         return { ok: true, accountId: ids[0] };
       }
@@ -689,29 +851,66 @@ export function createFlowHandlers(): Record<string, (body: any) => Promise<any>
       }
 
       if (action === 'clear_project') {
-        const ids = toNumberList(body);
-        if (!ids.length) throw new Error('请传入 accountId 或 accountIds');
+        const ids = await resolveAccountIdsFromBody(body);
+        if (!ids.length) throw new Error('请传入 accountId / accountIds / email / emails');
         flowPoolManager.clearAccountProject(ids);
         return { ok: true, accountIds: ids };
       }
 
       if (action === 'clear_cooldown') {
-        const ids = toNumberList(body);
-        if (!ids.length) throw new Error('请传入 accountId 或 accountIds');
+        const ids = await resolveAccountIdsFromBody(body);
+        if (!ids.length) throw new Error('请传入 accountId / accountIds / email / emails');
         flowPoolManager.clearCooldown(ids);
         return { ok: true, accountIds: ids };
       }
 
+      if (action === 'force_use_accounts') {
+        let globalUpdated: boolean | undefined;
+        if (typeof body?.global === 'boolean') {
+          flowPoolManager.updateSettings({ forceUseAccounts: body.global });
+          globalUpdated = body.global;
+        }
+        const ids = await resolveAccountIdsFromBody(body);
+        if (!ids.length && globalUpdated === undefined) {
+          throw new Error('请传入 accountId / accountIds / email / emails，或传 global: true/false 切换全局强制使用开关');
+        }
+        const res = ids.length ? flowPoolManager.forceUseAccounts(ids) : { count: 0 };
+        return {
+          ok: true,
+          accountIds: ids,
+          count: res.count,
+          forceUseAccounts: Boolean(flowPoolManager.getState().settings.forceUseAccounts),
+        };
+      }
+
       if (action === 'mark_abnormal') {
-        const ids = toNumberList(body);
-        if (!ids.length) throw new Error('请传入 accountId 或 accountIds');
+        const ids = await resolveAccountIdsFromBody(body);
+        if (!ids.length) throw new Error('请传入 accountId / accountIds / email / emails');
         const mode = body?.mode === 'clear' ? 'clear' : 'inc';
         const res = flowPoolManager.markAbnormal(ids, mode);
         return { ok: true, accountIds: ids, mode, ...res };
       }
 
+      if (action === 'firefox_status') {
+        return flowPoolManager.firefoxFlowStatus();
+      }
+
+      if (action === 'firefox_launch') {
+        return flowPoolManager.firefoxFlowLaunch(body?.focus !== false);
+      }
+
+      if (action === 'firefox_close') {
+        return flowPoolManager.firefoxFlowClose();
+      }
+
+      if (action === 'firefox_open_account') {
+        const ids = await resolveAccountIdsFromBody(body);
+        if (!ids.length) throw new Error('请传入 accountId 或 email');
+        return flowPoolManager.firefoxFlowOpenAccount(ids[0]);
+      }
+
       throw new Error(
-        '未知 action，支持：start / start_selected / pause / resume / stop / ack_alert / open_account_manual / skip_account / skip_and_mark / clear_project / clear_cooldown / mark_abnormal',
+        '未知 action，支持：start / start_selected / pause / resume / stop / ack_alert / open_account_manual / skip_account / skip_and_mark / clear_project / clear_cooldown / force_use_accounts / mark_abnormal / firefox_status / firefox_launch / firefox_close / firefox_open_account',
       );
     },
 

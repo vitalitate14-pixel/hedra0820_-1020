@@ -30,11 +30,21 @@ export interface VideoPromptRecord {
   createdAt?: number;
 }
 
-export type FlowWorkbenchKind = 'video' | 'image';
+export type FlowWorkbenchKind = 'video' | 'image' | 'gpt_image' | 'dola_video' | 'rh_video';
 export type FlowImageModel = 'nano_banana_2_1' | 'nano_banana_pro' | 'nano_banana_2_lite';
 export type FlowImageThinkingLevel = 'low' | 'medium' | 'high';
 export type FlowImageAspectRatio = '9:16' | '16:9' | '1:1' | '3:4' | '4:3';
 export type FlowImageDownloadRes = '1K' | '2K' | '4K';
+export type FlowImageUploadCompressMode = 'original' | 'auto_on_slow' | 'always_jpg';
+
+export type GptImageAspectRatio = 'auto' | '2:3' | '1:1' | '3:2' | '9:16' | '16:9';
+export type GptCollageMode = 'smart' | 'on' | 'off';
+
+export type DolaVideoModel = 'Seedance 2.0 Fast' | 'Seedance 2.5';
+export type DolaVideoAspectRatio = '9:16' | '16:9' | '1:1' | '4:3' | '3:4' | '21:9' | 'auto';
+
+export type RhVideoModule = 'multi' | 'mv' | 'inf';
+export type RhVideoAspectRatio = '9:16' | '16:9' | '1:1' | '3:4' | '4:3';
 
 export interface FlowRow {
   id: string;
@@ -64,6 +74,19 @@ export interface FlowRow {
   extraImagePaths?: string[];
   /** 第 3～N 张参考图上传到 Flow 时的短名字副本 */
   extraUploadNames?: string[];
+  /** RH 数字人 / Inf 数字人使用的音频文件名与路径（可选） */
+  audioName?: string;
+  audioPath?: string;
+  /** RH H3 数字人音频片段起点/终点（秒，可选） */
+  audioStartSec?: number;
+  audioEndSec?: number;
+  /** RH 防重复扣费远端任务 ID（一旦提交创建即持久化，重试只查状态/补下载，绝不重放 create） */
+  rhRemoteTaskId?: string;
+  rhRemoteAccountId?: number;
+  rhRemoteAppId?: string;
+  /** Dola 已创建的会话 ID（用于轮询/补查原生视频链接） */
+  dolaConversationId?: string;
+  dolaAccountId?: number;
   /** 单行生成模式覆盖（未设置时跟随全局 settings.mode；不会自动切换） */
   mode?: 'VIDEO_FRAMES' | 'VIDEO_REFERENCES';
   status: FlowRowStatus;
@@ -203,6 +226,16 @@ export interface FlowAccountBatchPreset {
   accountIds?: number[];
 }
 
+/** 单个批量工具模式（video / image / gpt_image / dola_video / rh_video）独立的账号池配置 */
+export interface FlowAccountPoolConfig {
+  enabledGroups: string[];
+  excludedGroups: string[];
+  accountBatches: FlowAccountBatchPreset[];
+  activeBatchId: string;
+  accountIds: number[];
+  lastLaunchedAccountId?: number;
+}
+
 export interface FlowPoolSettings {
   /** 素材文件夹（查找素材时会搜索全部子文件夹） */
   materialDir: string;
@@ -262,6 +295,8 @@ export interface FlowPoolSettings {
   alertThreshold: number;
   /** 积分用完的账号多少小时内不再使用 */
   exhaustedCooldownHours: number;
+  /** 强制使用开关：开启后忽略今日异常限制与额度/积分冷却，强制拉起所有已勾选账号（默认 false） */
+  forceUseAccounts?: boolean;
   /** 同一个 Flow 项目累计生成多少条后自动新建项目（0 = 不自动新建） */
   newProjectEvery: number;
   /** 图片上传被拒时是否自动水平翻转重传（默认 false：不自动翻转，需手动点翻转） */
@@ -277,10 +312,12 @@ export interface FlowPoolSettings {
   enabledGroups?: string[];
   /** 账号池排除不参与的分组（记住选择，带这些标签的账号不显示也不参与） */
   excludedGroups?: string[];
-  /** 账号批次预设列表（第一批账号、第二批账号…，后面批次重复的账号以第一批/前序批次为准自动去重） */
+  /** 账号批次预设列表（第一批账号、第二批账号…） */
   accountBatches?: FlowAccountBatchPreset[];
   /** 当前选中的账号批次 ID */
   activeBatchId?: string;
+  /** 账号批次之间是否自动去重（默认 false：各批次独立，不自动剔除与前序批次重叠的账号） */
+  dedupeAccountBatches?: boolean;
   /** 点「开始」时的默认选号起点：continue=接着上次进度往后选，from_start=每次从头第1个开始 */
   startOrderMode?: 'continue' | 'from_start';
   /** 多轮生成遍数（默认 1 遍；设 2/3… 遍时文件放同一目录并自动加 (1)(2)… 后缀） */
@@ -289,7 +326,9 @@ export interface FlowPoolSettings {
   multiRoundMode?: FlowMultiRoundMode;
   /** 上一次最后启动的账号 ID（用于「接着上次进度」续跑） */
   lastLaunchedAccountId?: number;
-  /** 工作台当前模式：video=生视频（默认），image=生图（顶部切换，共享同一套账号池） */
+  /** 按工具模式独立保存的账号池配置（video / image / gpt_image / dola_video / rh_video 各自独立，互不串号） */
+  accountPoolsByKind?: Partial<Record<FlowWorkbenchKind, FlowAccountPoolConfig>>;
+  /** 工作台当前模式：video=Flow生视频，image=Flow生图，gpt_image=GPT生图，dola_video=Dola生视频，rh_video=RH生视频（各模式账号池独立保存） */
   workbenchKind?: FlowWorkbenchKind;
   /** 生图模型（Nano Banana 2.1 / Pro / 2 Lite） */
   imageModel?: FlowImageModel;
@@ -309,6 +348,71 @@ export interface FlowPoolSettings {
   imageSubmitDelaySec?: number;
   /** 生图单账号每次最多执行条数（0=不限制，持续生图直到该号额度耗尽自动换号） */
   imageMaxPerAccount?: number;
+  /** 生图单账号每轮领单数（默认 100；做完一轮后若未达单号上限且还能生成，会自动继续再领下一轮） */
+  imageRoundBatchSize?: number;
+  /** Flow 生图同时运行的账号数上限（与视频并发独立；火狐多容器支持 1～20，Chrome 支持 1～10） */
+  imageMaxConcurrent?: number;
+  /** Flow 生图每批启动的账号数（与视频启动数独立；设为与生图同时运行上限一致即可一次开满） */
+  imageBatchSize?: number;
+  /** 生图运行浏览器引擎：chrome=独立 Chrome 窗口 CDP 直控（默认），firefox=单火狐窗口多容器并发 */
+  imageBrowserEngine?: 'chrome' | 'firefox';
+  /** 参考图上传副本压缩策略：original=始终原图直传（默认），auto_on_slow=平时原图、弱网上传超时后自动转 92% JPG 提速，always_jpg=弱网加速（>700KB 大图副本转 92% JPG，不改源图） */
+  imageUploadCompressMode?: FlowImageUploadCompressMode;
+
+  // ── GPT 生图（对标 G生图 v1.1.1） ──
+  /** 每个 ChatGPT 对话最多连续生成条数（满额自动新开对话，默认 15） */
+  gptPerChat?: number;
+  /** 每步操作停顿秒数（0.6~1.4 倍随机抖动，默认 2） */
+  gptActionPauseSec?: number;
+  /** 发送前停留缓冲秒数（默认 5） */
+  gptPreSendDelaySec?: number;
+  /** 条间间隔秒数（默认 5） */
+  gptTaskIntervalSec?: number;
+  /** 单条消息最大字数上限（0=不限，默认 8500） */
+  gptMaxMessageChars?: number;
+  /** 只回文字未出图时在原对话补发「请直接生成图片」再等一次（默认 true） */
+  gptNudgeTextOnly?: boolean;
+  /** 优先从 ChatGPT 资料库勾选复用已上传参考图（默认 true） */
+  gptUseLibraryFirst?: boolean;
+  /** 免费号多图参考上传策略：smart=智能拼图，on=总是拼图，off=从不拼图（默认 smart） */
+  gptCollageMode?: GptCollageMode;
+  /** 是否开启 ChatGPT「网页搜索」工具（默认 false） */
+  gptWebSearch?: boolean;
+  /** 开启网页搜索时附带的搜索要求提示句（可选） */
+  gptSearchHint?: string;
+  /** GPT 生图默认比例（auto=跟随提示词，默认 auto） */
+  gptAspectRatio?: GptImageAspectRatio;
+  /** GPT 生图单账号每次最多执行条数（0=不限制，持续生图直到该号额度耗尽自动换号） */
+  gptMaxPerAccount?: number;
+
+  // ── Dola 生视频（对标火狐多账户管理 v1.6.9.2） ──
+  /** Dola 视频模型：Seedance 2.0 Fast（默认）或 Seedance 2.5 */
+  dolaModel?: DolaVideoModel;
+  /** Dola 视频时长（2.0 Fast 支持 4~10s，2.5 支持 4~30s，默认 5s） */
+  dolaDuration?: number;
+  /** Dola 画面比例（默认 9:16） */
+  dolaAspectRatio?: DolaVideoAspectRatio;
+  /** Dola 单账号每次最多执行条数（0=按当日 4 积分自动跑完换号） */
+  dolaMaxPerAccount?: number;
+  /** Dola 单账号连续提交间隔（秒，默认 3） */
+  dolaSubmitDelaySec?: number;
+
+  // ── RunningHub 生视频（对标火狐多账户管理 v1.6.9.2） ──
+  /** RH 工作流模块：multi=H3多参考（默认），mv=H3数字人，inf=Inf数字人 */
+  rhModule?: RhVideoModule;
+  /** RH H3多参考时长（1~30s，默认 10s） */
+  rhDuration?: number;
+  /** RH 分辨率（0.6~2.0 MP，默认 1.5） */
+  rhResolutionMp?: number;
+  /** RH 画面比例（默认 9:16） */
+  rhAspectRatio?: RhVideoAspectRatio;
+  /** RH 是否启用 Plus 高显存算力模式（需会员权限，默认 false） */
+  rhPlus?: boolean;
+  /** RH 单账号每次最多执行条数（0=不限制，按余额持续执行） */
+  rhMaxPerAccount?: number;
+  /** RH 数字人/Inf 数字人默认音频文件路径（单行未指定时使用） */
+  rhDefaultAudioPath?: string;
+
   /** 参与轮换的账号 ID（按顺序轮换） */
   accountIds: number[];
 }
@@ -354,6 +458,35 @@ export interface FlowAccountRecord {
   /** 生图：上次生图使用的项目链接与已上传参考图列表 */
   lastImageProjectUrl?: string;
   imageProjectUploadedImages?: string[];
+  /** 手动点击「强制使用」或「清冷却」后，当日强制放行异常拦截的日期（YYYY-MM-DD，不抹除历史 abnormalCount） */
+  abnormalForceBypassDay?: string;
+
+  /** GPT 生图：限额精确恢复时间戳与文案提示 */
+  gptQuotaResetAt?: number;
+  gptQuotaResetHint?: string;
+  /** GPT 生图：上传受限截止时间戳（期间仍可接 0 参考图纯文生图任务） */
+  gptUploadLimitUntil?: number;
+  gptDayKey?: string;
+  gptDayGenerated?: number;
+  gptTotalGenerated?: number;
+  /** GPT 生图：该账号资料库中已知已上传的参考图文件名 */
+  gptLibraryFiles?: string[];
+
+  /** Dola 生视频：剩余积分与 UTC 日期耗尽标记（每日 UTC 00:00 自动重置 4 积分） */
+  dolaPoints?: number | null;
+  dolaPointsUpdatedAt?: number;
+  dolaExhaustedUtcDay?: string;
+  dolaDayKey?: string;
+  dolaDayGenerated?: number;
+  dolaTotalGenerated?: number;
+
+  /** RunningHub 生视频：网页余额积分与耗尽冷却时间 */
+  rhPoints?: number | null;
+  rhPointsUpdatedAt?: number;
+  rhExhaustedAt?: number;
+  rhDayKey?: string;
+  rhDayGenerated?: number;
+  rhTotalGenerated?: number;
 }
 
 export type FlowSlotPhase =
@@ -370,6 +503,9 @@ export interface FlowSlotView {
   accountId: number;
   email: string;
   kind?: FlowWorkbenchKind;
+  browserEngine?: 'chrome' | 'firefox';
+  ffTabId?: number;
+  ffContainerName?: string;
   phase: FlowSlotPhase;
   pid?: number;
   debugPort?: number;
@@ -434,6 +570,12 @@ export interface FlowPoolState {
   serverError?: string;
   settings: FlowPoolSettings;
   rows: FlowRow[];
+  /** 仅在增量广播时为 true：rows 仅包含状态/进度发生变化的补丁行（未变的大段 prompt 会被省略由前端保留） */
+  rowsIsDelta?: boolean;
+  /** 本次增量广播对应的完整行数（用于前端对齐校验，不一致时自动拉一次全量） */
+  rowsTotalCount?: number;
+  /** 仅在增量广播时为 true：本次省略了全量 accountRecords（前端沿用上一次缓存） */
+  accountRecordsOmitted?: boolean;
   slots: FlowSlotView[];
   accountStates: Record<number, FlowAccountStateInfo>;
   accountRecords: Record<number, FlowAccountRecord>;
@@ -442,6 +584,19 @@ export interface FlowPoolState {
   logs: FlowLogItem[];
   /** 未匹配到任何账号的插件连接数（例如手动打开的浏览器） */
   strayClients: number;
+  /** 火狐多容器 Flow 生图引擎实时状态 */
+  firefoxFlowStatus?: {
+    running: boolean;
+    connected: boolean;
+    pid?: number;
+    executablePath: string;
+    executableExists: boolean;
+    editionWarning?: string;
+    containerCount: number;
+    tabCount: number;
+    downloadDir: string;
+    profileDir: string;
+  };
   /** 最近一次收到 VK 打回的通知摘要（供前端自动选中打回行并展示联动横幅） */
   lastVkReturnReceipt?: {
     ts: number;

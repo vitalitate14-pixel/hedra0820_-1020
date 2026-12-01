@@ -14,6 +14,7 @@ import { renderLog } from './LogsHelper';
 import { closeBrowserGracefully } from './gracefulBrowserClose';
 import { runBrowserWindowNative } from './browserWindowNative';
 import { protectBrowserPid } from './focusGuard';
+import { killWindowsProcessTree } from './win32ProcessHelper';
 
 // 保持对子进程的引用，防止被 GC 回收
 const keepAliveProcesses: Map<number, ChildProcess> = new Map();
@@ -175,12 +176,22 @@ export async function launchChromeWithExtensions(
         console.warn('[ChromeOperator] 后台启动 15 秒内未拿到进程号，不再前台重试：', userDataDir);
         return null;
       }
+    } else if (platform === 'win32' && options?.background) {
+      // Windows 后台启动：通过原生助手以 SW_SHOWMINNOACTIVE（不抢焦点）拉起，再交由焦点保安软保护
+      const res = await runBrowserWindowNative(['launch-background', chromePath, JSON.stringify(args)]).catch(() => null);
+      if (res && Number.isInteger(res.pid) && res.pid > 0) {
+        chromePid = res.pid;
+        protectBrowserPid(chromePid, 'soft');
+      }
     }
 
     if (!chromePid) {
       const child = spawn(chromePath, args, { detached: true, stdio: 'ignore' });
       child.unref();
       chromePid = readLockPid() || child.pid;
+      if (platform === 'win32' && options?.background && chromePid) {
+        protectBrowserPid(chromePid, 'soft');
+      }
     }
     if (chromePid) recordNewHedraBrowserWindows(beforeWindows, chromePid, userDataDir, profileDirectory === 'Default' ? pathLabel(userDataDir) : `系统 Chrome · ${profileDirectory}`);
     if (isInternalPage && internalUrl && debugPort) {
@@ -227,12 +238,18 @@ export function isPidAlive(pid?: number) {
 export async function closeChromeProcess(pid: number): Promise<void> {
   await closeBrowserGracefully({
     requestClose: async () => {
-      if (platform === 'darwin') {
+      if (platform === 'darwin' || platform === 'win32') {
         const result = await runBrowserWindowNative(['quit-app', String(pid)]);
         if (result.error) throw new Error(result.error);
       }
     },
     isAlive: () => isPidAlive(pid),
-    terminate: signal => { process.kill(pid, signal); },
+    terminate: signal => {
+      if (platform === 'win32') {
+        void killWindowsProcessTree(pid);
+        return;
+      }
+      process.kill(pid, signal);
+    },
   });
 }

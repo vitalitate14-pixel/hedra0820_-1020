@@ -142,7 +142,7 @@ export function cdpSend(wsUrl: string, method: string, params: any = {}, timeout
 }
 
 export async function evaluate(wsUrl: string, expression: string, timeoutMs = 15000): Promise<any> {
-  const r = await cdpSend(wsUrl, 'Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, timeoutMs);
+  const r = await cdpSend(wsUrl, 'Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }, timeoutMs);
   if (r?.exceptionDetails) throw new Error(r.exceptionDetails?.exception?.description || r.exceptionDetails.text || '页面脚本出错');
   return r?.result?.value;
 }
@@ -407,6 +407,7 @@ ${FLOW_CLAIM_REWARD_FN_SRC}
 export const clickNewProjectExpression = `(async () => {
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
 ${FLOW_CLAIM_REWARD_FN_SRC}
+  let clickedLandingCta = false;
   for (let i = 0; i < 40; i++) {
     if (location.pathname.includes('/project/')) return 'already';
     const claimed = _tryClaimRewardDialog();
@@ -420,7 +421,7 @@ ${FLOW_CLAIM_REWARD_FN_SRC}
     }
     const cands = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(visible);
     let btn = cands.find(b => /新建项目|新建專案|新增專案|new project/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
-    if (!btn) {
+    if (!btn && !/about|tools\\/flow/i.test(location.pathname || '')) {
       btn = cands.find(b => {
         const icon = b.querySelector('mat-icon, i, .material-icons, .material-symbols-outlined, .google-symbols');
         const t = (icon && icon.textContent || '').trim();
@@ -428,6 +429,15 @@ ${FLOW_CLAIM_REWARD_FN_SRC}
       });
     }
     if (btn) { btn.click(); return 'clicked'; }
+    if (!clickedLandingCta) {
+      const enterBtn = cands.find(b => /^(使用\\s*Flow\\s*(?:创建|创作|建立)|開始使用\\s*Flow|Create\\s*with\\s*Flow|Try\\s*Flow|立即体验\\s*Flow)$/i.test(_btnLabel(b)));
+      if (enterBtn) {
+        clickedLandingCta = true;
+        enterBtn.click();
+        await new Promise(r => setTimeout(r, 1200));
+        continue;
+      }
+    }
     await new Promise(r => setTimeout(r, 500));
   }
   return 'not_found';

@@ -1,5 +1,6 @@
 import { Page } from "playwright-core";
-import { exec } from "child_process";
+import { execFile } from "child_process";
+import { existsSync } from "fs";
 import { platform } from "os";
 import { app, Notification } from 'electron';
 import path from 'node:path';
@@ -51,19 +52,21 @@ function safeUrl(page: Page): string {
 }
 
 async function activatePage(page: Page, email: string) {
-    if (platform() === 'win32') {
-        const devPath = path.join(app.getAppPath(), "buildResources", "nircmdc.exe")
-        const prodPath = path.join(app.getAppPath(), "buildResources", "nircmdc.exe")
-        const nircmdcPath = isDev ? devPath : prodPath;
-        exec(`${nircmdcPath} win activate title "${btoa(email).replace(/=/g, '')}"`);
-    }
-    // 后台启动的应用被隐藏，人工处理时显式显示对应账号进程（activate-app 会先解除焦点保安对它的保护）。
-    if (process.platform === 'darwin') {
+    // 后台启动的应用被隐藏/最小化，人工处理时显式显示对应账号进程（activate-app 会先解除焦点保安对它的保护）。
+    if (process.platform === 'darwin' || process.platform === 'win32') {
         const { emailToPidMap } = await import('./chromeOperator');
         const pid = emailToPidMap.get(email);
         if (pid) {
             const { runBrowserWindowNative } = await import('./browserWindowNative');
-            await runBrowserWindowNative(['activate-app', String(pid)]);
+            await runBrowserWindowNative(['activate-app', String(pid)]).catch(() => {});
+        }
+    }
+    if (platform() === 'win32') {
+        const devPath = path.join(app.getAppPath(), "buildResources", "nircmdc.exe");
+        const prodPath = path.join(app.getAppPath(), "buildResources", "nircmdc.exe");
+        const nircmdcPath = isDev ? devPath : prodPath;
+        if (existsSync(nircmdcPath)) {
+            execFile(nircmdcPath, ['win', 'activate', 'title', btoa(email).replace(/=/g, '')], { windowsHide: true }, () => {});
         }
     }
     await page.bringToFront();

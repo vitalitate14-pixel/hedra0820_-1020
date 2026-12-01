@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
+import { nativeImage } from 'electron';
 import type { FlowRow } from './types';
 
 /**
@@ -20,6 +21,7 @@ const SKIP_DIRS = new Set([
   'hedra0820', 'hedra0820_副本2', 'Cache', 'Code Cache', 'GPUCache', 'Service Worker',
   'ShaderCache', 'GrShaderCache', 'DawnCache', 'blob_storage', '_hedra_flipped',
   'dist', 'dist-electron', 'Recovery', 'Preboot', 'VM', 'Update',
+  '$Recycle.Bin', 'System Volume Information', 'Windows', 'ProgramData', 'AppData',
 ]);
 
 /** 与插件 background.js 的 handleDownload 文件名清理规则保持一致 */
@@ -891,10 +893,83 @@ export function uploadNameFor(src: string, suffix = ''): string {
     : `HF${hash}${suffix}${ext}`;
 }
 
-export function makeUploadCopy(src: string, workDir: string, suffix = ''): string {
+export interface MakeUploadCopyOptions {
+  /** 是否把大体积 PNG/BMP/WebP 上传副本转为高质量 JPG（仅改临时上传副本，绝不修改原图） */
+  compressToJpg?: boolean;
+  /** JPG 质量（1~100，默认 92，画质肉眼无损） */
+  jpgQuality?: number;
+  /** 超过该字节数才压缩（默认 700KB） */
+  minBytes?: number;
+}
+
+const COMPRESSIBLE_EXT_RE = /^\.(png|bmp|tiff?|webp)$/i;
+
+export function makeUploadCopy(
+  src: string,
+  workDir: string,
+  suffix = '',
+  opts?: MakeUploadCopyOptions,
+): string {
   const dir = join(workDir, 'upload');
   mkdirSync(dir, { recursive: true });
-  const dst = join(dir, uploadNameFor(src, suffix));
+  const baseName = uploadNameFor(src, suffix);
+  const srcExt = (extname(src) || '').toLowerCase();
+
+  if (opts?.compressToJpg && COMPRESSIBLE_EXT_RE.test(srcExt)) {
+    const minBytes = opts.minBytes ?? 700 * 1024;
+    const quality = Math.max(70, Math.min(98, Math.floor(opts.jpgQuality ?? 92)));
+    let origSize = 0;
+    try { origSize = statSync(src).size; } catch {}
+    if (origSize >= minBytes) {
+      const jpgName = baseName.replace(/\.[^.]+$/, '.jpg');
+      const dstJpg = join(dir, jpgName);
+      let hasCached = existsSync(dstJpg);
+      if (hasCached) {
+        try {
+          const cachedSize = statSync(dstJpg).size;
+          hasCached = cachedSize > 0 && cachedSize < origSize * 0.75;
+        } catch {
+          hasCached = false;
+        }
+      }
+      if (hasCached) return dstJpg;
+
+      // 优先使用 Electron 内置 nativeImage（跨平台、~25ms 极速），兜底 macOS sips
+      let converted = false;
+      try {
+        const img = nativeImage.createFromPath(src);
+        if (!img.isEmpty()) {
+          const jpgBuf = img.toJPEG(quality);
+          if (jpgBuf && jpgBuf.length > 0 && jpgBuf.length < origSize * 0.75) {
+            writeFileSync(dstJpg, jpgBuf);
+            converted = true;
+          }
+        }
+      } catch {}
+      if (!converted && process.platform === 'darwin') {
+        try {
+          execFileSync(
+            '/usr/bin/sips',
+            ['-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), src, '--out', dstJpg],
+            { timeout: 15_000, stdio: 'ignore' },
+          );
+          const jpgSize = existsSync(dstJpg) ? statSync(dstJpg).size : 0;
+          if (jpgSize > 0 && jpgSize < origSize * 0.75) {
+            converted = true;
+          } else if (existsSync(dstJpg)) {
+            try { unlinkSync(dstJpg); } catch {}
+          }
+        } catch {
+          if (existsSync(dstJpg)) {
+            try { unlinkSync(dstJpg); } catch {}
+          }
+        }
+      }
+      if (converted) return dstJpg;
+    }
+  }
+
+  const dst = join(dir, baseName);
   let needCopy = !existsSync(dst);
   if (!needCopy) {
     try { needCopy = statSync(dst).size <= 0; } catch { needCopy = true; }
@@ -903,25 +978,69 @@ export function makeUploadCopy(src: string, workDir: string, suffix = ''): strin
   return dst;
 }
 
-/** 用 macOS 自带的 sips 生成水平翻转副本（短名字 HFxxxxxxxxF.jpg，与原图名字不同，避免面板里重名） */
+/**
+ * 生成水平翻转副本（短名字 HFxxxxxxxxF.jpg，与原图名字不同，避免面板里重名）。
+ * 优先使用 Electron 内置 nativeImage 做跨平台像素水平翻转（Windows / macOS / Linux 通用）；
+ * 若遇到 nativeImage 无法解码的格式，macOS 自动回退 /usr/bin/sips。
+ */
 export function flipImage(src: string, workDir: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (process.platform !== 'darwin') {
-      reject(new Error('图片翻转目前只支持 macOS'));
-      return;
-    }
     let dst: string;
     try {
       const plain = makeUploadCopy(src, workDir);
       dst = plain.replace(/(\.[^.]+)$/, 'F$1');
-      copyFileSync(src, dst);
     } catch (e) {
       reject(e);
       return;
     }
-    execFile('/usr/bin/sips', ['-f', 'horizontal', dst], { timeout: 30000 }, (err) => {
-      if (err) reject(err);
-      else resolve(dst);
-    });
+
+    // 1. 跨平台快速路径：Electron nativeImage 原生 BGRA 位图水平翻转
+    try {
+      const img = nativeImage.createFromPath(src);
+      if (!img.isEmpty()) {
+        const { width, height } = img.getSize();
+        const bitmap = img.toBitmap();
+        if (width > 0 && height > 0 && bitmap.length >= width * height * 4) {
+          const rowBytes = width * 4;
+          const flipped = Buffer.allocUnsafe(width * height * 4);
+          for (let y = 0; y < height; y++) {
+            const rowStart = y * rowBytes;
+            for (let x = 0; x < width; x++) {
+              const srcOff = rowStart + x * 4;
+              const dstOff = rowStart + (width - 1 - x) * 4;
+              flipped[dstOff] = bitmap[srcOff];
+              flipped[dstOff + 1] = bitmap[srcOff + 1];
+              flipped[dstOff + 2] = bitmap[srcOff + 2];
+              flipped[dstOff + 3] = bitmap[srcOff + 3];
+            }
+          }
+          const outImg = nativeImage.createFromBitmap(flipped, { width, height });
+          const outExt = extname(dst).toLowerCase();
+          const outBuf = outExt === '.png' ? outImg.toPNG() : outImg.toJPEG(95);
+          if (outBuf && outBuf.length > 0) {
+            writeFileSync(dst, outBuf);
+            resolve(dst);
+            return;
+          }
+        }
+      }
+    } catch {}
+
+    // 2. macOS 兜底（处理 HEIC / AVIF 等 nativeImage 可能不支持的格式）
+    if (process.platform === 'darwin') {
+      try {
+        copyFileSync(src, dst);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      execFile('/usr/bin/sips', ['-f', 'horizontal', dst], { timeout: 30000 }, (err) => {
+        if (err) reject(err);
+        else resolve(dst);
+      });
+      return;
+    }
+
+    reject(new Error('读取或翻转图片失败，不支持该图片格式'));
   });
 }

@@ -8,6 +8,7 @@ import { IPC } from './IPC';
 import { InitIPCHandler } from '@main/IPC/handles';
 import { EVDInit } from 'electron-version-deployer-cli/dist/main';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { writeError } from '@main/utils/errors';
 import { resetAccountsInfo } from './helpers/resetAccountsInfoHelper';
 import { evdRemoteUrl } from './const';
@@ -60,7 +61,7 @@ app
     if (!import.meta.env.isDev) {
       EVDInit({
         remoteUrl: evdRemoteUrl,
-        logo: `file://${join(app.getAppPath(), 'buildResources', 'icon.png')}`,
+        logo: pathToFileURL(join(app.getAppPath(), 'buildResources', 'icon.png')).href,
         onError(error) {
           //  记录更新检测遇到的错误
           writeError(error, 'evd');

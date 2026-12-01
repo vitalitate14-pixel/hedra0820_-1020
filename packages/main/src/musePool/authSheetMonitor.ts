@@ -1527,14 +1527,30 @@ class AuthSheetMonitorService {
     const cliOk = await new Promise<boolean>((resolveDone) => {
       try {
         const range = `'${cfg.authTabName}'!D${row.rowNumber}`;
-        const extraPath = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
-        const mergedPath = process.env.PATH ? `${process.env.PATH}:${extraPath}` : extraPath;
+        const isWin = process.platform === 'win32';
+        const extraPath = isWin ? '' : '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
+        const mergedPath = extraPath
+          ? (process.env.PATH ? `${process.env.PATH}:${extraPath}` : extraPath)
+          : (process.env.PATH || '');
         execFile(
-          'gsheets',
+          isWin ? 'gsheets.exe' : 'gsheets',
           ['mutate', 'write', sheetId, range, '已授权'],
-          { timeout: 8000, env: { ...process.env, PATH: mergedPath } },
+          { timeout: 8000, env: { ...process.env, PATH: mergedPath }, windowsHide: true },
           (err) => {
-            resolveDone(!err);
+            if (!err) {
+              resolveDone(true);
+              return;
+            }
+            if (isWin) {
+              execFile(
+                'cmd.exe',
+                ['/c', 'gsheets', 'mutate', 'write', sheetId, range, '已授权'],
+                { timeout: 8000, env: { ...process.env, PATH: mergedPath }, windowsHide: true },
+                (err2) => resolveDone(!err2),
+              );
+              return;
+            }
+            resolveDone(false);
           },
         );
       } catch {

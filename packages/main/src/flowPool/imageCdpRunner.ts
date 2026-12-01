@@ -51,6 +51,7 @@ const POLICY_REJECT_RE =
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const LH3_URL_RE = /https:\/\/lh3\.googleusercontent\.com\/asb\/[A-Za-z0-9_=-]+/g;
+const FLOW_CONTENT_IMAGE_URL_RE = /https:\/\/flow-content\.google\/image\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?[^"'\s\\<>]*)?/gi;
 
 function sleep(ms: number) {
   return new Promise<void>((r) => setTimeout(r, ms));
@@ -168,13 +169,17 @@ export class CdpSession {
   async eval(expression: string, timeoutMs = 20_000): Promise<any> {
     const r = await this.send(
       'Runtime.evaluate',
-      { expression, awaitPromise: true, returnByValue: true },
+      { expression, awaitPromise: true, returnByValue: true, userGesture: true },
       timeoutMs,
     );
     if (r?.exceptionDetails) {
       throw new Error(r.exceptionDetails?.exception?.description || r.exceptionDetails.text || '页面脚本执行异常');
     }
     return r?.result?.value;
+  }
+
+  evaluate(expression: string, timeoutMs = 20_000): Promise<any> {
+    return this.eval(expression, timeoutMs);
   }
 
   close() {
@@ -374,6 +379,27 @@ function parseMediaFromBody(
   const decoded = unescapeBatchexecuteString(body);
   const out: CapturedMedia[] = [];
   const seen = new Set<string>();
+
+  // 1) 新版 Flow 生图响应：https://flow-content.google/image/<mediaId>?Expires=...
+  FLOW_CONTENT_IMAGE_URL_RE.lastIndex = 0;
+  let fcMatch: RegExpExecArray | null;
+  while ((fcMatch = FLOW_CONTENT_IMAGE_URL_RE.exec(decoded)) !== null) {
+    const url = fcMatch[0];
+    const mediaId = fcMatch[1];
+    if (!mediaId) continue;
+    const key = mediaId.toLowerCase();
+    if (key === projectIdHint.toLowerCase() || seen.has(key) || excludedMediaIds?.has(key) || excludedUrls?.has(url)) continue;
+    const tightAround = decoded.slice(Math.max(0, fcMatch.index - 220), Math.min(decoded.length, fcMatch.index + url.length + 220));
+    if (/HF\d{2,}_[0-9a-f]{4,}\.(?:png|jpe?g|webp)/i.test(tightAround)) continue;
+    seen.add(key);
+    out.push({
+      mediaId,
+      projectId: projectIdHint || undefined,
+      url1k: url,
+      capturedAt: Date.now(),
+    });
+  }
+
   const urls: string[] = decoded.match(LH3_URL_RE) ?? [];
   const rawUuids: string[] = decoded.match(UUID_RE) ?? [];
   const uuids = rawUuids.filter((u) => u.toLowerCase() !== projectIdHint.toLowerCase());
@@ -729,13 +755,70 @@ async function countCanvasGenericFailedCards(cdp: CdpSession): Promise<{ count: 
   return { count: Number(res?.count || 0), sample: String(res?.sample || '') };
 }
 
-/** 3) 挂载 0 / 1 / 多张参考图（先尝试项目素材库免重复上传复用，新图走 fileChooser 批量上传） */
+/** 跨 Chrome 浏览器全局参考图新上传串行锁：避免多个并发 Chrome 同一毫秒齐发 2~3MB PNG 上传把代理和 Flow 打成无限转圈 */
+let chromeUploadSerializeLock: Promise<void> = Promise.resolve();
+async function withChromeUploadLock<T>(
+  fn: () => Promise<T>,
+  onWaiting?: (waitedSec: number) => void,
+): Promise<T> {
+  const prev = chromeUploadSerializeLock;
+  let release!: () => void;
+  chromeUploadSerializeLock = new Promise<void>((r) => {
+    release = r;
+  });
+  const waitStart = Date.now();
+  let hb: ReturnType<typeof setInterval> | null = null;
+  if (onWaiting) {
+    hb = setInterval(() => {
+      try {
+        onWaiting(Math.max(1, Math.round((Date.now() - waitStart) / 1000)));
+      } catch {}
+    }, 5_000);
+  }
+  try {
+    await prev;
+  } finally {
+    if (hb) clearInterval(hb);
+  }
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+const UPLOAD_WAIT_TIMEOUT_MS = 120_000;
+const UPLOAD_FAIL_TOAST_RE = /上传失败|无法上传|上传出错|文件过大|不支持.*格式|Failed to upload|Upload failed|Unable to upload|File too large/i;
+
+/** 检查页面 Toast 是否弹出明确上传失败提示（区分于正常慢速「正在上传」） */
+async function inspectUploadFailToast(cdp: CdpSession): Promise<string | null> {
+  const text: string = await cdp
+    .eval(
+      `(() => {
+        const nodes = Array.from(document.querySelectorAll('[role="alert"], [role="status"], .mat-mdc-snack-bar-container, simple-snack-bar, [aria-live]'));
+        return nodes
+          .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+          .map(el => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim())
+          .filter(Boolean)
+          .join(' | ');
+      })()`,
+      4_000,
+    )
+    .catch(() => '');
+  if (text && UPLOAD_FAIL_TOAST_RE.test(text)) {
+    return text.slice(0, 180);
+  }
+  return null;
+}
+
+/** 3) 挂载 0 / 1 / 多张参考图（先复用素材库，识别转圈占位严禁重复上传，新图跨浏览器串行 + 120s 耐心等待与实时心跳 + 错误秒退） */
 async function attachReferenceImages(
   cdp: CdpSession,
   refUploadPaths: string[],
   knownUploadedNames: Set<string>,
   onUploadedNames: (names: string[]) => void,
   onLog: (msg: string, level?: 'info' | 'warn' | 'error' | 'success') => void,
+  onProgress?: (msg: string) => void,
 ): Promise<{ ok: boolean; error?: string; errorKind?: FlowImageTaskResult['errorKind'] }> {
   if (!refUploadPaths.length) return { ok: true };
 
@@ -767,161 +850,370 @@ async function attachReferenceImages(
     return Number(await cdp.eval(`document.querySelectorAll('flow-image-ingredient-chip').length`, 4_000).catch(() => 0)) || 0;
   };
 
-  /** 在 + 弹窗的「搜索资源」里按文件名精确搜并点「添加到提示」 */
-  const tryPickFromProjectLibrary = async (fileName: string): Promise<boolean> => {
+  /**
+   * 在 + 弹窗的「搜索资源」里按文件名查找并挂载：
+   * - attached：已挂载成 chip（免上传直接复用）
+   * - loading：素材库里已有同名转圈条目，原地等待最多 120 秒仍未就绪（严禁降级重复上传！）
+   * - not_found：素材库确实无此图，允许进入单次上传通道
+   */
+  const tryPickFromProjectLibrary = async (
+    fileName: string,
+  ): Promise<{ status: 'attached' | 'loading' | 'not_found'; error?: string; errorKind?: FlowImageTaskResult['errorKind'] }> => {
     const opened = await openAddPopover();
-    if (!opened) return false;
+    if (!opened) return { status: 'not_found' };
     const stem = basename(fileName, extname(fileName));
-    const found = await cdp.eval(`(async () => {
-      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-      const pop = document.querySelector('flow-add-menu-popover-content');
-      if (!pop) return false;
-      const search = pop.querySelector('input[placeholder*="搜索"], input[aria-label*="搜索"], input[type="search"], input[type="text"]');
-      if (search) {
-        search.focus();
-        search.value = '';
-        search.dispatchEvent(new Event('input', { bubbles: true }));
-        await sleep(120);
-        search.value = ${JSON.stringify(stem)};
-        search.dispatchEvent(new Event('input', { bubbles: true }));
-        search.dispatchEvent(new Event('change', { bubbles: true }));
-        await sleep(550);
+
+    const scanOnce = async (typeSearch: boolean): Promise<'attached' | 'loading' | 'not_found'> => {
+      const r = await cdp
+        .eval(
+          `(async () => {
+            const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+            const pop = document.querySelector('flow-add-menu-popover-content');
+            if (!pop) return 'not_found';
+            const beforeChips = document.querySelectorAll('flow-image-ingredient-chip').length;
+            if (${typeSearch ? 'true' : 'false'}) {
+              const search = pop.querySelector('input[placeholder*="搜索"], input[aria-label*="搜索"], input[type="search"], input[type="text"]');
+              if (search) {
+                search.focus();
+                search.value = '';
+                search.dispatchEvent(new Event('input', { bubbles: true }));
+                await sleep(120);
+                search.value = ${JSON.stringify(stem)};
+                search.dispatchEvent(new Event('input', { bubbles: true }));
+                search.dispatchEvent(new Event('change', { bubbles: true }));
+                await sleep(550);
+              }
+            }
+            const stemLow = ${JSON.stringify(stem.toLowerCase())};
+            const isTileReady = (el) => {
+              const img = el.querySelector?.('img');
+              const spin = el.querySelector?.('mat-spinner, mat-progress-spinner, [role="progressbar"], [class*="spinner"]');
+              return Boolean(img && /^https?:\\/\\//i.test(img.getAttribute('src') || img.src || '') && !spin);
+            };
+            const isAddBtnEnabled = (b) => Boolean(
+              b && !b.disabled && !b.hasAttribute('disabled') && b.getAttribute('aria-disabled') !== 'true' && !b.classList.contains('mat-mdc-button-disabled')
+            );
+            const tiles = Array.from(pop.querySelectorAll('button.asset-item, [role="option"], [role="listitem"], [role="button"], .asset-item, .media-item, img'))
+              .map(el => el.closest('button.asset-item, button, [role="option"], [role="listitem"], .asset-item, .media-item') || el)
+              .filter((el, idx, arr) => el && arr.indexOf(el) === idx && !el.closest('.sidebar-upload-btn') && !el.closest('.side-nav-list'));
+            const matched = tiles.filter(el => {
+              const t = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '') + ' ' + (el.querySelector?.('img')?.getAttribute('alt') || '')).toLowerCase();
+              return t.includes(stemLow);
+            });
+            if (!matched.length) return 'not_found';
+            const ready = matched.find(isTileReady) || null;
+            if (!ready) return 'loading';
+            ready.click();
+            await sleep(320);
+            if (document.querySelectorAll('flow-image-ingredient-chip').length > beforeChips) return 'attached';
+            const curPop = document.querySelector('flow-add-menu-popover-content');
+            const scopes = [curPop, ...Array.from(document.querySelectorAll('.cdk-overlay-pane'))].filter(Boolean);
+            let addBtn = null;
+            for (const sc of scopes) {
+              addBtn = Array.from(sc.querySelectorAll('button')).find(
+                b => /添加到提示|Add to prompt/i.test((b.innerText || b.textContent || '').trim()) && isAddBtnEnabled(b)
+              );
+              if (addBtn) break;
+            }
+            if (!addBtn) return document.querySelectorAll('flow-image-ingredient-chip').length > beforeChips ? 'attached' : 'loading';
+            addBtn.click();
+            for (let w = 0; w < 14; w++) {
+              if (document.querySelectorAll('flow-image-ingredient-chip').length > beforeChips) return 'attached';
+              await sleep(150);
+            }
+            return document.querySelectorAll('flow-image-ingredient-chip').length > beforeChips ? 'attached' : 'loading';
+          })()`,
+          12_000,
+        )
+        .catch(() => 'loading' as const);
+      return r === 'attached' || r === 'not_found' ? r : 'loading';
+    };
+
+    const first = await scanOnce(true);
+    if (first === 'attached') return { status: 'attached' };
+    if (first === 'not_found') return { status: 'not_found' };
+
+    // 已存在同名条目（正在转圈上传中）：绝不重传，原地最多等 120 秒待缩略图与「添加到提示」就绪，每 5 秒刷心跳进度
+    const startedAt = Date.now();
+    const deadline = startedAt + UPLOAD_WAIT_TIMEOUT_MS;
+    let lastReportAt = 0;
+    while (Date.now() < deadline && !cdp.closed) {
+      await sleep(1_000);
+      const toastErr = await inspectPageToastError(cdp);
+      if (toastErr.kind === 'policy') {
+        return { status: 'loading', error: toastErr.text || '参考图上传被 Flow 政策拒绝', errorKind: 'upload_policy' };
       }
-      const tiles = Array.from(pop.querySelectorAll('[role="option"], [role="listitem"], [role="button"], .asset-item, .media-item, img'))
-        .map(el => el.closest('button, [role="option"], [role="listitem"], .asset-item, .media-item') || el)
-        .filter((el, idx, arr) => el && arr.indexOf(el) === idx && !el.closest('.sidebar-upload-btn') && !el.closest('.side-nav-list'));
-      const exact = tiles.find(el => {
-        const t = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '') + ' ' + (el.querySelector?.('img')?.getAttribute('alt') || '')).toLowerCase();
-        return t.includes(${JSON.stringify(stem.toLowerCase())});
-      });
-      if (!exact) return false;
-      exact.click();
-      await sleep(350);
-      const addBtn = Array.from(pop.querySelectorAll('button')).find(b => /添加到提示|Add to prompt/i.test((b.innerText || b.textContent || '').trim()));
-      if (addBtn) {
-        addBtn.click();
-        await sleep(350);
-        return true;
+      if (toastErr.kind === 'abnormal') {
+        return { status: 'loading', error: toastErr.text || '触发 Flow 异常活动限制', errorKind: 'abnormal' };
       }
-      return true;
-    })()`, 12_000).catch(() => false);
-    return Boolean(found);
+      const failToast = await inspectUploadFailToast(cdp);
+      if (failToast) {
+        return { status: 'loading', error: `Flow 提示参考图上传失败：${failToast}`, errorKind: 'other' };
+      }
+      const cur = await scanOnce(false);
+      if (cur === 'attached') return { status: 'attached' };
+      const nowMs = Date.now();
+      if (nowMs - lastReportAt >= 5_000) {
+        lastReportAt = nowMs;
+        const sec = Math.max(1, Math.round((nowMs - startedAt) / 1000));
+        onProgress?.(`⏳ 等待参考图上传就绪（${fileName} · 已等 ${sec}s / 120s）…`);
+      }
+    }
+    return { status: 'loading', error: `参考图已在素材库持续转圈超时（120秒未就绪，已禁止重复上传）：${fileName}` };
   };
 
-  // 先分流：哪些已知在项目库中可直接搜，哪些需要上传
+  // A) 统一先查项目素材库：无论是否登记在 knownUploadedNames，只要项目里已有就绪或转圈中的同名图，绝不重复上传！
   const toUpload: string[] = [];
-  const toReuse: string[] = [];
   for (const fp of refUploadPaths) {
-    const key = basename(fp).toLowerCase();
-    if (knownUploadedNames.has(key)) toReuse.push(fp);
-    else toUpload.push(fp);
-  }
-
-  let attachedCount = await getChipCount();
-
-  // A) 先尝试复用项目素材库里已有的图；若搜不到则降级为上传
-  for (const fp of toReuse) {
-    const before = await getChipCount();
-    const ok = await tryPickFromProjectLibrary(basename(fp));
-    await sleep(350);
-    const after = await getChipCount();
-    if (ok && after > before) {
-      attachedCount = after;
+    const fileName = basename(fp);
+    const pick = await tryPickFromProjectLibrary(fileName);
+    if (pick.status === 'attached') {
+      knownUploadedNames.add(fileName.toLowerCase());
+      onUploadedNames([fileName.toLowerCase()]);
+    } else if (pick.status === 'loading') {
+      await closeAddPopover();
+      return {
+        ok: false,
+        error: pick.error || `参考图持续上传转圈未就绪（已禁止重复上传）：${fileName}`,
+        errorKind: pick.errorKind || 'other',
+      };
     } else {
       toUpload.push(fp);
     }
   }
 
-  // B) 批量上传缺失的参考图（通过 Page.fileChooserOpened + DOM.setFileInputFiles，完全静默不弹系统框）
+  // B) 跨浏览器串行上传真正缺失的新参考图（通过 Page.fileChooserOpened + DOM.setFileInputFiles，完全静默不弹系统框）
   if (toUpload.length > 0) {
-    const beforeChips = await getChipCount();
-    const opened = await openAddPopover();
-    if (!opened) {
-      return { ok: false, error: '无法打开「在提示框中添加素材」弹窗', errorKind: 'other' };
-    }
-
-    let resolveChooser: ((ev: any) => void) | null = null;
-    const chooserPromise = new Promise<any>((resolve) => {
-      resolveChooser = resolve;
-      setTimeout(() => resolve(null), 10_000);
-    });
-    const offChooser = cdp.on('Page.fileChooserOpened', (params) => {
-      if (resolveChooser) {
-        const fn = resolveChooser;
-        resolveChooser = null;
-        fn(params);
-      }
-    });
-
-    try {
-      const clickedUpload = await cdp.eval(`(() => {
-        const pop = document.querySelector('flow-add-menu-popover-content');
-        const btn = pop?.querySelector('button.sidebar-upload-btn') || Array.from(document.querySelectorAll('button')).find(b => /上传媒体|Upload/i.test((b.innerText || b.textContent || '').trim()));
-        if (!btn) return false;
-        btn.click();
-        return true;
-      })()`, 6_000);
-      if (!clickedUpload) {
-        return { ok: false, error: '未找到「上传媒体」按钮', errorKind: 'other' };
-      }
-
-      const ev = await chooserPromise;
-      if (ev?.backendNodeId) {
-        await cdp.send('DOM.setFileInputFiles', {
-          backendNodeId: ev.backendNodeId,
-          files: toUpload,
-        }, 15_000);
-      } else {
-        // 兜底：若 fileChooser 事件未拦截到，直接查 DOM 里动态生成的 input[type="file"]
-        const doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, 10_000);
-        const q = await cdp.send('DOM.querySelectorAll', { nodeId: doc.root.nodeId, selector: 'input[type="file"]' }, 8_000);
-        const lastNodeId = q?.nodeIds?.[q.nodeIds.length - 1];
-        if (!lastNodeId) {
-          return { ok: false, error: '点击上传媒体后未捕获到文件选择器', errorKind: 'other' };
+    const uploadLabel = toUpload.map((fp) => basename(fp)).join('、');
+    const uploadOutcome = await withChromeUploadLock(
+      async (): Promise<{ ok: boolean; error?: string; errorKind?: FlowImageTaskResult['errorKind'] }> => {
+        const beforeChips = await getChipCount();
+        const opened = await openAddPopover();
+        if (!opened) {
+          return { ok: false, error: '无法打开「在提示框中添加素材」弹窗', errorKind: 'other' };
         }
-        await cdp.send('DOM.setFileInputFiles', { nodeId: lastNodeId, files: toUpload }, 15_000);
-      }
-    } finally {
-      offChooser();
-    }
 
-    // 等待上传完成（最长 40 秒），期间持续监测是否被政策拒绝
-    const uploadDeadline = Date.now() + 40_000;
-    const targetChips = beforeChips + toUpload.length;
-    while (Date.now() < uploadDeadline) {
-      await sleep(800);
-      const toastErr = await inspectPageToastError(cdp);
-      if (toastErr.kind === 'policy') {
-        await closeAddPopover();
-        return { ok: false, error: toastErr.text || '参考图上传被 Flow 政策拒绝', errorKind: 'upload_policy' };
-      }
-      if (toastErr.kind === 'abnormal') {
-        await closeAddPopover();
-        return { ok: false, error: toastErr.text || '触发 Flow 异常活动限制', errorKind: 'abnormal' };
-      }
-      const curChips = await getChipCount();
-      if (curChips >= targetChips) {
-        attachedCount = curChips;
-        break;
-      }
-      // 某些 Flow 版本上传后进了素材库但未自动添加到提示框：满 6 秒检查能否在素材库搜到并补点「添加到提示」
-      if (Date.now() - (uploadDeadline - 40_000) >= 6_000) {
-        let pickedAny = false;
-        for (const fp of toUpload) {
-          const cur = await getChipCount();
-          if (cur >= targetChips) break;
-          const ok = await tryPickFromProjectLibrary(basename(fp));
-          if (ok) pickedAny = true;
-        }
-        const afterPick = await getChipCount();
-        if (afterPick >= targetChips) {
-          attachedCount = afterPick;
-          break;
-        }
-        if (pickedAny) await sleep(600);
-      }
-    }
+        // 上传前先清空搜索框，避免残留搜索词隐藏刚上传的新条目
+        await cdp.eval(`(() => {
+          const pop = document.querySelector('flow-add-menu-popover-content');
+          const search = pop?.querySelector('input[placeholder*="搜索"], input[aria-label*="搜索"], input[type="search"], input[type="text"]');
+          if (search && search.value) {
+            search.value = '';
+            search.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        })()`, 3_000).catch(() => {});
 
+        let resolveChooser: ((ev: any) => void) | null = null;
+        const chooserPromise = new Promise<any>((resolve) => {
+          resolveChooser = resolve;
+          setTimeout(() => resolve(null), 10_000);
+        });
+        const offChooser = cdp.on('Page.fileChooserOpened', (params) => {
+          if (resolveChooser) {
+            const fn = resolveChooser;
+            resolveChooser = null;
+            fn(params);
+          }
+        });
+
+        // 监听上传阶段的真实网络失败（HTTP 4xx/5xx 或连接中断），避免真失败还傻等 120 秒
+        let networkUploadErr: string | null = null;
+        const uploadReqUrls = new Map<string, string>();
+        const isUploadUrl = (u: string) =>
+          /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com)/i.test(u) &&
+          /(?:upload|userMedia|media|WuwhI)/i.test(u);
+        const offReqWillSend = cdp.on('Network.requestWillBeSent', (params: any) => {
+          const u = String(params?.request?.url || '');
+          const m = String(params?.request?.method || '').toUpperCase();
+          if (m === 'POST' && isUploadUrl(u) && params?.requestId) {
+            uploadReqUrls.set(params.requestId, u);
+          }
+        });
+        const offRespRecv = cdp.on('Network.responseReceived', (params: any) => {
+          const reqId = params?.requestId;
+          if (!reqId || !uploadReqUrls.has(reqId)) return;
+          const st = Number(params?.response?.status || 0);
+          if (st >= 400) {
+            networkUploadErr = `参考图上传接口返回 HTTP ${st}`;
+          }
+        });
+        const offLoadFail = cdp.on('Network.loadingFailed', (params: any) => {
+          const reqId = params?.requestId;
+          if (!reqId || !uploadReqUrls.has(reqId)) return;
+          const et = String(params?.errorText || 'network_error');
+          if (et !== 'net::ERR_ABORTED') {
+            networkUploadErr = `参考图上传网络中断（${et}）`;
+          }
+        });
+
+        try {
+          try {
+            const clickedUpload = await cdp.eval(`(() => {
+              const pop = document.querySelector('flow-add-menu-popover-content');
+              const btn = pop?.querySelector('button.sidebar-upload-btn') || Array.from(document.querySelectorAll('button')).find(b => /上传媒体|Upload/i.test((b.innerText || b.textContent || '').trim()));
+              if (!btn) return false;
+              btn.click();
+              return true;
+            })()`, 6_000);
+            if (!clickedUpload) {
+              return { ok: false, error: '未找到「上传媒体」按钮', errorKind: 'other' };
+            }
+
+            const ev = await chooserPromise;
+            if (ev?.backendNodeId) {
+              await cdp.send('DOM.setFileInputFiles', {
+                backendNodeId: ev.backendNodeId,
+                files: toUpload,
+              }, 15_000);
+            } else {
+              const doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, 10_000);
+              const q = await cdp.send('DOM.querySelectorAll', { nodeId: doc.root.nodeId, selector: 'input[type="file"]' }, 8_000);
+              const lastNodeId = q?.nodeIds?.[q.nodeIds.length - 1];
+              if (!lastNodeId) {
+                return { ok: false, error: '点击上传媒体后未捕获到文件选择器', errorKind: 'other' };
+              }
+              await cdp.send('DOM.setFileInputFiles', { nodeId: lastNodeId, files: toUpload }, 15_000);
+            }
+          } finally {
+            offChooser();
+          }
+
+          onProgress?.(`📤 正在上传参考图 ${uploadLabel}（最长等待 120s）…`);
+
+          // 等待上传完成（最长 120 秒）：自动点首次上传权利确认框、每 5 秒刷进度防误判卡死、遇政策/HTTP失败秒退
+          const uploadStartAt = Date.now();
+          const uploadDeadline = uploadStartAt + UPLOAD_WAIT_TIMEOUT_MS;
+          const targetChips = beforeChips + toUpload.length;
+          const stemsLow = toUpload.map((fp) => basename(fp, extname(fp)).toLowerCase());
+          const attachedStems = new Set<string>();
+          let lastReportAt = uploadStartAt;
+          let netErrSeenAt = 0;
+
+          while (Date.now() < uploadDeadline && !cdp.closed) {
+            await sleep(850);
+            // 自动确认可能弹出的上传权利/条款确认框
+            await cdp.eval(`(() => {
+              const btns = Array.from(document.querySelectorAll('[role="dialog"] button, mat-dialog-container button, .cdk-overlay-pane button'));
+              const hit = btns.find(b => b.offsetParent && /^(我同意|同意|继续|I agree|Agree|Continue|Accept)$/i.test((b.innerText || b.textContent || '').trim()));
+              if (hit) { hit.click(); return true; }
+              return false;
+            })()`, 3_000).catch(() => {});
+
+            const toastErr = await inspectPageToastError(cdp);
+            if (toastErr.kind === 'policy') {
+              await closeAddPopover();
+              return { ok: false, error: toastErr.text || '参考图上传被 Flow 政策拒绝', errorKind: 'upload_policy' };
+            }
+            if (toastErr.kind === 'abnormal') {
+              await closeAddPopover();
+              return { ok: false, error: toastErr.text || '触发 Flow 异常活动限制', errorKind: 'abnormal' };
+            }
+            const failToast = await inspectUploadFailToast(cdp);
+            if (failToast) {
+              await closeAddPopover();
+              return { ok: false, error: `Flow 提示参考图上传失败：${failToast}`, errorKind: 'other' };
+            }
+            const curChips = await getChipCount();
+            if (curChips >= targetChips) {
+              return { ok: true };
+            }
+            // 在已打开的 + 弹窗里检测刚上传完毕（已有 https 缩略图且无转圈）的条目并点可用的「添加到提示」
+            const pendingStems = stemsLow.filter((st) => !attachedStems.has(st));
+            if (pendingStems.length > 0) {
+              const picked: string[] = await cdp
+                .eval(
+                  `(async () => {
+                    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+                    const pop = document.querySelector('flow-add-menu-popover-content');
+                    if (!pop) return [];
+                    const isTileReady = (el) => {
+                      const img = el.querySelector?.('img');
+                      const spin = el.querySelector?.('mat-spinner, mat-progress-spinner, [role="progressbar"], [class*="spinner"]');
+                      return Boolean(img && /^https?:\\/\\//i.test(img.getAttribute('src') || img.src || '') && !spin);
+                    };
+                    const isAddBtnEnabled = (b) => Boolean(
+                      b && !b.disabled && !b.hasAttribute('disabled') && b.getAttribute('aria-disabled') !== 'true' && !b.classList.contains('mat-mdc-button-disabled')
+                    );
+                    const tiles = Array.from(pop.querySelectorAll('button.asset-item, [role="option"], [role="listitem"], [role="button"], .asset-item, .media-item, img'))
+                      .map(el => el.closest('button.asset-item, button, [role="option"], [role="listitem"], .asset-item, .media-item') || el)
+                      .filter((el, idx, arr) => el && arr.indexOf(el) === idx && !el.closest('.sidebar-upload-btn') && !el.closest('.side-nav-list'));
+                    const done = [];
+                    for (const st of ${JSON.stringify(pendingStems)}) {
+                      const readyTile = tiles.find(el => {
+                        const t = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '') + ' ' + (el.querySelector?.('img')?.getAttribute('alt') || '')).toLowerCase();
+                        return t.includes(st) && isTileReady(el);
+                      });
+                      if (!readyTile) continue;
+                      const before = document.querySelectorAll('flow-image-ingredient-chip').length;
+                      readyTile.click();
+                      await sleep(320);
+                      if (document.querySelectorAll('flow-image-ingredient-chip').length > before) {
+                        done.push(st);
+                        continue;
+                      }
+                      const scopes = [pop, ...Array.from(document.querySelectorAll('.cdk-overlay-pane'))];
+                      let addBtn = null;
+                      for (const sc of scopes) {
+                        addBtn = Array.from(sc.querySelectorAll('button')).find(
+                          b => /添加到提示|Add to prompt/i.test((b.innerText || b.textContent || '').trim()) && isAddBtnEnabled(b)
+                        );
+                        if (addBtn) break;
+                      }
+                      if (addBtn) {
+                        addBtn.click();
+                        for (let w = 0; w < 10; w++) {
+                          if (document.querySelectorAll('flow-image-ingredient-chip').length > before) {
+                            done.push(st);
+                            break;
+                          }
+                          await sleep(150);
+                        }
+                      }
+                    }
+                    return done;
+                  })()`,
+                  10_000,
+                )
+                .catch(() => []);
+              for (const st of picked || []) attachedStems.add(st);
+              if ((await getChipCount()) >= targetChips) {
+                return { ok: true };
+              }
+            }
+            // 若底层捕获到上传接口 HTTP 4xx/5xx 或网络断开，宽限 3 秒确认未自愈后立刻失败不再傻等 120 秒
+            if (networkUploadErr) {
+              if (!netErrSeenAt) netErrSeenAt = Date.now();
+              else if (Date.now() - netErrSeenAt >= 3_000) {
+                return { ok: false, error: `${networkUploadErr}（${uploadLabel}）`, errorKind: 'other' };
+              }
+            }
+            const nowMs = Date.now();
+            if (nowMs - lastReportAt >= 5_000) {
+              lastReportAt = nowMs;
+              const sec = Math.max(1, Math.round((nowMs - uploadStartAt) / 1000));
+              onProgress?.(`📤 正在上传参考图 ${uploadLabel}（已等 ${sec}s / 120s）…`);
+            }
+          }
+          return {
+            ok: false,
+            error: `上传参考图持续转圈超时（120秒未就绪，已禁止重复上传）：${uploadLabel}`,
+            errorKind: 'other',
+          };
+        } finally {
+          offReqWillSend();
+          offRespRecv();
+          offLoadFail();
+        }
+      },
+      (waitedSec) => {
+        onProgress?.(`⏳ 排队等待参考图上传通道（${uploadLabel} · 已排 ${waitedSec}s）…`);
+      },
+    );
+
+    if (!uploadOutcome.ok) {
+      await closeAddPopover();
+      return uploadOutcome;
+    }
     const uploadedNames = toUpload.map((fp) => basename(fp).toLowerCase());
     uploadedNames.forEach((n) => knownUploadedNames.add(n));
     onUploadedNames(uploadedNames);
@@ -1225,7 +1517,7 @@ async function download1kDirect(cdp: CdpSession, url: string, destPath: string):
     let cookieHeader = '';
     try {
       const ck = await cdp.send('Network.getCookies', {
-        urls: [url, 'https://flow.google.com/', 'https://lh3.googleusercontent.com/', 'https://labs.google/', 'https://accounts.google.com/'],
+        urls: [url, 'https://flow.google.com/', 'https://flow-content.google/', 'https://lh3.googleusercontent.com/', 'https://labs.google/', 'https://accounts.google.com/'],
       }, 6_000);
       if (Array.isArray(ck?.cookies) && ck.cookies.length > 0) {
         const seenCk = new Set<string>();
@@ -1330,12 +1622,52 @@ function findDownloadedImageInSlotDir(
   return candidates[0].path;
 }
 
-/** 5b) 触发 Flow 图卡的「更多选项 → 下载 → 2K / 4K」并结合高清重塑 Toast 实时捕获落盘文件 */
+/** 5b) 触发 Flow 图卡的「更多选项 → 下载 → 2K / 4K」并结合高清重塑 Toast + 零注入 SPrCad 回包直抓捕获落盘文件 */
 type HighResDownloadResult = {
   file: string | null;
   reason: 'ok' | 'res_locked_for_tier' | 'menu_not_found' | 'upscale_failed' | 'no_trigger_toast' | 'timeout' | 'uploaded_ref';
   waitedSec?: number;
 };
+
+type SPrCadEvent =
+  | { kind: 'start'; ts: number }
+  | { kind: 'done'; ok: boolean; url?: string; base64?: string; reason?: 'res_locked_for_tier' | 'upscale_failed'; ts: number };
+
+const HIGHRES_URL_RE = /https:\/\/(?:flow-content\.google|lh3\.googleusercontent\.com|storage\.googleapis\.com|storage\.cloud\.google\.com|[a-z0-9-]+\.googleusercontent\.com)\/[^"'\s\\<>]+/gi;
+
+function parseSPrCadResponse(
+  body: string,
+  httpStatus: number | undefined,
+  excludedUrls: Set<string>,
+  url1k?: string,
+): SPrCadEvent {
+  const decoded = unescapeBatchexecuteString(body);
+  const rpcErrMatch = decoded.match(/"wrb\.fr"\s*,\s*"SPrCad"\s*,\s*null\s*,\s*null\s*,\s*null\s*,\s*\[(\d+)\]/);
+  const isPermErr =
+    httpStatus === 403 ||
+    rpcErrMatch?.[1] === '7' ||
+    /PERMISSION_DENIED|方案专属|Plan exclusive|Upgrade to/i.test(decoded);
+  if (isPermErr) {
+    return { kind: 'done', ok: false, reason: 'res_locked_for_tier', ts: Date.now() };
+  }
+  if ((httpStatus && httpStatus >= 400) || rpcErrMatch) {
+    return { kind: 'done', ok: false, reason: 'upscale_failed', ts: Date.now() };
+  }
+  const urls = decoded.match(HIGHRES_URL_RE) ?? [];
+  const cleanUrl = urls.find((u) => {
+    if (!u || excludedUrls.has(u) || (url1k && u === url1k)) return false;
+    if (/=s(?:32|48|64|96|128)\b|\/a\/ACg8oc|photo\.jpg/i.test(u)) return false;
+    return true;
+  });
+  if (cleanUrl) {
+    return { kind: 'done', ok: true, url: cleanUrl, ts: Date.now() };
+  }
+  const b64Hit = decoded.match(/(?:iVBORw0KGgo|\/9j\/4AAQ|UklGR)[A-Za-z0-9+/=]{20000,}/);
+  if (b64Hit) {
+    return { kind: 'done', ok: true, base64: b64Hit[0], ts: Date.now() };
+  }
+  return { kind: 'done', ok: true, ts: Date.now() };
+}
 
 async function inspectUpscaleToastState(cdp: CdpSession): Promise<'upscaling' | 'done' | 'failed' | 'none'> {
   const res = await cdp.eval(`(() => {
@@ -1395,10 +1727,23 @@ async function triggerAndCaptureHighResDownload(
   slotDownloadDir: string,
   seenDlFiles: Set<string>,
   onStatus?: (msg: string) => void,
+  subscribeSPrCad?: (fn: (ev: SPrCadEvent) => void) => () => void,
 ): Promise<HighResDownloadResult> {
   const resLabel = res === '4K' ? '4K' : res === '2K' ? '2K' : '1K';
   await dismissOldUpscaleToasts(cdp);
   const startTs = Date.now();
+  let sawSPrCadStart = false;
+  let sprDoneEvent: Extract<SPrCadEvent, { kind: 'done' }> | null = null;
+  const offSpr = subscribeSPrCad
+    ? subscribeSPrCad((ev) => {
+        if (ev.kind === 'start') {
+          sawSPrCadStart = true;
+        } else if (ev.kind === 'done') {
+          sprDoneEvent = ev;
+        }
+      })
+    : () => {};
+  try {
 
   // 方式 1：在当前项目画布上通过 data-media-id 精准找卡片坐标；若项目内图片较多被虚拟滚动移出可视区，自动回顶并逐屏滚动扫描寻回，且严格校验绝不是上传参考图！
   const cardMeta = await cdp.eval(`(async () => {
@@ -1592,6 +1937,46 @@ async function triggerAndCaptureHighResDownload(
       break;
     }
 
+    // 通道 2：零注入 SPrCad 网络层回包监控（报错秒停不死等 75s；拿到高清 URL 后若浏览器 2.8s 未落盘则带 Cookie 直拉真 2K/4K 图！）
+    if (sawSPrCadStart && !sawUpscalingToast) {
+      sawUpscalingToast = true;
+      deadline = Math.max(deadline, startTs + 90_000);
+      onStatus?.(`✨ Flow 正在高清重塑 ${resLabel}（SPrCad 已受理）…`);
+    }
+    if (sprDoneEvent) {
+      const doneEv: Extract<SPrCadEvent, { kind: 'done' }> = sprDoneEvent;
+      if (!doneEv.ok) {
+        failReason = doneEv.reason || 'upscale_failed';
+        break;
+      }
+      if ((doneEv.url || doneEv.base64) && Date.now() - doneEv.ts >= 2800) {
+        const directTarget = join(slotDownloadDir, `${media.mediaId.slice(0, 8)}_${resLabel}_spr.png`);
+        if (doneEv.base64) {
+          try {
+            const raw = Buffer.from(doneEv.base64, 'base64');
+            const ext = detectImageExtFromBuffer(raw);
+            if (ext && raw.length >= 120 * 1024) {
+              const p = directTarget.replace(/\.png$/i, ext);
+              writeFileSync(p, raw);
+              seenDlFiles.add(p);
+              capturedFile = p;
+              break;
+            }
+          } catch {}
+        } else if (doneEv.url) {
+          onStatus?.(`⚡ 已从 SPrCad 截获 ${resLabel} 直链，正在高速直拉保存…`);
+          const savedDirect = await download1kDirect(cdp, doneEv.url, directTarget);
+          if (savedDirect && existsSync(savedDirect) && statSync(savedDirect).size >= 120 * 1024) {
+            seenDlFiles.add(savedDirect);
+            capturedFile = savedDirect;
+            break;
+          }
+          // 防止反复直拉同一 URL
+          sprDoneEvent = { kind: 'done', ok: true, ts: doneEv.ts };
+        }
+      }
+    }
+
     const toastState = await inspectUpscaleToastState(cdp);
     if (toastState === 'upscaling') {
       if (!sawUpscalingToast) {
@@ -1612,8 +1997,8 @@ async function triggerAndCaptureHighResDownload(
       break;
     }
 
-    // 若点完 2K 超过 18s 既没弹出「正在对图片进行高清重塑」/「已完成」，目录里也没有 .crdownload 正在写入，提前结束不再傻等 75s
-    if (!sawUpscalingToast && !sawDoneToastAt && Date.now() - startTs >= 18_000 && !hasAnyActiveDownloadInDir(slotDownloadDir, startTs)) {
+    // 若点完 2K 超过 18s 既没弹出「正在对图片进行高清重塑」/「已完成」，也没看到 SPrCad 请求或 .crdownload 写入，提前结束不再傻等 75s
+    if (!sawUpscalingToast && !sawDoneToastAt && !sawSPrCadStart && Date.now() - startTs >= 18_000 && !hasAnyActiveDownloadInDir(slotDownloadDir, startTs)) {
       failReason = 'no_trigger_toast';
       break;
     }
@@ -1629,6 +2014,9 @@ async function triggerAndCaptureHighResDownload(
     return { file: capturedFile, reason: 'ok', waitedSec: Math.round((Date.now() - startTs) / 1000) };
   }
   return { file: null, reason: failReason, waitedSec: Math.round((Date.now() - startTs) / 1000) };
+  } finally {
+    offSpr();
+  }
 }
 
 /**
@@ -1873,15 +2261,15 @@ export async function runFlowImageBatchOnSlot(
         );
       }
     };
-    const snapshotDomMediaToExclude = async () => {
+    const snapshotDomMediaToExclude = async (referencesOnly = false) => {
       const snap = await cdp.eval(`(() => {
         const ids = [];
         const urls = [];
-        for (const img of Array.from(document.querySelectorAll('img[data-media-id], flow-image-ingredient-chip img'))) {
+        for (const img of Array.from(document.querySelectorAll(${JSON.stringify(referencesOnly ? 'flow-image-ingredient-chip img' : 'img[data-media-id], flow-image-ingredient-chip img')}))) {
           const mid = img.getAttribute('data-media-id');
           if (mid) ids.push(mid.toLowerCase());
           const src = img.getAttribute('src') || '';
-          if (src.includes('lh3.googleusercontent.com/asb/')) urls.push(src);
+          if (src.includes('flow-content.google/image/') || src.includes('lh3.googleusercontent.com/asb/') || src.includes('flow.google.com/asb/')) urls.push(src);
         }
         return { ids, urls };
       })()`, 5_000).catch(() => ({ ids: [], urls: [] }));
@@ -1893,6 +2281,17 @@ export async function runFlowImageBatchOnSlot(
     const trackedByReqId = new Map<string, TrackedSubmit>();
     const trackedList: TrackedSubmit[] = [];
     const seenReqUuids = new Set<string>();
+    const sprCadListeners = new Set<(ev: SPrCadEvent) => void>();
+    const subscribeSPrCad = (fn: (ev: SPrCadEvent) => void) => {
+      sprCadListeners.add(fn);
+      return () => sprCadListeners.delete(fn);
+    };
+    const emitSPrCad = (ev: SPrCadEvent) => {
+      for (const fn of [...sprCadListeners]) {
+        try { fn(ev); } catch {}
+      }
+    };
+    let activeUpsampleUrl1k: string | undefined;
     let awaitingReqBind: ((reqId: string, postData?: string, hasPostData?: boolean) => void) | null = null;
     const seenDlFiles = new Set<string>();
     try {
@@ -1903,6 +2302,7 @@ export async function runFlowImageBatchOnSlot(
 
     const attachMediaToSubmit = (sub: TrackedSubmit, m: CapturedMedia) => {
       const key = m.mediaId.toLowerCase();
+      if (trackedList.some((other) => other !== sub && other.mediaIds.some((id) => id.toLowerCase() === key))) return;
       const prev = mediaById.get(key);
       mediaById.set(key, {
         mediaId: m.mediaId,
@@ -1940,6 +2340,8 @@ export async function runFlowImageBatchOnSlot(
           const fn = awaitingReqBind;
           awaitingReqBind = null;
           fn(params.requestId, postData, Boolean(params?.request?.hasPostData));
+        } else if (matchedRpc === 'SPrCad') {
+          emitSPrCad({ kind: 'start', ts: Date.now() });
         }
       }
     });
@@ -1976,7 +2378,7 @@ export async function runFlowImageBatchOnSlot(
         }
         const medias = parseMediaFromBody(body, projectId, nonOutputMediaIds, nonOutputUrls);
         for (const m of medias) attachMediaToSubmit(sub, m);
-        if (sub.mediaIds.length > 0) {
+        if (sub.mediaIds.length >= sub.expectedCount) {
           sub.status = 'completed';
           sub.resolveGen?.();
         } else {
@@ -1990,13 +2392,6 @@ export async function runFlowImageBatchOnSlot(
             sub.resolveGen?.();
             return;
           }
-          // 否则给紧随其后的 as29s / 画布渲染留出 3.2 秒到达时间再进入 DOM 阶段
-          setTimeout(() => {
-            if (sub.status === 'generating') {
-              sub.status = 'completed';
-              sub.resolveGen?.();
-            }
-          }, 3200);
         }
       } else if (meta.rpc === 'as29s') {
         const medias = parseMediaFromBody(body, projectId, nonOutputMediaIds, nonOutputUrls);
@@ -2006,39 +2401,22 @@ export async function runFlowImageBatchOnSlot(
         const hasGenerating = trackedList.some((s) => s.status === 'generating');
         if (!hasGenerating) {
           for (const m of medias) {
+            if (mediaById.has(m.mediaId.toLowerCase())) continue;
             nonOutputMediaIds.add(m.mediaId.toLowerCase());
             if (m.url1k) nonOutputUrls.add(m.url1k);
           }
           return;
         }
-        const generatingSubs = trackedList.filter((s) => s.status === 'generating' && s.mediaIds.length < s.expectedCount);
         for (const m of medias) {
           const mk = m.mediaId.toLowerCase();
-          // 1) 先按已知 mediaId 精准归属（绝不覆盖/抢占已被其它任务认领的 ID）
-          let owner = trackedList.find((s) => s.mediaIds.some((id) => id.toLowerCase() === mk));
-          // 2) 按提交时 f.req 提取的前端唯一 v4 UUID 精准双向匹配（先查当前图 URL 周边局部窗口，再查整包，多任务并发 100% 零串图！）
-          if (!owner) {
-            const urlPos = m.url1k ? decoded.indexOf(m.url1k) : -1;
-            const localWin = urlPos >= 0
-              ? decodedLower.slice(Math.max(0, urlPos - 2400), Math.min(decodedLower.length, urlPos + 1200))
-              : '';
-            if (localWin) {
-              owner = trackedList.find((s) => s.requestUuids.some((u) => localWin.includes(u)));
+          let owner = trackedList.find((sub) => sub.mediaIds.some((id) => id.toLowerCase() === mk));
+          if (!owner && m.url1k) {
+            const urlPos = decoded.indexOf(m.url1k);
+            if (urlPos >= 0) {
+              const local = decodedLower.slice(Math.max(0, urlPos - 2400), urlPos + 1200);
+              const matches = trackedList.filter((sub) => sub.requestUuids.some((uuid) => local.includes(uuid)));
+              if (matches.length === 1 && matches[0].status === 'generating') owner = matches[0];
             }
-            if (!owner) {
-              owner = trackedList.find((s) => s.requestUuids.some((u) => decodedLower.includes(u)));
-            }
-          }
-          // 3) 再按提示词原文精准归属到对应 TrackedSubmit
-          if (!owner) {
-            owner = trackedList.find((s) => {
-              const snippet = s.prompt.trim().slice(0, 48);
-              return snippet.length >= 6 && decoded.includes(snippet);
-            });
-          }
-          // 4) 仅当全页只有唯一 1 条正在生成的任务时才兜底归属，避免并发 2+ 条时盲猜串图！
-          if (!owner && generatingSubs.length === 1) {
-            owner = generatingSubs[0];
           }
           if (owner) {
             attachMediaToSubmit(owner, m);
@@ -2048,13 +2426,20 @@ export async function runFlowImageBatchOnSlot(
             }
           }
         }
+      } else if (meta.rpc === 'SPrCad') {
+        emitSPrCad(parseSPrCadResponse(body, meta.httpStatus, nonOutputUrls, activeUpsampleUrl1k));
       }
     });
 
     cdp.on('Network.loadingFailed', (params: any) => {
       const meta = reqTypeById.get(params.requestId);
-      if (!meta || meta.rpc !== 'ogiZ0b') return;
+      if (!meta) return;
       reqTypeById.delete(params.requestId);
+      if (meta.rpc === 'SPrCad') {
+        emitSPrCad({ kind: 'done', ok: false, reason: 'upscale_failed', ts: Date.now() });
+        return;
+      }
+      if (meta.rpc !== 'ogiZ0b') return;
       const sub = trackedByReqId.get(params.requestId);
       if (sub && sub.status === 'generating') {
         sub.status = 'failed';
@@ -2083,6 +2468,8 @@ export async function runFlowImageBatchOnSlot(
     const queue = [...items];
     const inFlightPromises = new Set<Promise<void>>();
     let lastSubmitAt = 0;
+    let consecutiveUploadFails = 0;
+    const failedUploadRefKeys = new Set<string>();
 
     const runOneItem = async (item: FlowImageTaskItem) => {
       const row = item.row;
@@ -2137,20 +2524,42 @@ export async function runFlowImageBatchOnSlot(
           cb.knownUploadedNames,
           cb.onUploadedNames,
           cb.onLog,
+          (msg) => cb.onRowProgress(row.id, `${msg}（${cb.accountEmail}）`),
         );
         if (!att.ok) {
-          return { ok: false, err: att.error || '挂载参考图失败', kind: att.errorKind || 'other', notSubmitted: true };
+          if (att.errorKind === 'upload_policy') {
+            return { ok: false, err: att.error || 'Flow 拒绝上传参考图', kind: 'upload_policy', notSubmitted: false };
+          }
+          consecutiveUploadFails++;
+          const refKey = item.refUploadPaths.map((p) => basename(p).toLowerCase()).sort().join('|');
+          const errText = att.error || '挂载参考图失败';
+          const isStuckUpload = /转圈|未就绪|超时|禁止重复上传|未能挂载到提示框/.test(errText);
+          if (isStuckUpload || (refKey && failedUploadRefKeys.has(refKey)) || consecutiveUploadFails >= 2) {
+            if (!stopReason) {
+              stopReason = 'cdp_lost';
+              stopMessage = `${errText}，已熔断停止本号防重复堆图，自动换号继续`;
+              cb.onLog(`🛑 ${cb.accountEmail} ${stopMessage}`, 'warn');
+            }
+          } else if (refKey) {
+            failedUploadRefKeys.add(refKey);
+          }
+          return { ok: false, err: errText, kind: att.errorKind || 'other', notSubmitted: true };
+        }
+        if (item.refUploadPaths.length > 0) {
+          consecutiveUploadFails = 0;
         }
 
-        // 提交前再次快照当前页面上所有的参考图与历史图 mediaId/URL，彻底杜绝把参考图误认成新生成成图！
-        await snapshotDomMediaToExclude();
+        // 只排除本次挂载的参考图，画布上可能已有其他任务的新结果。
+        await snapshotDomMediaToExclude(true);
 
         // 准备捕获 ogiZ0b requestId（含 reCAPTCHA 耗时，最长等 18 秒）
         recentRpcs.length = 0;
         let capturedReqId = '';
         let earlyFired = false;
+        let cancelReqBind = () => {};
         const reqBindPromise = new Promise<string>((resolve) => {
-          awaitingReqBind = (id: string, postData?: string, hasPostData?: boolean) => {
+          const bind = (id: string, postData?: string, hasPostData?: boolean) => {
+            clearTimeout(timer);
             earlyFired = true;
             // 同步立刻绑定 trackedByReqId，并提取 f.req 里的唯一 v4 UUID（彻底消除回包竞态与并发串图）
             sub.reqId = id;
@@ -2170,15 +2579,18 @@ export async function runFlowImageBatchOnSlot(
             if (!trackedList.includes(sub)) trackedList.push(sub);
             resolve(id);
           };
-          setTimeout(() => {
-            if (awaitingReqBind) awaitingReqBind = null;
+          cancelReqBind = () => {
+            clearTimeout(timer);
+            if (awaitingReqBind === bind) awaitingReqBind = null;
             resolve('');
-          }, 18_000);
+          };
+          const timer = setTimeout(cancelReqBind, 18_000);
+          awaitingReqBind = bind;
         });
 
         const typed = await typePromptAndSubmit(cdp, row.prompt, () => earlyFired);
         if (!typed.ok) {
-          awaitingReqBind = null;
+          cancelReqBind();
           return { ok: false, err: typed.error || '提交失败', kind: 'other', notSubmitted: false };
         }
 
@@ -2293,22 +2705,10 @@ export async function runFlowImageBatchOnSlot(
         return;
       }
 
-      // 阶段 C：严格优先按本条专属 ogiZ0b / as29s 回包的 sub.mediaIds 锁定 DOM 卡片（100% 防多任务并发串图），
-      // 每轮轮询实时刷新 ownMediaIdSet（兼容晚到的 as29s），且绝不误抢其他并发任务的图卡！
+      // 阶段 C：只匹配已归属到本次请求的图片 ID。
       const expectedNum = Math.max(1, sub.expectedCount || cfg.count || 1);
       const domDiscovered: CapturedMedia[] = [];
-      const promptPrefix = row.prompt.trim().slice(0, 24).toLowerCase();
       for (let waitDom = 0; waitDom < 12; waitDom++) {
-        const ownMediaIdSet = new Set(sub.mediaIds.map((id) => id.toLowerCase()));
-        // 实时刷新其他活跃/已完成任务的专属 mediaId 与提示词前缀，确保绝不误抢并发伙伴的图卡
-        const otherOwnedIds = new Set<string>();
-        const otherPromptPrefixes: string[] = [];
-        for (const other of trackedList) {
-          if (other === sub) continue;
-          for (const oid of other.mediaIds) otherOwnedIds.add(oid.toLowerCase());
-          const op = other.prompt.trim().slice(0, 14).toLowerCase();
-          if (op.length >= 6) otherPromptPrefixes.push(op);
-        }
         const cards: Array<{ mediaId: string; src: string; label: string }> = await cdp.eval(`(() => {
           const out = [];
           for (const img of Array.from(document.querySelectorAll('img[data-media-id]'))) {
@@ -2321,53 +2721,18 @@ export async function runFlowImageBatchOnSlot(
           }
           return out;
         })()`, 5_000).catch(() => []);
-        const freshCards = (cards || []).filter((c) => {
-          const k = c.mediaId.toLowerCase();
-          if (nonOutputMediaIds.has(k) || claimedOutputMediaIds.has(k)) return false;
-          if (!ownMediaIdSet.has(k) && otherOwnedIds.has(k)) return false;
-          if (isUploadedAssetLabel(c.label)) return false;
-          return true;
-        });
-
-        // 优先级 1：直接命中本条任务专属 ogiZ0b/as29s 返回的 mediaId（并发时 100% 精准零串图）
-        const ownCards = freshCards.filter((c) => ownMediaIdSet.has(c.mediaId.toLowerCase()));
-        let picked: typeof freshCards = [];
-        if (ownMediaIdSet.size >= expectedNum) {
-          // 网络回包已给全本条全部 mediaId：只认这几个专属 ID，绝不碰别的卡片！
-          if (ownCards.length >= expectedNum || (waitDom >= 6 && ownCards.length > 0)) {
-            picked = ownCards.slice(0, expectedNum);
-          }
-        } else {
-          // 网络回包未返齐：先取专属 ID，再按提示词（DOM label 或 as29s prompt）精准匹配补齐
-          const pickedSet = new Set(ownCards.map((c) => c.mediaId.toLowerCase()));
-          const remainFresh = freshCards.filter((c) => !pickedSet.has(c.mediaId.toLowerCase()));
-          const matchOwnPrompt = (c: { mediaId: string; label: string }) => {
-            if (promptPrefix.length < 6) return false;
-            const p14 = promptPrefix.slice(0, 14);
-            if (c.label.toLowerCase().includes(p14)) return true;
-            const netP = (mediaById.get(c.mediaId.toLowerCase())?.prompt || '').toLowerCase();
-            return Boolean(netP && netP.includes(p14));
-          };
-          const matchOtherPrompt = (c: { mediaId: string; label: string }) => {
-            if (!otherPromptPrefixes.length) return false;
-            const lbl = c.label.toLowerCase();
-            const netP = (mediaById.get(c.mediaId.toLowerCase())?.prompt || '').toLowerCase();
-            return otherPromptPrefixes.some((op) => lbl.includes(op) || (netP && netP.includes(op)));
-          };
-          const exactPromptCards = remainFresh.filter(matchOwnPrompt);
-          const safeUnmatched = remainFresh.filter((c) => !matchOtherPrompt(c));
-          const combined = [...ownCards, ...exactPromptCards];
-          const otherUnfinished = trackedList.some((other) => other !== sub && other.status === 'generating');
-          if (combined.length >= expectedNum) {
-            picked = combined.slice(0, expectedNum);
-          } else if (waitDom >= 5 && combined.length > 0) {
-            picked = combined.slice(0, expectedNum);
-          } else if ((!otherUnfinished && safeUnmatched.length + ownCards.length >= expectedNum) || (waitDom >= 7 && safeUnmatched.length + ownCards.length > 0)) {
-            // 排除了其他任务的专属 mediaId 与提示词后，若画布已渲染出唯一/安全的新生成图卡，及时认领不再误判失败
-            picked = [...ownCards, ...safeUnmatched].slice(0, expectedNum);
-          }
+        const ownMediaIds = new Set(sub.mediaIds.map((id) => id.toLowerCase()));
+        const uniqueCards = new Map<string, (typeof cards)[number]>();
+        for (const card of cards || []) {
+          const id = card.mediaId.toLowerCase();
+          if (!ownMediaIds.has(id) || nonOutputMediaIds.has(id) || claimedOutputMediaIds.has(id)) continue;
+          if (!isUploadedAssetLabel(card.label)) uniqueCards.set(id, card);
         }
-
+        const picked = [...uniqueCards.values()].slice(0, expectedNum);
+        if (picked.length < expectedNum && waitDom < 11) {
+          await sleep(600);
+          continue;
+        }
         if (picked.length > 0) {
           for (const c of picked) {
             const k = c.mediaId.toLowerCase();
@@ -2376,7 +2741,7 @@ export async function runFlowImageBatchOnSlot(
             domDiscovered.push({
               mediaId: c.mediaId,
               projectId: netInfo?.projectId || projectId || undefined,
-              url1k: (c.src && c.src.includes('lh3.googleusercontent.com')) ? c.src : netInfo?.url1k,
+              url1k: (c.src && (c.src.includes('flow-content.google') || c.src.includes('lh3.googleusercontent.com'))) ? c.src : netInfo?.url1k,
               capturedAt: Date.now(),
             });
           }
@@ -2416,7 +2781,7 @@ export async function runFlowImageBatchOnSlot(
       cb.onRowProgress(row.id, `⬇️ 正在下载 ${medias.length} 张 ${highResLockedForAccount ? '1K' : cfg.downloadRes} 图片（${cb.accountEmail}）…`);
       const existingBefore = item.keepOld ? findGeneratedImagePaths(item.outputDir, row.groupName) : [];
       const baseIndexOffset = item.keepOld ? existingBefore.length : 0;
-      const totalOutCount = baseIndexOffset + medias.length;
+      const totalOutCount = baseIndexOffset + expectedNum;
       const savedPaths: string[] = [];
       let lastDlErr = '';
 
@@ -2486,15 +2851,21 @@ export async function runFlowImageBatchOnSlot(
             }
             dlRes = await withUiLock(async () => {
               await sleep(tryIdx === 1 ? 700 : 400);
-              return await triggerAndCaptureHighResDownload(
-                cdp,
-                m,
-                cfg.downloadRes,
-                cb.projectUrl,
-                cb.slotDownloadDir,
-                seenDlFiles,
-                (stMsg) => cb.onRowProgress(row.id, `${stMsg}（${cb.accountEmail}）`),
-              );
+              activeUpsampleUrl1k = m.url1k;
+              try {
+                return await triggerAndCaptureHighResDownload(
+                  cdp,
+                  m,
+                  cfg.downloadRes,
+                  cb.projectUrl,
+                  cb.slotDownloadDir,
+                  seenDlFiles,
+                  (stMsg) => cb.onRowProgress(row.id, `${stMsg}（${cb.accountEmail}）`),
+                  subscribeSPrCad,
+                );
+              } finally {
+                activeUpsampleUrl1k = undefined;
+              }
             });
             if (dlRes.file && existsSync(dlRes.file)) {
               savedPath = await moveCapturedToDest(dlRes.file, idx1);
@@ -2572,11 +2943,11 @@ export async function runFlowImageBatchOnSlot(
         if (savedPath) savedPaths.push(savedPath);
       }
 
-      const finalRes: FlowImageTaskResult = savedPaths.length > 0
+      const finalRes: FlowImageTaskResult = savedPaths.length === expectedNum
         ? { rowId: row.id, ok: true, savedPaths }
-        : resLockedSwitch
+        : resLockedSwitch && savedPaths.length === 0
           ? { rowId: row.id, ok: false, savedPaths: [], notSubmitted: true, error: lastDlErr || `账号不支持 ${cfg.downloadRes}，自动换号重试`, errorKind: 'other' }
-          : { rowId: row.id, ok: false, savedPaths: [], error: `图片下载保存失败${lastDlErr ? `（${lastDlErr}）` : ''}`, errorKind: 'other' };
+          : { rowId: row.id, ok: false, savedPaths, error: `应保存 ${expectedNum} 张，实际保存 ${savedPaths.length} 张${lastDlErr ? `（${lastDlErr}）` : ''}`, errorKind: 'other' };
       settleOnce(finalRes);
     };
 

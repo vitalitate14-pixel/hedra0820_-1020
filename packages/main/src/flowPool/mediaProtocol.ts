@@ -26,12 +26,25 @@ export function registerMediaSchemePrivileges() {
   ]);
 }
 
+/**
+ * 将 hedra-media://local/... 的 pathname 还原为本地绝对路径。
+ * 兼容 POSIX (`/Volumes/...`) 与 Windows (`/C:/...`、`/C%3A%5C...`、`//server/share/...`)。
+ */
+export function decodeMediaProtocolPath(pathname: string): string {
+  const decoded = decodeURIComponent(String(pathname || '').replace(/^\/+/, '/'));
+  // Windows 盘符路径：URL pathname 会带有前导斜杠（如 /C:/Users/... 或 /C:\Users\...），必须去掉前导斜杠
+  if (/^\/[A-Za-z]:[\\/]/.test(decoded)) {
+    return decoded.slice(1);
+  }
+  return decoded;
+}
+
 /** app ready 之后调用 */
 export function registerMediaProtocol() {
   protocol.registerFileProtocol(MEDIA_SCHEME, (request, callback) => {
     try {
       const u = new URL(request.url);
-      const p = decodeURIComponent(u.pathname.replace(/^\/+/, '/'));
+      const p = decodeMediaProtocolPath(u.pathname);
       if (VIDEO_RE.test(p) && existsSync(p) && statSync(p).isFile()) {
         // 带 ?v= 版本/mtime 参数的资源可安全长缓存，避免切换标签/翻页时重复从磁盘读取解码
         const hasVersion = u.searchParams.has('v');

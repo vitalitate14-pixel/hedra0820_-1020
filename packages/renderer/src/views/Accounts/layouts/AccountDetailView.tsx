@@ -401,9 +401,18 @@ export default function AccountDetailView({
                         </div>
                         <div className="new-toolbar-right">
                             <div className="nv-layout-switch">
-                                <Tooltip title="经典视图"><button className={`nv-layout-btn ${layoutMode === 'classic' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('classic')}><Icon icon="mdi:view-list" width={16} /></button></Tooltip>
-                                <Tooltip title="全宽表格"><button className={`nv-layout-btn ${layoutMode === 'table' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('table')}><Icon icon="mdi:table" width={16} /></button></Tooltip>
-                                <Tooltip title="三栏详情"><button className={`nv-layout-btn ${layoutMode === 'detail' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('detail')}><Icon icon="mdi:view-column" width={16} /></button></Tooltip>
+                                <Tooltip title="全宽表格">
+                                    <button className={`nv-layout-btn ${layoutMode === 'table' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('table')}>
+                                        <Icon icon="mdi:table" width={15} />
+                                        <span>表格</span>
+                                    </button>
+                                </Tooltip>
+                                <Tooltip title="三栏详情">
+                                    <button className={`nv-layout-btn ${layoutMode === 'detail' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('detail')}>
+                                        <Icon icon="mdi:view-column" width={15} />
+                                        <span>详情</span>
+                                    </button>
+                                </Tooltip>
                             </div>
 
 

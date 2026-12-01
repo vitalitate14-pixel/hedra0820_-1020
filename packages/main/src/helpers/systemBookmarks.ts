@@ -10,9 +10,22 @@
  */
 
 import { existsSync, readFileSync, readdirSync, copyFileSync, unlinkSync, mkdirSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { join, dirname } from 'node:path';
 import { homedir, tmpdir, platform } from 'node:os';
+import { arch as procArch, platform as procPlatform } from 'node:process';
 import { execFileSync, execSync } from 'node:child_process';
+import Database from 'better-sqlite3';
+
+function findBetterSqliteBinding(): string | undefined {
+    try {
+        const betterSqlite3Dir = dirname(require.resolve('better-sqlite3/package.json'));
+        const abiVersion = process.versions.modules;
+        const bindingPath = join(betterSqlite3Dir, 'bin', `${procPlatform}-${procArch}-${abiVersion}`, 'better-sqlite3.node');
+        if (existsSync(bindingPath)) return bindingPath;
+    } catch {}
+    return undefined;
+}
+const BETTER_SQLITE_BINDING = findBetterSqliteBinding();
 
 // ─── Types ───
 
@@ -39,18 +52,69 @@ interface ChromiumBrowserConfig {
     name: string;
     /** ~/Library/Application Support 下的子路径 */
     macPath: string;
+    /** Windows 候选 User Data 目录（支持 LOCALAPPDATA / APPDATA） */
+    winPaths: () => string[];
 }
 
+const winLocal = () => process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+const winRoaming = () => process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+
 const CHROMIUM_BROWSERS: ChromiumBrowserConfig[] = [
-    { name: 'Chrome', macPath: 'Google/Chrome' },
-    { name: 'Chrome Canary', macPath: 'Google/Chrome Canary' },
-    { name: 'Edge', macPath: 'Microsoft Edge' },
-    { name: 'Brave', macPath: 'BraveSoftware/Brave-Browser' },
-    { name: 'Vivaldi', macPath: 'Vivaldi' },
-    { name: 'Opera', macPath: 'com.operasoftware.Opera' },
-    { name: 'Opera GX', macPath: 'com.operasoftware.OperaGX' },
-    { name: 'Yandex', macPath: 'Yandex/YandexBrowser' },
+    { name: 'Chrome', macPath: 'Google/Chrome', winPaths: () => [join(winLocal(), 'Google', 'Chrome', 'User Data')] },
+    { name: 'Chrome Canary', macPath: 'Google/Chrome Canary', winPaths: () => [join(winLocal(), 'Google', 'Chrome SxS', 'User Data')] },
+    { name: 'Edge', macPath: 'Microsoft Edge', winPaths: () => [join(winLocal(), 'Microsoft', 'Edge', 'User Data')] },
+    { name: 'Brave', macPath: 'BraveSoftware/Brave-Browser', winPaths: () => [join(winLocal(), 'BraveSoftware', 'Brave-Browser', 'User Data')] },
+    { name: 'Vivaldi', macPath: 'Vivaldi', winPaths: () => [join(winLocal(), 'Vivaldi', 'User Data')] },
+    { name: 'Opera', macPath: 'com.operasoftware.Opera', winPaths: () => [join(winRoaming(), 'Opera Software', 'Opera Stable')] },
+    { name: 'Opera GX', macPath: 'com.operasoftware.OperaGX', winPaths: () => [join(winRoaming(), 'Opera Software', 'Opera GX Stable')] },
+    { name: 'Yandex', macPath: 'Yandex/YandexBrowser', winPaths: () => [join(winLocal(), 'Yandex', 'YandexBrowser', 'User Data')] },
 ];
+
+function resolveChromiumBrowserDirs(config: ChromiumBrowserConfig): string[] {
+    if (platform() === 'win32') {
+        return config.winPaths().filter((d) => d && existsSync(d));
+    }
+    if (platform() === 'darwin') {
+        const d = join(homedir(), 'Library', 'Application Support', config.macPath);
+        return existsSync(d) ? [d] : [];
+    }
+    return [];
+}
+
+function resolveFirefoxProfilesDir(): string | null {
+    if (platform() === 'win32') {
+        const d = join(winRoaming(), 'Mozilla', 'Firefox', 'Profiles');
+        return existsSync(d) ? d : null;
+    }
+    if (platform() === 'darwin') {
+        const d = join(homedir(), 'Library', 'Application Support', 'Firefox', 'Profiles');
+        return existsSync(d) ? d : null;
+    }
+    const linuxDir = join(homedir(), '.mozilla', 'firefox');
+    return existsSync(linuxDir) ? linuxDir : null;
+}
+
+function resolveArcSidebarPath(): string | null {
+    if (platform() === 'darwin') {
+        const p = join(homedir(), 'Library', 'Application Support', 'Arc', 'StorableSidebar.json');
+        return existsSync(p) ? p : null;
+    }
+    if (platform() === 'win32') {
+        const pkgsDir = join(winLocal(), 'Packages');
+        if (existsSync(pkgsDir)) {
+            try {
+                const arcPkg = readdirSync(pkgsDir).find((n) => n.startsWith('TheBrowserCompany.Arc_'));
+                if (arcPkg) {
+                    const p = join(pkgsDir, arcPkg, 'LocalCache', 'Local', 'Arc', 'StorableSidebar.json');
+                    if (existsSync(p)) return p;
+                }
+            } catch {}
+        }
+        const direct = join(winLocal(), 'Arc', 'StorableSidebar.json');
+        if (existsSync(direct)) return direct;
+    }
+    return null;
+}
 
 // ─── Chrome JSON 时间戳 → 毫秒 ───
 
@@ -117,39 +181,62 @@ function getChromiumProfileInfo(profileDir: string): {
 
 /** 扫描一个 Chromium 浏览器的所有 profile */
 function scanChromiumBrowser(config: ChromiumBrowserConfig): BrowserBookmarkSource[] {
-    const appSupport = join(homedir(), 'Library', 'Application Support');
-    const browserDir = join(appSupport, config.macPath);
-    if (!existsSync(browserDir)) return [];
+    const browserDirs = resolveChromiumBrowserDirs(config);
+    if (browserDirs.length === 0) return [];
 
     const results: BrowserBookmarkSource[] = [];
 
-    // 查找所有 profile 目录 (Default, Profile 1, Profile 2, ...)
-    const entries = readdirSync(browserDir, { withFileTypes: true });
-    const profileDirs = entries
-        .filter((e) => e.isDirectory() && (e.name === 'Default' || /^Profile\s+\d+$/i.test(e.name)))
-        .map((e) => e.name);
+    for (const browserDir of browserDirs) {
+        // Opera Stable / Opera GX 在 Windows 上 Bookmarks 直接位于根目录下
+        const directBookmarks = join(browserDir, 'Bookmarks');
+        const entries = readdirSync(browserDir, { withFileTypes: true });
+        const profileDirs = entries
+            .filter((e) => e.isDirectory() && (e.name === 'Default' || /^Profile\s+\d+$/i.test(e.name)))
+            .map((e) => e.name);
 
-    for (const profDirName of profileDirs) {
-        const profDir = join(browserDir, profDirName);
-        const bookmarksFile = join(profDir, 'Bookmarks');
-        if (!existsSync(bookmarksFile)) continue;
+        if (profileDirs.length === 0 && existsSync(directBookmarks)) {
+            try {
+                const bookmarks = parseChromiumBookmarks(directBookmarks);
+                if (bookmarks.length > 0) {
+                    const info = getChromiumProfileInfo(browserDir);
+                    results.push({
+                        browser: config.name,
+                        profile: 'Default',
+                        profileName: info.profileName,
+                        accountEmail: info.accountEmail,
+                        accountAvatar: info.accountAvatar,
+                        bookmarkCount: bookmarks.length,
+                        bookmarks,
+                    });
+                }
+            } catch (err: any) {
+                console.warn(`[SystemBookmarks] Failed to parse ${config.name}:`, err.message);
+            }
+            continue;
+        }
 
-        try {
-            const bookmarks = parseChromiumBookmarks(bookmarksFile);
-            if (bookmarks.length === 0) continue;
+        for (const profDirName of profileDirs) {
+            const profDir = join(browserDir, profDirName);
+            const bookmarksFile = join(profDir, 'Bookmarks');
+            if (!existsSync(bookmarksFile)) continue;
 
-            const info = getChromiumProfileInfo(profDir);
-            results.push({
-                browser: config.name,
-                profile: profDirName,
-                profileName: info.profileName,
-                accountEmail: info.accountEmail,
-                accountAvatar: info.accountAvatar,
-                bookmarkCount: bookmarks.length,
-                bookmarks,
-            });
-        } catch (err: any) {
-            console.warn(`[SystemBookmarks] Failed to parse ${config.name}/${profDirName}:`, err.message);
+            try {
+                const bookmarks = parseChromiumBookmarks(bookmarksFile);
+                if (bookmarks.length === 0) continue;
+
+                const info = getChromiumProfileInfo(profDir);
+                results.push({
+                    browser: config.name,
+                    profile: profDirName,
+                    profileName: info.profileName,
+                    accountEmail: info.accountEmail,
+                    accountAvatar: info.accountAvatar,
+                    bookmarkCount: bookmarks.length,
+                    bookmarks,
+                });
+            } catch (err: any) {
+                console.warn(`[SystemBookmarks] Failed to parse ${config.name}/${profDirName}:`, err.message);
+            }
         }
     }
 
@@ -159,6 +246,7 @@ function scanChromiumBrowser(config: ChromiumBrowserConfig): BrowserBookmarkSour
 // ─── Safari ───
 
 function scanSafari(): BrowserBookmarkSource[] {
+    if (platform() !== 'darwin') return [];
     const plistPath = join(homedir(), 'Library', 'Safari', 'Bookmarks.plist');
     if (!existsSync(plistPath)) return [];
 
@@ -223,8 +311,8 @@ function parseSafariXml(xml: string): SystemBookmarkEntry[] {
 // ─── Firefox ───
 
 function scanFirefox(): BrowserBookmarkSource[] {
-    const firefoxDir = join(homedir(), 'Library', 'Application Support', 'Firefox', 'Profiles');
-    if (!existsSync(firefoxDir)) return [];
+    const firefoxDir = resolveFirefoxProfilesDir();
+    if (!firefoxDir || !existsSync(firefoxDir)) return [];
 
     const results: BrowserBookmarkSource[] = [];
 
@@ -288,19 +376,37 @@ function readFirefoxPlaces(dbPath: string, profileName: string): SystemBookmarkE
       ORDER BY b.dateAdded DESC;
     `;
 
-        // 优先使用系统自带 sqlite3 CLI（子进程隔离，避免 Electron 与 Node ABI 不匹配导致 better-sqlite3 原生崩溃闪退）
+        // macOS 优先使用系统自带 sqlite3 CLI；Windows 通常无 sqlite3 CLI，自动回退 better-sqlite3 原生驱动
         let rows: any[] = [];
-        const sqliteBin = platform() === 'darwin' && existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3';
-        try {
-            const out = execFileSync(sqliteBin, ['-readonly', '-json', tempDb, sql], {
-                encoding: 'utf-8',
-                timeout: 10_000,
-                maxBuffer: 20 * 1024 * 1024,
-            }).trim();
-            rows = out ? JSON.parse(out) : [];
-        } catch (cliErr: any) {
-            console.warn(`[SystemBookmarks] sqlite3 CLI 读取 Firefox 书签失败 (${profileName}):`, cliErr?.message || cliErr);
-            return [];
+        let cliLoaded = false;
+        if (platform() !== 'win32') {
+            const sqliteBin = platform() === 'darwin' && existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3';
+            try {
+                const out = execFileSync(sqliteBin, ['-readonly', '-json', tempDb, sql], {
+                    encoding: 'utf-8',
+                    timeout: 10_000,
+                    maxBuffer: 20 * 1024 * 1024,
+                }).trim();
+                rows = out ? JSON.parse(out) : [];
+                cliLoaded = true;
+            } catch (cliErr: any) {
+                console.warn(`[SystemBookmarks] sqlite3 CLI 读取 Firefox 书签失败 (${profileName})，尝试 better-sqlite3:`, cliErr?.message || cliErr);
+            }
+        }
+        if (!cliLoaded) {
+            let dbConn: InstanceType<typeof Database> | null = null;
+            try {
+                const opts: any = { readonly: true, fileMustExist: true };
+                if (BETTER_SQLITE_BINDING) opts.nativeBinding = BETTER_SQLITE_BINDING;
+                dbConn = new Database(tempDb, opts);
+                rows = dbConn.prepare(sql).all();
+            } catch (dbErr: any) {
+                console.warn(`[SystemBookmarks] better-sqlite3 读取 Firefox 书签失败 (${profileName}):`, dbErr?.message || dbErr);
+                cleanup();
+                return [];
+            } finally {
+                try { dbConn?.close(); } catch {}
+            }
         }
 
         cleanup();
@@ -320,8 +426,8 @@ function readFirefoxPlaces(dbPath: string, profileName: string): SystemBookmarkE
 // ─── Arc ───
 
 function scanArc(): BrowserBookmarkSource[] {
-    const arcPath = join(homedir(), 'Library', 'Application Support', 'Arc', 'StorableSidebar.json');
-    if (!existsSync(arcPath)) return [];
+    const arcPath = resolveArcSidebarPath();
+    if (!arcPath || !existsSync(arcPath)) return [];
 
     try {
         const raw = readFileSync(arcPath, 'utf-8');
@@ -435,34 +541,42 @@ export function scanAllBrowserBookmarks(): BrowserBookmarkSource[] {
  */
 export function detectInstalledBrowsers(): { name: string; profiles: number; hasBookmarks: boolean }[] {
     const results: { name: string; profiles: number; hasBookmarks: boolean }[] = [];
-    const appSupport = join(homedir(), 'Library', 'Application Support');
 
     // Chromium 系列
     for (const config of CHROMIUM_BROWSERS) {
-        const browserDir = join(appSupport, config.macPath);
-        if (!existsSync(browserDir)) continue;
-        try {
-            const entries = readdirSync(browserDir, { withFileTypes: true });
-            const profileDirs = entries.filter(
-                (e) => e.isDirectory() && (e.name === 'Default' || /^Profile\s+\d+$/i.test(e.name)),
-            );
-            const hasBookmarks = profileDirs.some((p) =>
-                existsSync(join(browserDir, p.name, 'Bookmarks')),
-            );
-            if (profileDirs.length > 0) {
-                results.push({ name: config.name, profiles: profileDirs.length, hasBookmarks });
-            }
-        } catch { }
+        const browserDirs = resolveChromiumBrowserDirs(config);
+        let profileCount = 0;
+        let hasBookmarks = false;
+        for (const browserDir of browserDirs) {
+            try {
+                const entries = readdirSync(browserDir, { withFileTypes: true });
+                const profileDirs = entries.filter(
+                    (e) => e.isDirectory() && (e.name === 'Default' || /^Profile\s+\d+$/i.test(e.name)),
+                );
+                if (profileDirs.length > 0) {
+                    profileCount += profileDirs.length;
+                    if (profileDirs.some((p) => existsSync(join(browserDir, p.name, 'Bookmarks')))) {
+                        hasBookmarks = true;
+                    }
+                } else if (existsSync(join(browserDir, 'Bookmarks'))) {
+                    profileCount += 1;
+                    hasBookmarks = true;
+                }
+            } catch { }
+        }
+        if (profileCount > 0) {
+            results.push({ name: config.name, profiles: profileCount, hasBookmarks });
+        }
     }
 
-    // Safari
-    if (existsSync(join(homedir(), 'Library', 'Safari', 'Bookmarks.plist'))) {
+    // Safari (仅 macOS)
+    if (platform() === 'darwin' && existsSync(join(homedir(), 'Library', 'Safari', 'Bookmarks.plist'))) {
         results.push({ name: 'Safari', profiles: 1, hasBookmarks: true });
     }
 
     // Firefox
-    const ffDir = join(appSupport, 'Firefox', 'Profiles');
-    if (existsSync(ffDir)) {
+    const ffDir = resolveFirefoxProfilesDir();
+    if (ffDir && existsSync(ffDir)) {
         try {
             const profiles = readdirSync(ffDir, { withFileTypes: true }).filter((e) => e.isDirectory());
             const hasBookmarks = profiles.some((p) => existsSync(join(ffDir, p.name, 'places.sqlite')));
@@ -473,7 +587,7 @@ export function detectInstalledBrowsers(): { name: string; profiles: number; has
     }
 
     // Arc
-    if (existsSync(join(appSupport, 'Arc', 'StorableSidebar.json'))) {
+    if (resolveArcSidebarPath()) {
         results.push({ name: 'Arc', profiles: 1, hasBookmarks: true });
     }
 
@@ -519,10 +633,8 @@ export function scanAccountBrowserBookmarks(profilesRoot: string): BrowserBookma
                 // 从目录名提取邮箱
                 const displayName = accountDir.includes('_') ? accountDir.replace(/_/, '@') : accountDir;
 
-                // 尝试从 Preferences 读取账户信息
-                const prefDir = bookmarksFile.includes('/Default/')
-                    ? join(profilesRoot, accountDir, 'Default')
-                    : join(profilesRoot, accountDir);
+                // 尝试从 Preferences 读取账户信息（兼容 Windows 反斜杠路径）
+                const prefDir = dirname(bookmarksFile);
                 const info = getChromiumProfileInfo(prefDir);
 
                 results.push({

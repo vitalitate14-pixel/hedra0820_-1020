@@ -18,6 +18,10 @@ export interface FirefoxAccountBinding {
   museSyncedAt?: number;
   museLoginStatus?: 'logged_in' | 'login_required' | 'unknown';
   museLoginCheckedAt?: number;
+  /** 最近一次确认该火狐容器已登录 Google / Gmail 邮箱的时间戳（与 Muse 同步登录严格区分） */
+  googleLoggedInAt?: number;
+  googleLoginStatus?: 'logged_in' | 'login_required' | 'unknown';
+  googleLoginCheckedAt?: number;
 }
 
 export interface FirefoxInstanceRecord {
@@ -44,6 +48,7 @@ export interface FirefoxLiveContainerInfo {
   color?: string;
   icon?: string;
   hasMuseSession?: boolean;
+  hasGoogleSession?: boolean;
 }
 
 export interface FirefoxInstanceInfo {

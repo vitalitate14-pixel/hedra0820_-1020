@@ -197,13 +197,37 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolPause', async () => flowPoolManager.pause());
   IPC.on('flowPoolResume', async () => flowPoolManager.resume());
   IPC.on('flowPoolStop', async (stopAll) => flowPoolManager.stop(!!stopAll));
+  const normWorkbenchKind = (k: any): 'video' | 'image' | 'gpt_image' | 'dola_video' | 'rh_video' =>
+    k === 'image' || k === 'gpt_image' || k === 'dola_video' || k === 'rh_video' ? k : 'video';
   IPC.on('flowPoolSwitchWorkbenchKind', async (kind) =>
-    flowPoolManager.switchWorkbenchKind(kind === 'image' ? 'image' : 'video'),
+    flowPoolManager.switchWorkbenchKind(normWorkbenchKind(kind)),
   );
   IPC.on('flowPoolSwitchTaskTab', async (tabId) => flowPoolManager.switchTaskTab(String(tabId || '')));
   IPC.on('flowPoolAddTaskTab', async (name, kind) =>
-    flowPoolManager.addTaskTab(name ? String(name) : undefined, kind === 'image' ? 'image' : kind === 'video' ? 'video' : undefined),
+    flowPoolManager.addTaskTab(
+      name ? String(name) : undefined,
+      kind ? normWorkbenchKind(kind) : undefined,
+    ),
   );
+  IPC.on('flowPoolPickAudio', async (payload) => {
+    const st = flowPoolManager.getState();
+    const cur = payload?.currentAudioPath || st.settings.rhDefaultAudioPath || '';
+    const refDir = cur && existsSync(cur) ? dirname(cur) : st.settings.materialDir;
+    const res = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      defaultPath: refDir && existsSync(refDir) ? refDir : undefined,
+      title: '选择音频文件（用于 RunningHub 数字人 / Inf 数字人）',
+      filters: [{ name: '音频文件', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] }],
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    const picked = res.filePaths[0];
+    if (payload?.rowId) {
+      flowPoolManager.setRowAudio(String(payload.rowId), picked);
+    } else {
+      flowPoolManager.updateSettings({ rhDefaultAudioPath: picked });
+    }
+    return { canceled: false, audioPath: picked, audioName: basename(picked) };
+  });
   IPC.on('flowPoolRenameTaskTab', async (tabId, name) => flowPoolManager.renameTaskTab(String(tabId || ''), String(name || '')));
   IPC.on('flowPoolMoveTaskTab', async (tabId, direction) => flowPoolManager.moveTaskTab(String(tabId || ''), Number(direction)));
   IPC.on('flowPoolDeleteTaskTab', async (tabId) => flowPoolManager.deleteTaskTab(String(tabId || '')));
@@ -212,10 +236,15 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   IPC.on('flowPoolAckAlert', async () => flowPoolManager.ackAlert());
   IPC.on('flowPoolClearAccountProject', async (id) => flowPoolManager.clearAccountProject(Array.isArray(id) ? id.map(Number) : Number(id)));
   IPC.on('flowPoolClearCooldown', async (id) => flowPoolManager.clearCooldown(Array.isArray(id) ? id.map(Number) : Number(id)));
+  IPC.on('flowPoolForceUseAccounts', async (id) => flowPoolManager.forceUseAccounts(Array.isArray(id) ? id.map(Number) : Number(id)));
   IPC.on('flowPoolMarkAbnormal', async (id, mode) => flowPoolManager.markAbnormal(Array.isArray(id) ? id.map(Number) : Number(id), mode === 'clear' ? 'clear' : 'inc'));
   IPC.on('flowPoolOpenPath', async (p) => {
     if (p && existsSync(p)) shell.showItemInFolder(p);
   });
+  IPC.on('flowPoolFirefoxStatus', async () => flowPoolManager.firefoxFlowStatus());
+  IPC.on('flowPoolFirefoxLaunch', async (focus) => flowPoolManager.firefoxFlowLaunch(focus !== false));
+  IPC.on('flowPoolFirefoxClose', async () => flowPoolManager.firefoxFlowClose());
+  IPC.on('flowPoolFirefoxOpenAccount', async (accountId) => flowPoolManager.firefoxFlowOpenAccount(Number(accountId)));
   IPC.on('flowPoolReadClipboard', async () => ({ html: clipboard.readHTML() || '', text: clipboard.readText() || '' }));
   IPC.on('flowPoolWriteClipboard', async (payload) => {
     if (payload && typeof payload === 'object') {
@@ -232,20 +261,42 @@ export function FlowPoolHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       throw new Error('未找到对应的图片文件，请先点击「🖼 查找/刷新素材」');
     }
     let img = nativeImage.createFromPath(cleanPath);
-    if (img.isEmpty() && process.platform === 'darwin') {
+    if (img.isEmpty() && (process.platform === 'darwin' || process.platform === 'win32')) {
       const tmpDir = getFlowPoolDir();
       mkdirSync(tmpDir, { recursive: true });
       const tmpPng = join(tmpDir, `_clip_copy_${Date.now()}.png`);
-      await new Promise<void>((resolve, reject) => {
-        execFile('/usr/bin/sips', ['-s', 'format', 'png', cleanPath, '--out', tmpPng], { timeout: 15000 }, (err) => {
-          if (err) reject(err);
-          else resolve();
-        });
-      });
-      img = nativeImage.createFromPath(tmpPng);
       try {
-        unlinkSync(tmpPng);
-      } catch {}
+        if (process.platform === 'darwin') {
+          await new Promise<void>((resolve, reject) => {
+            execFile('/usr/bin/sips', ['-s', 'format', 'png', cleanPath, '--out', tmpPng], { timeout: 15000 }, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
+        } else {
+          // Windows 兜底：使用 .NET System.Drawing 转码为 PNG
+          const ps = [
+            'Add-Type -AssemblyName System.Drawing',
+            `$src = $env:HEDRA_IMG_SRC`,
+            `$dst = $env:HEDRA_IMG_DST`,
+            `$bmp = [System.Drawing.Image]::FromFile($src)`,
+            `try { $bmp.Save($dst, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() }`,
+          ].join('; ');
+          await new Promise<void>((resolve, reject) => {
+            execFile(
+              'powershell.exe',
+              ['-NoProfile', '-NonInteractive', '-Command', ps],
+              { timeout: 15000, windowsHide: true, env: { ...process.env, HEDRA_IMG_SRC: cleanPath, HEDRA_IMG_DST: tmpPng } },
+              (err) => (err ? reject(err) : resolve()),
+            );
+          });
+        }
+        img = nativeImage.createFromPath(tmpPng);
+      } finally {
+        try {
+          unlinkSync(tmpPng);
+        } catch {}
+      }
     }
     if (img.isEmpty()) {
       throw new Error('读取图片数据失败，不支持该图片格式');

@@ -90,12 +90,15 @@ function chromeExpiryToUnixMs(chromeExpiry: number | bigint): number {
 
 function findCookiesPath(email: string): string | null {
     const candidates = candidateProfileDirs(email);
-    for (const dir of candidates) {
+    const stableDir = getStableProfilePath(email);
+    const dirs = stableDir && !candidates.includes(stableDir) ? [...candidates, stableDir] : candidates;
+    for (const dir of dirs) {
+        // Chrome 96+（尤其是 Windows）将 Cookies 存放在 Default/Network/Cookies，旧版和部分 macOS 配置仍在 Default/Cookies
+        const networkCookiesPath = join(dir, 'Default', 'Network', 'Cookies');
+        if (existsSync(networkCookiesPath)) return networkCookiesPath;
         const cookiesPath = join(dir, 'Default', 'Cookies');
         if (existsSync(cookiesPath)) return cookiesPath;
     }
-    const stablePath = join(getStableProfilePath(email), 'Default', 'Cookies');
-    if (existsSync(stablePath)) return stablePath;
     return null;
 }
 

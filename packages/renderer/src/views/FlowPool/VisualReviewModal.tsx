@@ -30,6 +30,47 @@ function isImageMediaPath(filePath?: string): boolean {
   return IMAGE_MEDIA_RE.test(String(filePath || '').trim());
 }
 
+function ReferenceImageThumbnail({ path, name }: { path: string; name: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [path]);
+  const src = mediaUrl(path);
+  return (
+    <Tooltip
+      placement="right"
+      mouseEnterDelay={0.25}
+      title={
+        <div style={{ textAlign: 'center' }}>
+          {failed ? '参考图无法加载' : (
+            <img src={src} alt={name} style={{ display: 'block', maxWidth: 'min(420px, 60vw)', maxHeight: '65vh', objectFit: 'contain' }} />
+          )}
+          <div style={{ marginTop: 4, wordBreak: 'break-all' }}>{name}</div>
+        </div>
+      }
+      overlayInnerStyle={{ maxWidth: 'none' }}
+      overlayStyle={{ maxWidth: 'none' }}
+    >
+      <span tabIndex={0} aria-label={`原始参考图：${name}`} style={{ display: 'inline-flex', minWidth: failed ? 50 : undefined, height: 50, alignItems: 'center', justifyContent: 'center', border: '1px solid #475569', borderRadius: 5, overflow: 'hidden', background: '#111827', color: '#94a3b8', fontSize: 10, cursor: 'zoom-in' }}>
+        {failed ? '无法加载' : <img src={src} alt={name} onError={() => setFailed(true)} style={{ display: 'block', width: 'auto', height: '100%', maxWidth: 100, objectFit: 'contain' }} />}
+      </span>
+    </Tooltip>
+  );
+}
+
+function ReferenceImages({ row }: { row: FlowRow }) {
+  const images = [
+    { path: row.imagePath, name: row.imageName },
+    { path: row.endImagePath, name: row.endImageName },
+    ...(row.extraImagePaths || []).map((path, i) => ({ path, name: row.extraImageNames?.[i] })),
+  ].filter((image): image is { path: string; name: string | undefined } => Boolean(image.path));
+  if (!images.length) return null;
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+      <span style={{ fontSize: 11, color: '#94a3b8' }}>原始参考图</span>
+      {images.map((image, i) => <ReferenceImageThumbnail key={`${image.path}-${i}`} path={image.path} name={image.name || `参考图 ${i + 1}`} />)}
+    </div>
+  );
+}
+
 export interface ScannedVideoFile {
   path: string;
   name: string;
@@ -1793,7 +1834,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
   const [hoverAudio, setHoverAudio] = useState<boolean>(true);
   const [groupHoverPreview, setGroupHoverPreview] = useState<boolean>(true); // VideoKit 默认开启同组 4× 静音联播
   const [cardWidth, setCardWidth] = useState<number>(210);
-  // 画面下方文字信息显示开关：总开关（默认开） + 三个独立子项（默认开启「文件名字」与「文案内容」，关闭「最终描述词」）
+  // 画面下方文字信息显示开关：总开关及三个独立子项，默认显示并记住用户选择。
   const [cardInfoMaster, setCardInfoMaster] = useState<boolean>(
     () => localStorage.getItem('flowPool_vr_cardInfoMaster') !== '0',
   );
@@ -1804,7 +1845,7 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
     () => localStorage.getItem('flowPool_vr_showCardScript') !== '0',
   );
   const [showCardPrompt, setShowCardPrompt] = useState<boolean>(
-    () => localStorage.getItem('flowPool_vr_showCardPrompt') === '1',
+    () => localStorage.getItem('flowPool_vr_showCardPrompt') !== '0',
   );
 
   const handleToggleCardInfoMaster = useCallback(
@@ -4889,6 +4930,8 @@ export const VisualReviewModal: React.FC<VisualReviewModalProps> = ({
                                     )}
                                 </div>
                               </div>
+
+                              {!isFolderMode && row && <ReferenceImages row={row} />}
 
                               {row && expandedVersionCompareKeys[group.rawKey] && (
                                 <PromptVersionComparePanel

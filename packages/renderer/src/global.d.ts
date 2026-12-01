@@ -7,8 +7,6 @@ export declare global {
     db: OperatorsType;
     antdApp: useAppProps;
     IPC: typeof IPC;
-    openStyleCenter?: () => void;
-    closeStyleCenter?: () => void;
   }
   interface Promise<T> {
     cancel: Function;

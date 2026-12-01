@@ -10,7 +10,7 @@ import { getRowPromptVersions } from '../../../../main/src/flowPool/promptVersio
 import { IPC } from '@renderer/IPC';
 import { useMiniSwitcher } from '@renderer/hooks/useMiniSwitcher';
 import { stripOrdTags, getOrderFromMeta } from '@renderer/utils/tags';
-import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState, FlowAccountBatchPreset, FlowAccountRecord, FlowAccountStateInfo } from '@mainTypes';
+import type { FlowPoolSettings, FlowPoolState, FlowRow, FlowSlotView, FlowAccountRunState, FlowAccountBatchPreset, FlowAccountRecord, FlowAccountStateInfo, FlowWorkbenchKind } from '@mainTypes';
 import {
   SPOKEN_SCRIPT_EVENT,
   clipboardToGrid,
@@ -78,17 +78,82 @@ const IMAGE_RES_OPTIONS = [
   { value: '4K', label: '4K 超清重塑' },
 ];
 
+const IMAGE_UPLOAD_COMPRESS_OPTIONS = [
+  { value: 'original', label: '🖼 原图直传（默认）' },
+  { value: 'auto_on_slow', label: '⚡ 平时原图 · 慢网自动转 JPG' },
+  { value: 'always_jpg', label: '🗜 弱网加速 · 大图转 92% JPG' },
+];
+
+const GPT_ASPECT_OPTIONS = [
+  { value: 'auto', label: '跟随提示词（默认）' },
+  { value: '2:3', label: '2:3 竖图' },
+  { value: '1:1', label: '1:1 方形' },
+  { value: '3:2', label: '3:2 横图' },
+  { value: '9:16', label: '9:16 竖屏' },
+  { value: '16:9', label: '16:9 横屏' },
+];
+
+const GPT_COLLAGE_OPTIONS = [
+  { value: 'smart', label: '智能拼图（≥4张自动合图）' },
+  { value: 'on', label: '总是拼图（省上传额度）' },
+  { value: 'off', label: '从不拼图（逐张直传）' },
+];
+
+const DOLA_MODEL_OPTIONS = [
+  { value: 'Seedance 2.0 Fast', label: '🎬 Seedance 2.0 Fast（4~10s · 默认）' },
+  { value: 'Seedance 2.5', label: '✨ Seedance 2.5（4~30s）' },
+];
+
+const DOLA_ASPECT_OPTIONS = [
+  { value: '9:16', label: '9:16 竖屏（默认）' },
+  { value: '16:9', label: '16:9 横屏' },
+  { value: '1:1', label: '1:1 方形' },
+  { value: '3:4', label: '3:4 竖版' },
+  { value: '4:3', label: '4:3 横版' },
+  { value: '21:9', label: '21:9 电影宽屏' },
+  { value: 'auto', label: '自动比例' },
+];
+
+const RH_MODULE_OPTIONS = [
+  { value: 'multi', label: '⚡ H3 多参考（1~9 图 · 默认）' },
+  { value: 'mv', label: '🎤 H3 数字人（音频 + 1~6 图）' },
+  { value: 'inf', label: '🧑 Inf 数字人（人物图 + 音频）' },
+];
+
+const RH_ASPECT_OPTIONS = [
+  { value: '9:16', label: '9:16 竖屏（默认）' },
+  { value: '16:9', label: '16:9 横屏' },
+  { value: '1:1', label: '1:1 方形' },
+  { value: '3:4', label: '3:4 竖版' },
+  { value: '4:3', label: '4:3 横版' },
+];
+
 function isImageOutputFile(filePath?: string): boolean {
   return Boolean(filePath && /\.(png|jpe?g|webp|bmp|gif)$/i.test(filePath));
 }
 
-function isRowMissingAssetsUi(r: FlowRow, isImageMode: boolean): boolean {
-  if (!isImageMode) {
+function isRowMissingAssetsUi(
+  r: FlowRow,
+  kindOrIsImage: boolean | FlowWorkbenchKind,
+  rhModule?: string,
+  rhDefaultAudioPath?: string,
+): boolean {
+  const kind: FlowWorkbenchKind =
+    typeof kindOrIsImage === 'boolean' ? (kindOrIsImage ? 'image' : 'video') : (kindOrIsImage || 'video');
+  if (kind === 'video') {
     return !r.imagePath || (Boolean(r.endImageName) && !r.endImagePath);
   }
   const hasMain = Boolean(String(r.imageName || '').trim());
   const hasEnd = Boolean(String(r.endImageName || '').trim());
   const extras = Array.isArray(r.extraImageNames) ? r.extraImageNames.filter((n) => String(n || '').trim()) : [];
+  if (kind === 'rh_video') {
+    const hasAnyImg = Boolean(r.imagePath || r.endImagePath || (Array.isArray(r.extraImagePaths) && r.extraImagePaths.some(Boolean)));
+    if (!hasAnyImg) return true;
+    if (hasMain && !r.imagePath) return true;
+    if (hasEnd && !r.endImagePath) return true;
+    if ((rhModule === 'mv' || rhModule === 'inf') && !r.audioPath && !rhDefaultAudioPath) return true;
+    return false;
+  }
   if (!hasMain && !hasEnd && extras.length === 0) return false;
   if (hasMain && !r.imagePath) return true;
   if (hasEnd && !r.endImagePath) return true;
@@ -407,11 +472,57 @@ function isSameFlowRow(a: FlowRow, b: FlowRow): boolean {
   );
 }
 
-/** 复用未发生实质变化的子结构引用，避免每 600ms 轮询推送导致全量 useMemo 与表格单元重算 */
+/** 复用未发生实质变化的子结构引用，避免状态广播导致全量 useMemo 与表格单元重算；并原生支持主进程增量 delta 广播 */
 function mergeFlowStatePreservingRefs(prev: FlowPoolState | null, next: FlowPoolState): FlowPoolState {
   if (!prev) return next;
   let rows = next.rows;
-  if (prev.activeTaskTabId === next.activeTaskTabId && Array.isArray(prev.rows) && Array.isArray(next.rows)) {
+  if (next.rowsIsDelta) {
+    if (
+      prev.activeTaskTabId === next.activeTaskTabId &&
+      Array.isArray(prev.rows) &&
+      (next.rowsTotalCount == null || prev.rows.length === next.rowsTotalCount)
+    ) {
+      const patches = Array.isArray(next.rows) ? next.rows : [];
+      if (patches.length === 0) {
+        rows = prev.rows;
+      } else {
+        const patchById = new Map<string, FlowRow>();
+        for (const p of patches) {
+          if (p && p.id) patchById.set(p.id, p);
+        }
+        let anyChanged = false;
+        const mergedRows = new Array<FlowRow>(prev.rows.length);
+        for (let i = 0; i < prev.rows.length; i++) {
+          const oldRow = prev.rows[i];
+          const patch = patchById.get(oldRow.id);
+          if (!patch) {
+            mergedRows[i] = oldRow;
+            continue;
+          }
+          const merged: FlowRow = (patch as any)._promptOmitted
+            ? {
+                ...patch,
+                prompt: oldRow.prompt,
+                spokenScript: oldRow.spokenScript,
+                promptVersions: oldRow.promptVersions,
+                videoPromptVersions: oldRow.videoPromptVersions,
+              }
+            : patch;
+          delete (merged as any)._promptOmitted;
+          if (isSameFlowRow(oldRow, merged)) {
+            mergedRows[i] = oldRow;
+          } else {
+            mergedRows[i] = merged;
+            anyChanged = true;
+          }
+        }
+        rows = anyChanged ? mergedRows : prev.rows;
+      }
+    } else {
+      // Tab 或行数尚未对齐时暂保留 prev.rows，由外层监听自动拉一次全量对齐
+      rows = prev.rows;
+    }
+  } else if (prev.activeTaskTabId === next.activeTaskTabId && Array.isArray(prev.rows) && Array.isArray(next.rows)) {
     if (prev.rows.length === next.rows.length) {
       let anyChanged = false;
       const mergedRows = new Array<FlowRow>(next.rows.length);
@@ -454,7 +565,9 @@ function mergeFlowStatePreservingRefs(prev: FlowPoolState | null, next: FlowPool
   }
 
   let accountRecords = next.accountRecords;
-  if (prev.accountRecords && next.accountRecords) {
+  if (next.accountRecordsOmitted && prev.accountRecords) {
+    accountRecords = prev.accountRecords;
+  } else if (prev.accountRecords && next.accountRecords) {
     const prevKeys = Object.keys(prev.accountRecords);
     const nextKeys = Object.keys(next.accountRecords);
     if (prevKeys.length === nextKeys.length) {
@@ -694,12 +807,14 @@ export default function FlowPool() {
     const nextRounds = nextSettings.generateRounds ?? 1;
     const nextRoundMode = nextSettings.multiRoundMode ?? 'by_round';
     const nextKind = nextSettings.workbenchKind ?? 'video';
+    const kindChanged = (prev.workbenchKind ?? 'video') !== nextKind;
     if (
+      !kindChanged &&
       prev.materialDir === nextMat &&
       prev.currentBatchSubdir === nextSub &&
       (prev.generateRounds ?? 1) === nextRounds &&
       (prev.multiRoundMode ?? 'by_round') === nextRoundMode &&
-      (prev.workbenchKind ?? 'video') === nextKind
+      prev.accountPoolsByKind === nextSettings.accountPoolsByKind
     ) {
       return prev;
     }
@@ -710,6 +825,17 @@ export default function FlowPool() {
       generateRounds: nextRounds,
       multiRoundMode: nextRoundMode,
       workbenchKind: nextKind,
+      accountPoolsByKind: nextSettings.accountPoolsByKind ?? prev.accountPoolsByKind,
+      ...(kindChanged
+        ? {
+            enabledGroups: nextSettings.enabledGroups,
+            excludedGroups: nextSettings.excludedGroups,
+            accountBatches: nextSettings.accountBatches,
+            activeBatchId: nextSettings.activeBatchId,
+            accountIds: nextSettings.accountIds,
+            lastLaunchedAccountId: nextSettings.lastLaunchedAccountId,
+          }
+        : {}),
     };
   }, []);
 
@@ -773,8 +899,27 @@ export default function FlowPool() {
         void loadAccounts();
       }, 250);
     };
+    let resyncTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleFullResync = () => {
+      if (resyncTimer) return;
+      resyncTimer = setTimeout(() => {
+        resyncTimer = null;
+        void refresh();
+      }, 300);
+    };
     const off1 = IPC.on('flowPoolStateChange', (s) => {
-      setState((prev) => mergeFlowStatePreservingRefs(prev, s));
+      setState((prev) => {
+        if (
+          s?.rowsIsDelta &&
+          (!prev ||
+            prev.activeTaskTabId !== s.activeTaskTabId ||
+            (s.rowsTotalCount != null && (prev.rows?.length || 0) !== s.rowsTotalCount))
+        ) {
+          scheduleFullResync();
+          return prev;
+        }
+        return mergeFlowStatePreservingRefs(prev, s);
+      });
       if (s?.settings) {
         setLocalSettings((prev) => syncServerSettingsFields(prev, s.settings));
       }
@@ -791,6 +936,7 @@ export default function FlowPool() {
     window.addEventListener('focus', onWinFocus);
     return () => {
       if (reloadTimer) clearTimeout(reloadTimer);
+      if (resyncTimer) clearTimeout(resyncTimer);
       off1();
       off2();
       off3();
@@ -809,7 +955,7 @@ export default function FlowPool() {
       const rows = state.rows || [];
       const done = rows.filter((r) => r.status === 'done').length;
       const failed = rows.filter((r) => r.status === 'failed').length;
-      const left = rows.filter((r) => r.status === 'pending' && !isRowMissingAssetsUi(r, state.settings?.workbenchKind === 'image')).length;
+      const left = rows.filter((r) => r.status === 'pending' && !isRowMissingAssetsUi(r, (state.settings?.workbenchKind || 'video') as FlowWorkbenchKind, state.settings?.rhModule, state.settings?.rhDefaultAudioPath)).length;
       if (!done && failed) playChime('fail');
       else if (left) playChime('partial');
       else playChime('done');
@@ -817,10 +963,50 @@ export default function FlowPool() {
   }, [state?.running]);
 
   const settings = localSettings || state?.settings;
-  const isImageMode = settings?.workbenchKind === 'image';
+  const workbenchKind: FlowWorkbenchKind = (settings?.workbenchKind || 'video') as FlowWorkbenchKind;
+  const isFlowVideoMode = workbenchKind === 'video';
+  const isFlowImageMode = workbenchKind === 'image';
+  const isGptImageMode = workbenchKind === 'gpt_image';
+  const isDolaVideoMode = workbenchKind === 'dola_video';
+  const isRhVideoMode = workbenchKind === 'rh_video';
+  const isImageMode = isFlowImageMode || isGptImageMode;
+  const allowZeroRefMode = isImageMode || isDolaVideoMode;
+  const isFirefoxImageEngine = isFlowImageMode && (settings?.imageBrowserEngine || 'chrome') === 'firefox';
+  const imageConcCap = isFirefoxImageEngine ? 20 : 10;
+  const activeMaxConcurrent = isFlowImageMode
+    ? Math.min(imageConcCap, Math.max(1, Number(settings?.imageMaxConcurrent ?? settings?.maxConcurrent ?? 4) || 4))
+    : Math.min(10, Math.max(1, Number(settings?.maxConcurrent ?? 4) || 4));
+  const activeBatchSize = isFlowImageMode
+    ? Math.min(imageConcCap, Math.max(1, Number(settings?.imageBatchSize ?? settings?.imageMaxConcurrent ?? settings?.batchSize ?? 4) || 4))
+    : Math.min(10, Math.max(1, Number(settings?.batchSize ?? 4) || 4));
+  const activeLaneSlots = (state?.slots || []).filter((sl) => (sl.kind || 'video') === workbenchKind);
 
   const patchSettings = (patch: Partial<FlowPoolSettings>) => {
-    setLocalSettings((prev) => ({ ...(prev || state!.settings), ...patch }));
+    setLocalSettings((prev) => {
+      const base = prev || state!.settings;
+      const next: FlowPoolSettings = { ...base, ...patch };
+      const curKind: FlowWorkbenchKind = (next.workbenchKind || 'video') as FlowWorkbenchKind;
+      if (
+        patch.accountIds !== undefined ||
+        patch.enabledGroups !== undefined ||
+        patch.excludedGroups !== undefined ||
+        patch.accountBatches !== undefined ||
+        patch.activeBatchId !== undefined
+      ) {
+        next.accountPoolsByKind = {
+          ...(base.accountPoolsByKind || {}),
+          [curKind]: {
+            enabledGroups: next.enabledGroups || [],
+            excludedGroups: next.excludedGroups || [],
+            accountBatches: next.accountBatches || [],
+            activeBatchId: next.activeBatchId || 'batch_1',
+            accountIds: next.accountIds || [],
+            lastLaunchedAccountId: next.lastLaunchedAccountId || 0,
+          },
+        };
+      }
+      return next;
+    });
     if (settingsTimer.current) clearTimeout(settingsTimer.current);
     pendingPatch.current = { ...pendingPatch.current, ...patch };
     settingsTimer.current = setTimeout(() => {
@@ -955,6 +1141,21 @@ export default function FlowPool() {
         autoStart
           ? `🚀 已将 ${r.matchedCount} 条更新为新版描述词（保留历史版本${keepOldOnPaste ? '与旧版视频对比' : ''}）并开始重新生成`
           : `🧬 已将 ${r.matchedCount} 条更新为新版描述词并标为「待重新生成」（保留历史版本${keepOldOnPaste ? '与旧版视频对比' : ''}）`,
+    );
+  };
+
+  const confirmUpdateVersionOnly = async () => {
+    if (!pastePreview) return;
+    const pRows = pastePreview.rows;
+    savePastedSpokenScripts(state?.rows || [], pRows, state?.activeTaskTabId, 'problem');
+    setPastePreview(null);
+    await run(
+      () => IPC.send('flowPoolMarkProblemRows', pRows, {
+        updateOnly: true,
+        preserveSpokenScript: true,
+        promptNote: '整批替换新版',
+      }),
+      (r) => `🧬 已更新 ${r.matchedCount} 条匹配任务的新版内容（${r.updatedPromptCount} 条描述词、${r.updatedImageCount} 条图片）；任务状态和重跑标记保持不变`,
     );
   };
 
@@ -1482,7 +1683,7 @@ export default function FlowPool() {
     for (const r of rows) {
       if (!selSet.has(r.id)) continue;
       total++;
-      const hasInputs = Boolean(!isRowMissingAssetsUi(r, isImageMode) && r.prompt && r.groupName);
+      const hasInputs = Boolean(!isRowMissingAssetsUi(r, workbenchKind, settings?.rhModule, settings?.rhDefaultAudioPath) && (r.prompt || (isRhVideoMode && settings?.rhModule === 'inf')) && r.groupName);
       if (r.status === 'pending' && hasInputs) {
         ready++;
         multiRoundReady++;
@@ -1511,6 +1712,7 @@ export default function FlowPool() {
       multiRoundReady: 0,
       purePending: 0,
       running: 0,
+      assigned: 0,
       done: 0,
       failed: 0,
       missing: 0,
@@ -1532,7 +1734,7 @@ export default function FlowPool() {
       vkReturnSynced: 0,
     };
     for (const r of rows) {
-      const hasInputs = Boolean(!isRowMissingAssetsUi(r, isImageMode) && r.prompt && r.groupName);
+      const hasInputs = Boolean(!isRowMissingAssetsUi(r, workbenchKind, settings?.rhModule, settings?.rhDefaultAudioPath) && (r.prompt || (isRhVideoMode && settings?.rhModule === 'inf')) && r.groupName);
       if (r.status === 'pending' && hasInputs) {
         c.multiRoundReady++;
       } else if (
@@ -1547,12 +1749,13 @@ export default function FlowPool() {
       if (isMarkedRegen) c.forceRegen++;
       if (r.status === 'done' || r.status === 'generated') c.done++;
       else if (r.status === 'failed') c.failed++;
-      else if (r.status === 'running' || r.status === 'assigned') c.running++;
+      else if (r.status === 'running') c.running++;
+      else if (r.status === 'assigned') c.assigned++;
       else {
         c.pending++;
         if (!isMarkedRegen) c.purePending++;
       }
-      if (isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending') c.missing++;
+      if (isRowMissingAssetsUi(r, workbenchKind, settings?.rhModule, settings?.rhDefaultAudioPath) && r.status === 'pending') c.missing++;
 
       if (r.vkReturnState === 'pending_regen') c.vkReturnPending++;
       else if (r.vkReturnState === 'running_regen') c.vkReturnRunning++;
@@ -1665,7 +1868,7 @@ export default function FlowPool() {
         b.pending++;
         if (!isMarkedRegen) b.purePending++;
       }
-      if (isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending') b.missing++;
+      if (isRowMissingAssetsUi(r, workbenchKind, settings?.rhModule, settings?.rhDefaultAudioPath) && r.status === 'pending') b.missing++;
 
       if (r.vkReturnState === 'pending_regen') b.vkReturnPending++;
       else if (r.vkReturnState === 'running_regen') b.vkReturnRunning++;
@@ -2032,7 +2235,7 @@ export default function FlowPool() {
       case 'failed':
         return r.status === 'failed';
       case 'missing':
-        return isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending';
+        return isRowMissingAssetsUi(r, workbenchKind, settings?.rhModule, settings?.rhDefaultAudioPath) && r.status === 'pending';
       case 'review_pending':
         return hasClip && !r.reviewStatus;
       case 'review_pass':
@@ -2110,7 +2313,7 @@ export default function FlowPool() {
       if (isMarkedRegen) return { filterKey: 'regen', filterLabel: '🔁 待重新生成' };
       if (r.status === 'running' || r.status === 'assigned') return { filterKey: 'running', filterLabel: '🔄 生成进行中' };
       if (r.status === 'failed') return { filterKey: 'failed', filterLabel: '❌ 生成失败' };
-      if (isRowMissingAssetsUi(r, isImageMode) && r.status === 'pending') return { filterKey: 'missing', filterLabel: '🖼️ 缺原图素材' };
+      if (isRowMissingAssetsUi(r, workbenchKind, settings?.rhModule, settings?.rhDefaultAudioPath) && r.status === 'pending') return { filterKey: 'missing', filterLabel: '🖼️ 缺原图素材' };
       if (r.status === 'pending') return { filterKey: 'pending', filterLabel: '⏳ 未出片·待生成' };
       if (r.reviewStatus === 'reject') return { filterKey: 'review_reject', filterLabel: '🗑️ 有片段·但不合格' };
       if (r.reviewStatus === 'pass' || r.reviewStatus === 'usable') return { filterKey: 'review_pass', filterLabel: '✓ 有片段·审核合格' };
@@ -2200,6 +2403,7 @@ export default function FlowPool() {
   );
   const activeBatch = accountBatches[activeBatchIndex] || accountBatches[0];
   const enabledGroups = activeBatch?.groups || settings?.enabledGroups || EMPTY_STR_ARRAY;
+  const dedupeAccountBatches = Boolean(settings?.dedupeAccountBatches);
 
   // 自然日边界（仅随自然日变化更新，避免每次 state 推送重新分配 Date）
   const nowMinuteKey = Math.floor(Date.now() / 60000);
@@ -2226,7 +2430,7 @@ export default function FlowPool() {
     return ts >= dayBounds.todayStartTs && ts < dayBounds.tomorrowStartTs;
   }, [state?.accountRecords, dayBounds, isImageMode]);
 
-  // 1) 按「账号批次预设（后面批次重复分组的账号，以第一批/前序批次为准自动去重）」和「排除分组」计算每个批次的账号池
+  // 1) 按「账号批次预设」和「排除分组」计算每个批次的账号池（仅在开启「批次间自动去重」时才按前序批次剔除重叠账号）
   const batchBuckets = useMemo(() => {
     const excludedSet = excludedGroups.length ? new Set(excludedGroups) : null;
     const excludeUntagged = excludedSet ? excludedSet.has(UNTAGGED_KEY) : false;
@@ -2260,12 +2464,14 @@ export default function FlowPool() {
           return false;
         });
       }
-      const earlierClaimedIds = new Set(claimedByEarlier);
-      const deduped = raw.filter((a) => !earlierClaimedIds.has(a.id));
+      const earlierClaimedIds = dedupeAccountBatches ? new Set(claimedByEarlier) : new Set<number>();
+      const deduped = dedupeAccountBatches ? raw.filter((a) => !earlierClaimedIds.has(a.id)) : raw;
       const duplicateCount = raw.length - deduped.length;
-      for (const a of deduped) {
-        claimedByEarlier.add(a.id);
-        if (!claimedByBatchName.has(a.id)) claimedByBatchName.set(a.id, b.name);
+      if (dedupeAccountBatches) {
+        for (const a of deduped) {
+          claimedByEarlier.add(a.id);
+          if (!claimedByBatchName.has(a.id)) claimedByBatchName.set(a.id, b.name);
+        }
       }
       return {
         batch: b,
@@ -2278,23 +2484,23 @@ export default function FlowPool() {
     });
 
     return { baseAccounts, buckets, claimedByBatchName };
-  }, [accounts, excludedGroups, accountBatches]);
+  }, [accounts, excludedGroups, accountBatches, dedupeAccountBatches]);
 
   const activeBucket = batchBuckets.buckets[activeBatchIndex] || batchBuckets.buckets[0];
   const groupFilteredAccounts = useMemo(() => activeBucket?.dedupedAccounts || ([] as AccountItem[]), [activeBucket]);
 
-  // 为当前批次的「参与分组」下拉框单遍统计每个分组的总数与去重后可用数（后面批次以第一批为准）
+  // 为当前批次的「参与分组」下拉框单遍统计每个分组的总数（仅开启批次间去重时附带去重后可用数）
   const groupSelectOptions = useMemo(() => {
     if (mainTabKey !== 'accounts') return [];
-    const earlierIds = activeBucket?.earlierClaimedIds || new Set<number>();
-    const earlierBatches = accountBatches.slice(0, activeBatchIndex);
+    const earlierIds = dedupeAccountBatches ? (activeBucket?.earlierClaimedIds || new Set<number>()) : new Set<number>();
+    const earlierBatches = dedupeAccountBatches ? accountBatches.slice(0, activeBatchIndex) : [];
     const totalByTag = new Map<string, number>();
     const availByTag = new Map<string, number>();
     let totalUntagged = 0;
     let availUntagged = 0;
 
     for (const a of batchBuckets.baseAccounts) {
-      const isAvail = activeBatchIndex === 0 || !earlierIds.has(a.id);
+      const isAvail = !dedupeAccountBatches || activeBatchIndex === 0 || !earlierIds.has(a.id);
       if (a.tags.length === 0) {
         totalUntagged++;
         if (isAvail) availUntagged++;
@@ -2309,7 +2515,7 @@ export default function FlowPool() {
 
     const opts = allTags.map((t) => {
       const totalCnt = totalByTag.get(t) || 0;
-      if (activeBatchIndex === 0) {
+      if (!dedupeAccountBatches || activeBatchIndex === 0) {
         return { value: t, label: `${t} (${totalCnt})` };
       }
       const availCnt = availByTag.get(t) || 0;
@@ -2325,11 +2531,13 @@ export default function FlowPool() {
     if (tagCounts.untagged > 0) {
       opts.push({
         value: UNTAGGED_KEY,
-        label: activeBatchIndex > 0 && availUntagged < totalUntagged ? `无分组标签 (去重后${availUntagged}/共${totalUntagged})` : `无分组标签 (${totalUntagged})`,
+        label: dedupeAccountBatches && activeBatchIndex > 0 && availUntagged < totalUntagged
+          ? `无分组标签 (去重后${availUntagged}/共${totalUntagged})`
+          : `无分组标签 (${totalUntagged})`,
       });
     }
     return opts;
-  }, [mainTabKey, allTags, tagCounts.untagged, batchBuckets.baseAccounts, activeBucket, accountBatches, activeBatchIndex]);
+  }, [mainTabKey, allTags, tagCounts.untagged, batchBuckets.baseAccounts, activeBucket, accountBatches, activeBatchIndex, dedupeAccountBatches]);
 
   const excludedGroupSelectOptions = useMemo(() => {
     if (mainTabKey !== 'accounts') return [];
@@ -2503,23 +2711,79 @@ export default function FlowPool() {
       const rec = recordsObj[a.id];
       const poolTs = rec?.lastUsedAt || rec?.lastRunAt || 0;
       const lastTime = timeBasis === 'any' ? Math.max(poolTs, a.lastOpenedAt || 0) : poolTs;
-      const pts = slot ? slot.points : (st?.points ?? rec?.lastPoints);
+      const pts =
+        isDolaVideoMode
+          ? (slot ? slot.points : (rec?.dolaPoints ?? null))
+          : isRhVideoMode
+            ? (slot ? slot.points : (rec?.rhPoints ?? null))
+            : (slot ? slot.points : (st?.points ?? rec?.lastPoints));
       const videoTodayCount = rec?.dayKey === dayBounds.todayStr ? (rec?.dayGenerated || 0) : 0;
       const videoTotalCount = rec?.totalGenerated ?? 0;
       const imgTodayCount = rec?.imageDayKey === dayBounds.todayStr ? (rec?.imageDayGenerated || 0) : 0;
       const imgTotalCount = rec?.imageTotalGenerated ?? 0;
-      const todayCount = isImageMode ? imgTodayCount : videoTodayCount;
-      const totalCount = isImageMode ? imgTotalCount : videoTotalCount;
+      const gptTodayCount = rec?.gptDayKey === dayBounds.todayStr ? (rec?.gptDayGenerated || 0) : 0;
+      const gptTotalCount = rec?.gptTotalGenerated ?? 0;
+      const dolaTodayCount = rec?.dolaDayKey === dayBounds.todayStr ? (rec?.dolaDayGenerated || 0) : 0;
+      const dolaTotalCount = rec?.dolaTotalGenerated ?? 0;
+      const rhTodayCount = rec?.rhDayKey === dayBounds.todayStr ? (rec?.rhDayGenerated || 0) : 0;
+      const rhTotalCount = rec?.rhTotalGenerated ?? 0;
+      const todayCount =
+        isFlowImageMode ? imgTodayCount
+          : isGptImageMode ? gptTodayCount
+            : isDolaVideoMode ? dolaTodayCount
+              : isRhVideoMode ? rhTodayCount
+                : videoTodayCount;
+      const totalCount =
+        isFlowImageMode ? imgTotalCount
+          : isGptImageMode ? gptTotalCount
+            : isDolaVideoMode ? dolaTotalCount
+              : isRhVideoMode ? rhTotalCount
+                : videoTotalCount;
       const abn = rec?.abnormalCount || 0;
       const relieved = !!rec?.abnormalRelieved;
       const isAbnToday =
+        (workbenchKind === 'video' || workbenchKind === 'image') &&
         abn > 0 &&
         !relieved &&
         (rec?.lastAbnormalDay === dayBounds.todayStr ||
           (rec?.lastAbnormalAt != null && rec.lastAbnormalAt >= dayBounds.todayStartTs && rec.lastAbnormalAt < dayBounds.tomorrowStartTs));
 
       let resetStatus: ResetStatusInfo;
-      if (isImageMode) {
+      if (isGptImageMode) {
+        const resetAt = rec?.gptQuotaResetAt || 0;
+        if (resetAt > nowTs) {
+          resetStatus = {
+            resetTime: rec?.gptQuotaResetHint || '',
+            refreshedSinceUse: false,
+            latestResetTs: 0,
+            inCooldown: true,
+            cooldownMessage: `GPT 额度用完（${rec?.gptQuotaResetHint || '冷却中'}）`,
+          };
+        } else {
+          resetStatus = { resetTime: '', refreshedSinceUse: resetAt > 0, latestResetTs: 0, inCooldown: false, cooldownMessage: '' };
+        }
+      } else if (isDolaVideoMode) {
+        const dUtc = new Date(nowTs);
+        const utcKey = `${dUtc.getUTCFullYear()}-${String(dUtc.getUTCMonth() + 1).padStart(2, '0')}-${String(dUtc.getUTCDate()).padStart(2, '0')}`;
+        const exhaustedToday = Boolean(rec?.dolaExhaustedUtcDay && rec.dolaExhaustedUtcDay === utcKey);
+        resetStatus = {
+          resetTime: '08:00',
+          refreshedSinceUse: Boolean(rec?.dolaExhaustedUtcDay && rec.dolaExhaustedUtcDay !== utcKey),
+          latestResetTs: 0,
+          inCooldown: exhaustedToday,
+          cooldownMessage: exhaustedToday ? 'Dola 今日 4 积分已用完（北京 08:00 重置）' : '',
+        };
+      } else if (isRhVideoMode) {
+        const rhExh = rec?.rhExhaustedAt || 0;
+        const inCd = rhExh > 0 && cooldownMs > 0 && nowTs - rhExh < cooldownMs;
+        resetStatus = {
+          resetTime: '',
+          refreshedSinceUse: rhExh > 0 && cooldownMs > 0 && nowTs - rhExh >= cooldownMs,
+          latestResetTs: 0,
+          inCooldown: inCd,
+          cooldownMessage: inCd ? 'RunningHub 积分不足，冷却中' : '',
+        };
+      } else if (isFlowImageMode) {
         if (isAbnToday) {
           resetStatus = {
             resetTime: '',
@@ -2556,10 +2820,11 @@ export default function FlowPool() {
         resetStatus = computeResetStatus(rec, pts, isAbnToday);
       }
       const { refreshedSinceUse, inCooldown } = resetStatus;
-      const isExh = isImageMode
+      const isNonFlowVideo = workbenchKind !== 'video';
+      const isExh = isNonFlowVideo
         ? (!isAbnToday && inCooldown)
         : (!refreshedSinceUse && (inCooldown || st?.state === 'exhausted' || (pts != null && pts < 10)));
-      const canUseNow = isImageMode
+      const canUseNow = isNonFlowVideo
         ? (!isAbnToday && !inCooldown)
         : (refreshedSinceUse || (!inCooldown && (pts != null ? pts >= cost : (!isExh && todayCount < maxV))));
 
@@ -2860,7 +3125,9 @@ export default function FlowPool() {
         .filter((a) => excludedGroups.length && ((excludedGroups.includes(UNTAGGED_KEY) && a.tags.length === 0) || a.tags.some((t) => excludedGroups.includes(t))))
         .map((a) => a.id),
     );
-    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const activeSlotIds = new Set(
+      (state?.slots || []).filter((s) => (s.kind || 'video') === workbenchKind).map((s) => s.accountId),
+    );
     const cleaned = Array.from(new Set([...ids, ...activeSlotIds]))
       .filter((id) => !excludedAccountIds.has(id))
       .sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
@@ -2868,8 +3135,12 @@ export default function FlowPool() {
     patchSettings({ accountIds: cleaned, accountBatches: nextBatches, activeBatchId });
   };
 
-  // 计算某个批次列表下的各批次去重后账号集合
-  const computeBatchesDeduped = (batches: FlowAccountBatchPreset[], nextExcluded: string[]) => {
+  // 计算某个批次列表下的各批次可用账号集合（按 dedupe 决定是否跨批次去重）
+  const computeBatchesDeduped = (
+    batches: FlowAccountBatchPreset[],
+    nextExcluded: string[],
+    dedupe: boolean = dedupeAccountBatches,
+  ) => {
     const base = accounts.filter((a) => {
       if (nextExcluded.length) {
         if (nextExcluded.includes(UNTAGGED_KEY) && a.tags.length === 0) return false;
@@ -2884,9 +3155,45 @@ export default function FlowPool() {
       const raw = gList.length === 0
         ? (idx === 0 && !anyHasGroups ? base : [])
         : base.filter((a) => (gList.includes(UNTAGGED_KEY) && a.tags.length === 0) || a.tags.some((t) => gList.includes(t)));
-      const deduped = raw.filter((a) => !seen.has(a.id));
-      for (const a of deduped) seen.add(a.id);
+      const deduped = dedupe ? raw.filter((a) => !seen.has(a.id)) : raw;
+      if (dedupe) {
+        for (const a of deduped) seen.add(a.id);
+      }
       return { batch: b, deduped };
+    });
+  };
+
+  const toggleDedupeAccountBatches = (nextDedupe: boolean) => {
+    const order = new Map(accounts.map((a, i) => [a.id, i]));
+    const prevComputed = computeBatchesDeduped(accountBatches, excludedGroups, dedupeAccountBatches);
+    const nextComputed = computeBatchesDeduped(accountBatches, excludedGroups, nextDedupe);
+    const prevCur = prevComputed.find((x) => x.batch.id === activeBatchId) || prevComputed[0];
+    const nextCur = nextComputed.find((x) => x.batch.id === activeBatchId) || nextComputed[0];
+    const prevAllowedSet = new Set((prevCur?.deduped || []).map((a) => a.id));
+    const nextAllowedList = nextCur?.deduped || [];
+    const nextAllowedSet = new Set(nextAllowedList.map((a) => a.id));
+    const activeSlotIds = new Set(
+      (state?.slots || []).filter((s) => (s.kind || 'video') === workbenchKind).map((s) => s.accountId),
+    );
+    let mergedSelected: number[];
+    if (nextDedupe) {
+      mergedSelected = selectedIds.filter((id) => nextAllowedSet.has(id) || activeSlotIds.has(id));
+    } else {
+      // 关闭去重时，把原本被前序批次去重掉的账号自动恢复到勾选里
+      const newlyRestored = nextAllowedList.filter((a) => !prevAllowedSet.has(a.id)).map((a) => a.id);
+      const baseSel = selectedIds.filter((id) => nextAllowedSet.has(id) || activeSlotIds.has(id));
+      mergedSelected = baseSel.length === 0 && newlyRestored.length === 0
+        ? nextAllowedList.map((a) => a.id)
+        : Array.from(new Set([...baseSel, ...newlyRestored, ...activeSlotIds]));
+    }
+    const nextAccountIds = Array.from(new Set(mergedSelected)).sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    const nextBatches = accountBatches.map((b) => (b.id === activeBatchId ? { ...b, accountIds: nextAccountIds } : b));
+    setAccountPage(1);
+    patchSettings({
+      dedupeAccountBatches: nextDedupe,
+      accountIds: nextAccountIds,
+      accountBatches: nextBatches,
+      activeBatchId,
     });
   };
 
@@ -2899,7 +3206,9 @@ export default function FlowPool() {
     const computed = computeBatchesDeduped(nextBatchesRaw, nextExcluded);
     const curComputed = computed.find((x) => x.batch.id === activeBatchId) || computed[0];
     const allowedSet = new Set((curComputed?.deduped || []).map((a) => a.id));
-    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const activeSlotIds = new Set(
+      (state?.slots || []).filter((s) => (s.kind || 'video') === workbenchKind).map((s) => s.accountId),
+    );
 
     // 如果刚往当前批次新加了分组，自动把新加分组里（去重后）的账号也勾上，省去再手动点全选
     const newlyAddedAccountIds = addedGroups.length
@@ -2932,7 +3241,9 @@ export default function FlowPool() {
     const targetEntry = computed.find((x) => x.batch.id === targetBatchId);
     if (!targetEntry) return;
     const allowedSet = new Set(targetEntry.deduped.map((a) => a.id));
-    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const activeSlotIds = new Set(
+      (state?.slots || []).filter((s) => (s.kind || 'video') === workbenchKind).map((s) => s.accountId),
+    );
     const savedTargetIds = (targetEntry.batch.accountIds || []).filter((id) => allowedSet.has(id));
     // 如果目标批次已经有保存过的勾选，恢复它的勾选；如果还没有勾选过但已选了分组，默认全选该批次去重后的账号
     const restoredIds = savedTargetIds.length > 0
@@ -2962,7 +3273,9 @@ export default function FlowPool() {
     };
     const savedBatches = accountBatches.map((b) => (b.id === activeBatchId ? { ...b, accountIds: selectedIds } : b));
     const nextBatches = [...savedBatches, newBatch];
-    const activeSlotIds = Array.from(new Set((state?.slots || []).map((s) => s.accountId)));
+    const activeSlotIds = Array.from(
+      new Set((state?.slots || []).filter((s) => (s.kind || 'video') === workbenchKind).map((s) => s.accountId)),
+    );
     setAccountPage(1);
     setSubTagsInclude([]);
     setSubTagsExclude([]);
@@ -2990,7 +3303,9 @@ export default function FlowPool() {
     const computed = computeBatchesDeduped(remaining, excludedGroups);
     const targetEntry = computed.find((x) => x.batch.id === nextActiveId) || computed[0];
     const allowedSet = new Set(targetEntry.deduped.map((a) => a.id));
-    const activeSlotIds = new Set((state?.slots || []).map((s) => s.accountId));
+    const activeSlotIds = new Set(
+      (state?.slots || []).filter((s) => (s.kind || 'video') === workbenchKind).map((s) => s.accountId),
+    );
     const restoredIds = (targetEntry.batch.accountIds || []).filter((id) => allowedSet.has(id));
     const nextAccountIds = Array.from(new Set([
       ...(restoredIds.length ? restoredIds : targetEntry.deduped.map((a) => a.id)),
@@ -3003,6 +3318,45 @@ export default function FlowPool() {
       enabledGroups: targetEntry.batch.groups || [],
       accountIds: nextAccountIds,
     });
+  };
+
+  const TOOL_POOL_SPECS: Array<{ kind: FlowWorkbenchKind; label: string; icon: string }> = [
+    { kind: 'video', label: 'Flow 生视频', icon: '🎬' },
+    { kind: 'image', label: 'Flow 生图', icon: '🖼' },
+    { kind: 'gpt_image', label: 'GPT 生图', icon: '🎨' },
+    { kind: 'dola_video', label: 'Dola 生视频', icon: '🎞' },
+    { kind: 'rh_video', label: 'RH 生视频', icon: '⚡' },
+  ];
+  const curToolPoolSpec = TOOL_POOL_SPECS.find((t) => t.kind === workbenchKind) || TOOL_POOL_SPECS[0];
+
+  const copyAccountPoolFromKind = (sourceKind: FlowWorkbenchKind) => {
+    if (sourceKind === workbenchKind) return;
+    const srcPool = settings?.accountPoolsByKind?.[sourceKind];
+    if (!srcPool) {
+      message.warning('源工具暂无已保存的账号组配置');
+      return;
+    }
+    const activeSlotIds = Array.from(
+      new Set((state?.slots || []).filter((s) => (s.kind || 'video') === workbenchKind).map((s) => s.accountId)),
+    );
+    const clonedBatches = (srcPool.accountBatches || []).map((b) => ({
+      ...b,
+      groups: [...(b.groups || [])],
+      accountIds: [...(b.accountIds || [])],
+    }));
+    const nextIds = Array.from(new Set([...(srcPool.accountIds || []), ...activeSlotIds]));
+    setAccountPage(1);
+    setSubTagsInclude([]);
+    setSubTagsExclude([]);
+    patchSettings({
+      enabledGroups: [...(srcPool.enabledGroups || [])],
+      excludedGroups: [...(srcPool.excludedGroups || [])],
+      accountBatches: clonedBatches,
+      activeBatchId: srcPool.activeBatchId || clonedBatches[0]?.id || 'batch_1',
+      accountIds: nextIds,
+    });
+    const srcLabel = TOOL_POOL_SPECS.find((t) => t.kind === sourceKind)?.label || sourceKind;
+    message.success(`已将「${srcLabel}」的账号组配置复制到「${curToolPoolSpec.label}」（后续各自独立保存）`);
   };
 
   const [promptEdit, setPromptEdit] = useState<{
@@ -3661,14 +4015,22 @@ export default function FlowPool() {
       },
     },
     {
-      title: isImageMode ? '参考图（留空=纯文生图 · 支持多图）' : '图片名字（支持双图 / 首尾帧）', dataIndex: 'imageName', width: 330,
+      title: isImageMode
+        ? '参考图（留空=纯文生图 · 支持多图）'
+        : isDolaVideoMode
+          ? '参考图（0~10 张 · 留空=纯文生视频）'
+          : isRhVideoMode
+            ? '参考图 / 音频（RH 多参考 / 数字人）'
+            : '图片名字（支持双图 / 首尾帧）',
+      dataIndex: 'imageName',
+      width: 330,
       render: (v: string, r: FlowRow) => {
         const effectiveMode = r.mode || settings?.mode || 'VIDEO_REFERENCES';
         const isFrames = effectiveMode === 'VIDEO_FRAMES';
         const hasEnd = Boolean(r.endImageName || r.endImagePath);
         const extraNames = Array.isArray(r.extraImageNames) ? r.extraImageNames.filter(Boolean) : [];
         const extraPaths = Array.isArray(r.extraImagePaths) ? r.extraImagePaths : [];
-        const isZeroRefImage = isImageMode && !String(v || '').trim() && !hasEnd && extraNames.length === 0;
+        const isZeroRefImage = allowZeroRefMode && !String(v || '').trim() && !hasEnd && extraNames.length === 0;
         const busyRow = r.status === 'assigned' || r.status === 'running';
         const draftVal = quickEndNameDraft[r.id] ?? '';
         return (
@@ -3687,7 +4049,7 @@ export default function FlowPool() {
               <div style={{ minWidth: 0, flex: 1 }}>
                 <Space size={4} wrap>
                   {isZeroRefImage ? (
-                    <Tag color="green" style={{ margin: 0, fontSize: 11 }}>✨ 纯文生图（0 参考图）</Tag>
+                    <Tag color="green" style={{ margin: 0, fontSize: 11 }}>{isDolaVideoMode ? '✨ 纯文生视频（0 参考图）' : '✨ 纯文生图（0 参考图）'}</Tag>
                   ) : r.imagePath ? (
                     <Tooltip title={r.imagePath}><Badge status="success" /></Tooltip>
                   ) : (
@@ -3712,6 +4074,21 @@ export default function FlowPool() {
                         </Tag>
                       </Tooltip>
                     ))}
+                  </div>
+                ) : null}
+                {isRhVideoMode && (settings?.rhModule === 'mv' || settings?.rhModule === 'inf') ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 4, flexWrap: 'wrap' }}>
+                    <Tag color={r.audioPath || settings?.rhDefaultAudioPath ? 'purple' : 'warning'} style={{ margin: 0, fontSize: 10 }}>
+                      🎵 {r.audioName || (settings?.rhDefaultAudioPath ? `默认: ${settings.rhDefaultAudioPath.split('/').pop()}` : '未选音频')}
+                    </Tag>
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, height: 18, fontSize: 11 }}
+                      onClick={() => run(() => IPC.send('flowPoolPickAudio', { rowId: r.id, currentAudioPath: r.audioPath }), (res) => res?.canceled ? '' : `已为本行选择音频：${res.audioName}`)}
+                    >
+                      选音频
+                    </Button>
                   </div>
                 ) : null}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
@@ -4240,7 +4617,7 @@ export default function FlowPool() {
             const total = slot.assignedTotal || slot.rowIds.length;
             const rem = Math.max(0, total - slot.doneCount - slot.failCount - slot.returnedCount);
             const brief = slot.phase === 'running' && total > 0
-              ? `${slot.doneCount}/${total} 完成${rem ? ` · 生成中 ${rem}` : ''}${slot.failCount ? ` · 败 ${slot.failCount}` : ''}`
+              ? `${slot.doneCount}/${total} 完成${rem ? ` · 余 ${rem}` : ''}${slot.failCount ? ` · 败 ${slot.failCount}` : ''}`
               : (slot.message || '');
             const fullTip = [PHASE_TEXT[slot.phase], slot.message, reasons.length ? `未完成原因：${reasons.join('；')}` : ''].filter(Boolean).join('\n');
             return (
@@ -4320,19 +4697,28 @@ export default function FlowPool() {
           );
         },
       },
-      ...(isImageMode
+      ...(workbenchKind !== 'video'
         ? [
             {
-              title: '🖼 今日生图 / 可否继续',
-              width: 245,
+              title:
+                isGptImageMode
+                  ? '🤖 GPT 今日生图 / 冷却'
+                  : isDolaVideoMode
+                    ? '🎬 Dola 积分 / 今日生成'
+                    : isRhVideoMode
+                      ? '⚡ RH 积分 / 今日生成'
+                      : '🖼 今日生图 / 可否继续',
+              width: 260,
               render: (_: any, a: AccountItem) => {
                 const rec = records[a.id];
                 const m = metaMap.get(a.id);
-                const todayImg = rec?.imageDayKey === dayBounds.todayStr ? (rec?.imageDayGenerated || 0) : 0;
-                const totalImg = rec?.imageTotalGenerated ?? 0;
+                const todayCnt = m?.todayCount ?? 0;
+                const totalCnt = m?.totalCount ?? 0;
                 const isAbnToday = Boolean(m?.isAbnToday);
                 const inCooldown = Boolean(m?.resetStatus.inCooldown);
                 const cooldownMsg = m?.resetStatus.cooldownMessage || '';
+                const gptUploadLimited = Boolean(isGptImageMode && rec?.gptUploadLimitUntil && rec.gptUploadLimitUntil > Date.now());
+                const platPts = isDolaVideoMode ? (m?.pts ?? rec?.dolaPoints) : isRhVideoMode ? (m?.pts ?? rec?.rhPoints) : null;
                 return (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     {isAbnToday ? (
@@ -4340,23 +4726,31 @@ export default function FlowPool() {
                         <Tag color="error" style={{ margin: 0, fontWeight: 600 }}>🔴 今日异常·暂停</Tag>
                       </Tooltip>
                     ) : inCooldown ? (
-                      <Tooltip title={cooldownMsg || '今日生图额度已满，冷却中（可点右侧「清冷却」手动重试）'}>
-                        <Tag color="orange" style={{ margin: 0, fontWeight: 600 }}>🪫 额度已满·冷却</Tag>
+                      <Tooltip title={cooldownMsg || '额度已用完，冷却中（可点右侧「清冷却」手动重试）'}>
+                        <Tag color="orange" style={{ margin: 0, fontWeight: 600 }}>
+                          {isGptImageMode && rec?.gptQuotaResetHint ? `🪫 ${rec.gptQuotaResetHint}` : '🪫 额度已满·冷却'}
+                        </Tag>
                       </Tooltip>
-                    ) : todayImg > 0 ? (
-                      <Tooltip title="该账号今天已生过图，但尚未触达今日上限，仍可继续打开生图">
-                        <Tag color="green" style={{ margin: 0, fontWeight: 600 }}>🟢 还可继续生图</Tag>
-                      </Tooltip>
+                    ) : todayCnt > 0 ? (
+                      <Tag color="green" style={{ margin: 0, fontWeight: 600 }}>🟢 可继续</Tag>
                     ) : (
-                      <Tooltip title="该账号今天还没生过图，可直接打开生图">
-                        <Tag color="cyan" style={{ margin: 0, fontWeight: 600 }}>🌱 今日未生·可用</Tag>
-                      </Tooltip>
+                      <Tag color="cyan" style={{ margin: 0, fontWeight: 600 }}>🌱 今日未用</Tag>
                     )}
-                    <Text style={{ fontSize: 12, fontWeight: todayImg > 0 ? 700 : 400, color: todayImg > 0 ? '#0f172a' : '#94a3b8' }}>
-                      今 {todayImg} 条
+                    {gptUploadLimited ? (
+                      <Tooltip title="今日上传次数受限（24h 内仅接 0 参考图纯文生图任务）">
+                        <Tag color="gold" style={{ margin: 0, fontSize: 11 }}>仅纯文</Tag>
+                      </Tooltip>
+                    ) : null}
+                    {platPts != null ? (
+                      <Tag color={platPts > 0 ? 'blue' : 'default'} style={{ margin: 0, fontWeight: 600 }}>
+                        {isDolaVideoMode ? `${platPts}/4分` : `${platPts}分`}
+                      </Tag>
+                    ) : null}
+                    <Text style={{ fontSize: 12, fontWeight: todayCnt > 0 ? 700 : 400, color: todayCnt > 0 ? '#0f172a' : '#94a3b8' }}>
+                      今 {todayCnt}
                     </Text>
                     <Text type="secondary" style={{ fontSize: 11 }}>
-                      (累 {totalImg})
+                      (累 {totalCnt})
                     </Text>
                   </div>
                 );
@@ -4445,7 +4839,12 @@ export default function FlowPool() {
           const st = accountStates[a.id];
           const doneThis = slot ? slot.doneCount : (st?.doneCount ?? 0);
           const assignedThis = slot ? slot.assignedTotal : (st?.assignedCount ?? 0);
-          const total = isImageMode ? (records[a.id]?.imageTotalGenerated ?? 0) : (records[a.id]?.totalGenerated ?? 0);
+          const total =
+            isFlowImageMode ? (records[a.id]?.imageTotalGenerated ?? 0)
+              : isGptImageMode ? (records[a.id]?.gptTotalGenerated ?? 0)
+                : isDolaVideoMode ? (records[a.id]?.dolaTotalGenerated ?? 0)
+                  : isRhVideoMode ? (records[a.id]?.rhTotalGenerated ?? 0)
+                    : (records[a.id]?.totalGenerated ?? 0);
           return `本次 ${doneThis}${assignedThis ? `/${assignedThis}` : ''} · 累计 ${total}`;
         },
       },
@@ -4494,6 +4893,26 @@ export default function FlowPool() {
                   🌐 仅打开
                 </Button>
               </Tooltip>
+              {!slotByAccountId.has(a.id) &&
+              (state?.accountStates?.[a.id]?.state === 'cooldown' ||
+                state?.accountStates?.[a.id]?.state === 'exhausted' ||
+                state?.accountStates?.[a.id]?.state === 'skipped' ||
+                state?.accountStates?.[a.id]?.state === 'finished' ||
+                abn > 0 ||
+                Boolean(rec?.exhaustedAt || rec?.imageExhaustedAt)) ? (
+                <Tooltip title="强制解除该账号的今日异常与额度冷却（保留历史异常次数），立即入队参与生成">
+                  <Button
+                    size="small"
+                    style={{ borderColor: '#d97706', color: '#b45309', background: '#fffbeb', fontWeight: 600 }}
+                    onClick={async () => {
+                      await IPC.send('flowPoolForceUseAccounts', a.id);
+                      message.success(`⚡ 已强制启用 ${a.email}`);
+                    }}
+                  >
+                    ⚡ 强制使用
+                  </Button>
+                </Tooltip>
+              ) : null}
               {isActiveOrQueued ? (
                 <>
                   <Tooltip title="标记为【🚨异常账号】+ 从勾选队列剔除（重跑不再用）+ 关闭它的浏览器并换下一个号">
@@ -4560,14 +4979,14 @@ export default function FlowPool() {
 
   const running = state.running;
   const allTaskTabs = state.taskTabs || [];
-  const taskTabs = allTaskTabs.filter((t) => (t.kind === 'image') === isImageMode);
+  const taskTabs = allTaskTabs.filter((t) => (t.kind || 'video') === workbenchKind);
   const activeTaskTabId = state.activeTaskTabId || taskTabs[0]?.id || allTaskTabs[0]?.id || '';
   const activeTaskTab = allTaskTabs.find((t) => t.id === activeTaskTabId) || taskTabs[0] || allTaskTabs[0];
   const anyTabRunning = Boolean(state.anyTabRunning || state.running || allTaskTabs.some((t) => t.running));
   const runningTabsCount = allTaskTabs.filter((t) => t.running).length;
 
-  const handleSwitchWorkbenchKind = async (nextKind: 'video' | 'image') => {
-    if ((isImageMode ? 'image' : 'video') === nextKind) return;
+  const handleSwitchWorkbenchKind = async (nextKind: FlowWorkbenchKind) => {
+    if (workbenchKind === nextKind) return;
     await flushSettings();
     const s = await IPC.send('flowPoolSwitchWorkbenchKind', nextKind);
     startTransition(() => {
@@ -4576,6 +4995,9 @@ export default function FlowPool() {
       setSelectedRowKeys([]);
       setActiveRowGroup('');
       setRowPage(1);
+      setAccountPage(1);
+      setSubTagsInclude([]);
+      setSubTagsExclude([]);
     });
   };
 
@@ -4594,13 +5016,20 @@ export default function FlowPool() {
 
   const handleAddTaskTab = async () => {
     await flushSettings();
-    const s = await IPC.send('flowPoolAddTaskTab', undefined, isImageMode ? 'image' : 'video');
+    const s = await IPC.send('flowPoolAddTaskTab', undefined, workbenchKind);
     setState(s);
     setLocalSettings(s.settings);
     setSelectedRowKeys([]);
     setActiveRowGroup('');
     setRowPage(1);
-    message.success(isImageMode ? '🆕 已新建生图任务标签（共享下方同一套账号池）' : '🆕 已新建任务标签（表格与批次独立，共享下方账号池，支持多标签同时运行）');
+    const kindNames: Record<FlowWorkbenchKind, string> = {
+      video: 'Flow 视频',
+      image: 'Flow 生图',
+      gpt_image: 'GPT 生图',
+      dola_video: 'Dola 生视频',
+      rh_video: 'RH 生视频',
+    };
+    message.success(`🆕 已新建「${kindNames[workbenchKind]}」任务标签（共享下方账号池，支持跨平台多标签并行）`);
   };
 
   const handleConfirmRenameTab = async (tabId: string) => {
@@ -4635,30 +5064,45 @@ export default function FlowPool() {
 
   return (
     <ConfigProvider componentSize="small" theme={{ token: { fontSize: 12, controlHeight: 26, controlHeightSM: 24, borderRadius: 5, padding: 10, paddingSM: 8, margin: 10, marginSM: 6 } }}>
-    <div className="p-2">
+    <div className="p-2 flow-pool-root">
       {/* 顶部一行式概览 + 可折叠生成设置抽屉 */}
       <Card size="small" style={{ marginBottom: 8 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <Space wrap size={6}>
-            <Text strong style={{ fontSize: 15 }}>🎬 Flow 批量工作台</Text>
+            <Text strong style={{ fontSize: 15 }}>多平台批量工作台</Text>
             <Segmented
               size="small"
-              value={isImageMode ? 'image' : 'video'}
+              value={workbenchKind}
               options={[
-                { label: '🎬 生视频', value: 'video' },
-                { label: '🖼 生图', value: 'image' },
+                { label: 'Flow 视频', value: 'video' },
+                { label: 'Flow 生图', value: 'image' },
+                { label: 'GPT 生图', value: 'gpt_image' },
+                { label: 'Dola 视频', value: 'dola_video' },
+                { label: 'RH 视频', value: 'rh_video' },
               ]}
-              onChange={(v) => void handleSwitchWorkbenchKind(v as 'video' | 'image')}
-              style={{ fontWeight: 700 }}
+              onChange={(v) => void handleSwitchWorkbenchKind(v as FlowWorkbenchKind)}
+              style={{ fontWeight: 600 }}
             />
             {activeTaskTab ? (
-              <Tag color={running ? 'processing' : (isImageMode ? 'purple' : 'blue')} style={{ margin: 0, fontWeight: 700, fontSize: 12 }}>
+              <Tag color={running ? 'processing' : (isImageMode ? 'purple' : isDolaVideoMode ? 'cyan' : isRhVideoMode ? 'gold' : 'blue')} style={{ margin: 0, fontWeight: 700, fontSize: 12 }}>
                 🏷️ {activeTaskTab.name}
               </Tag>
             ) : null}
-            {isImageMode ? (
-              <Tag color="geekblue" style={{ margin: 0 }}>
-                📐 {settings.imageAspectRatio || '9:16'} · 🍌 {(IMAGE_MODEL_OPTIONS.find((m) => m.value === (settings.imageModel || 'nano_banana_2_1'))?.label || 'Nano Banana 2.1').replace(/^🍌\s*/, '').replace(/（.*）$/, '')} · ×{settings.imageCount || 1} · 🖼 {settings.imageDownloadRes || '2K'} · ⚡ 页内并发 {settings.imagePerAccountConcurrency || 2}
+            {isFlowImageMode ? (
+              <Tag color={settings.imageBrowserEngine === 'firefox' ? 'orange' : 'geekblue'} style={{ margin: 0 }}>
+                {settings.imageBrowserEngine === 'firefox' ? '🦊 火狐多容器' : '🌐 Chrome'} · 📐 {settings.imageAspectRatio || '9:16'} · 🍌 {(IMAGE_MODEL_OPTIONS.find((m) => m.value === (settings.imageModel || 'nano_banana_2_1'))?.label || 'Nano Banana 2.1').replace(/^🍌\s*/, '').replace(/（.*）$/, '')} · ×{settings.imageCount || 1} · 🖼 {settings.imageDownloadRes || '2K'}{settings.imageFallback1k ? '(1K兜底)' : ''}{settings.imageUploadCompressMode === 'always_jpg' ? ' · 🗜 弱网JPG' : settings.imageUploadCompressMode === 'auto_on_slow' ? ' · ⚡ 慢网转JPG' : ''} · 👥 并发 {activeMaxConcurrent} 号 · ⚡ 页内 {settings.imagePerAccountConcurrency || 2} · 📦 每轮 {settings.imageRoundBatchSize ?? 100} 条
+              </Tag>
+            ) : isGptImageMode ? (
+              <Tag color="green" style={{ margin: 0 }}>
+                🌐 Chrome CDP · 🤖 ChatGPT · 📐 {settings.gptAspectRatio || 'auto'} · 🧩 {settings.gptCollageMode || 'smart'} · 💬 每聊 {settings.gptPerChat || 15} 条{settings.gptWebSearch ? ' · 🌐 网页搜索' : ''}
+              </Tag>
+            ) : isDolaVideoMode ? (
+              <Tag color="cyan" style={{ margin: 0 }}>
+                🌐 Chrome CDP · 🎥 {settings.dolaModel || 'Seedance 2.0 Fast'} · ⏱ {settings.dolaDuration || 5}s · 📐 {settings.dolaAspectRatio || '9:16'} · 每日 4 分（北京 08:00 重置）
+              </Tag>
+            ) : isRhVideoMode ? (
+              <Tag color="gold" style={{ margin: 0 }}>
+                🌐 Chrome CDP · ⚡ {settings.rhModule === 'mv' ? 'H3数字人' : settings.rhModule === 'inf' ? 'Inf数字人' : 'H3多参考'} · ⏱ {settings.rhDuration || 10}s · 🎞 {settings.rhResolutionMp || 1.5}MP · 📐 {settings.rhAspectRatio || '9:16'}{settings.rhPlus ? ' · Plus' : ''}
               </Tag>
             ) : (
               <Tag style={{ margin: 0 }}>
@@ -4689,7 +5133,11 @@ export default function FlowPool() {
                 🔥 {runningTabsCount} 个任务标签并发运行中
               </Tag>
             ) : null}
-            {anyTabRunning ? <Tag color="processing" style={{ margin: 0 }}>🌐 运行中浏览器 {state.slots.length}/{Math.min(10, settings.maxConcurrent)}</Tag> : null}
+            {anyTabRunning ? (
+              <Tag color="processing" style={{ margin: 0 }}>
+                {isFirefoxImageEngine ? '🦊 运行中容器' : '🌐 运行中浏览器'} {activeLaneSlots.length}/{activeMaxConcurrent}
+              </Tag>
+            ) : null}
             {anyTabRunning && state.consecutiveFailures ? <Tag color="red" style={{ margin: 0 }}>连续失败 {state.consecutiveFailures}/{settings.alertThreshold}</Tag> : null}
           </Space>
           <Button
@@ -4710,7 +5158,7 @@ export default function FlowPool() {
         ) : null}
         {settingsDrawerOpen ? (
           <div style={{ display: 'grid', gap: 8, marginTop: 10, paddingTop: 10, borderTop: '1px solid #e2e8f0' }}>
-            <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
+            <section className="fp-section-box" style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
               <Text strong>文件位置</Text>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))', gap: 8, marginTop: 6 }}>
                 <div><Text type="secondary" style={{ display: 'block', marginBottom: 5 }}>素材文件夹</Text><Space.Compact style={{ width: '100%' }}>
@@ -4733,8 +5181,88 @@ export default function FlowPool() {
               </div>
             </section>
             <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
-              <Text strong>{isImageMode ? '🖼 生图参数（Chrome CDP 原生直控 · 无需 FlowCue · 设置自动保存）' : '生成参数'}</Text>
-              {isImageMode ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <Text strong>
+                  {isFlowImageMode
+                    ? (settings.imageBrowserEngine === 'firefox'
+                      ? '🦊 Flow 生图参数（火狐多容器 · 单窗多号隔离并发 · 设置自动保存）'
+                      : '🖼 Flow 生图参数（Chrome CDP 原生直控 · 无需 FlowCue · 设置自动保存）')
+                    : isGptImageMode
+                      ? '🤖 GPT 生图参数（Chrome CDP 直控 · 对标 G生图 v1.1.1 · 设置自动保存）'
+                      : isDolaVideoMode
+                        ? '🎥 Dola 生视频参数（Chrome CDP 同源协议 · Seedance 2.0/2.5 · 设置自动保存）'
+                        : isRhVideoMode
+                          ? '⚡ RunningHub 生视频参数（Chrome CDP 纯网页态免 API Key · 防重复扣费 · 设置自动保存）'
+                          : '生成参数'}
+                </Text>
+                {isFlowImageMode ? (
+                  <Segmented
+                    size="small"
+                    disabled={running}
+                    value={settings.imageBrowserEngine || 'chrome'}
+                    options={[
+                      { label: '🌐 Chrome 独立窗口', value: 'chrome' },
+                      { label: '🦊 火狐多容器（同窗多号）', value: 'firefox' },
+                    ]}
+                    onChange={(v) => patchSettings({ imageBrowserEngine: v as 'chrome' | 'firefox' })}
+                  />
+                ) : null}
+              </div>
+              {isFlowImageMode && settings.imageBrowserEngine === 'firefox' ? (
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: state.firefoxFlowStatus?.executableExists === false ? '#fff7ed' : '#f0f9ff',
+                    border: `1px solid ${state.firefoxFlowStatus?.executableExists === false ? '#fdba74' : '#bae6fd'}`,
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                    <Tag color={state.firefoxFlowStatus?.connected ? 'success' : state.firefoxFlowStatus?.executableExists === false ? 'error' : 'default'}>
+                      {state.firefoxFlowStatus?.connected
+                        ? `🦊 已连接（${state.firefoxFlowStatus.containerCount} 个容器 / ${state.firefoxFlowStatus.tabCount} 个标签）`
+                        : state.firefoxFlowStatus?.executableExists === false
+                          ? '未检测到火狐开发版'
+                          : '火狐多容器未启动（点开始生图自动拉起）'}
+                    </Tag>
+                    {state.firefoxFlowStatus?.editionWarning ? (
+                      <Text type="warning" style={{ fontSize: 12 }}>{state.firefoxFlowStatus.editionWarning}</Text>
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        单火狐窗口内按下方「生图同时运行账号数」（当前 {activeMaxConcurrent} 个）并发开多个独立账号容器标签页；首次使用的账号会自动填邮箱/密码/2FA 登录一次，后续永久免登。
+                      </Text>
+                    )}
+                  </div>
+                  <Space size={6}>
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      disabled={state.firefoxFlowStatus?.executableExists === false}
+                      onClick={() => run(() => IPC.send('flowPoolFirefoxLaunch', true), () => '🦊 火狐多容器窗口已就绪')}
+                    >
+                      {state.firefoxFlowStatus?.connected ? '🦊 切到火狐窗口' : '🦊 启动火狐窗口'}
+                    </Button>
+                    {state.firefoxFlowStatus?.running ? (
+                      <Button
+                        size="small"
+                        danger
+                        ghost
+                        onClick={() => run(() => IPC.send('flowPoolFirefoxClose'), () => '已关闭火狐多容器窗口')}
+                      >
+                        关闭火狐
+                      </Button>
+                    ) : null}
+                  </Space>
+                </div>
+              ) : null}
+              {isFlowImageMode ? (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: 8, marginTop: 6 }}>
                   <div>
                     <Text type="secondary">生图模型</Text>
@@ -4807,7 +5335,335 @@ export default function FlowPool() {
                     </div>
                   </div>
                   <div>
-                    <Tooltip title="同一个 Chrome 窗口内同时排队生成的任务条数（建议 1～2 更稳，提速优先多开账号窗口）">
+                    <Tooltip title="仅作用于临时上传副本，绝不修改本地原图。默认「原图直传」；网络很差上传太慢时可随时切到「弱网加速」（把 >700KB 的 PNG/BMP/WebP 副本转成 92% 质量 JPG，体积缩小 8~10 倍、画质肉眼无损），或选「慢网自动转 JPG」（平时原图，遇到上传超时自动切 JPG 提速 20 分钟后恢复原图）。运行中切换下一批立即生效。">
+                      <Text type="secondary" style={{ cursor: 'help' }}>参考图上传格式 ⓘ</Text>
+                    </Tooltip>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.imageUploadCompressMode || 'original'}
+                      options={IMAGE_UPLOAD_COMPRESS_OPTIONS}
+                      onChange={(v) => patchSettings({ imageUploadCompressMode: v })}
+                    />
+                  </div>
+                </div>
+              ) : isGptImageMode ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 8, marginTop: 6 }}>
+                  <div>
+                    <Text type="secondary">默认画幅比例</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.gptAspectRatio || 'auto'}
+                      options={GPT_ASPECT_OPTIONS}
+                      onChange={(v) => patchSettings({ gptAspectRatio: v })}
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="免费号每日上传次数有限，智能拼图在 ≥4 张参考图时自动拼成带图号标签的合图（不改原图）">
+                      <Text type="secondary" style={{ cursor: 'help' }}>多参考图上传策略 ⓘ</Text>
+                    </Tooltip>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.gptCollageMode || 'smart'}
+                      options={GPT_COLLAGE_OPTIONS}
+                      onChange={(v) => patchSettings({ gptCollageMode: v })}
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">每对话最多条数</Text>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={1}
+                      max={50}
+                      value={settings.gptPerChat ?? 15}
+                      onChange={(v) => patchSettings({ gptPerChat: Math.max(1, Math.min(50, Number(v) || 15)) })}
+                      addonAfter="条"
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">发送前缓冲</Text>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0}
+                      max={60}
+                      value={settings.gptPreSendDelaySec ?? 5}
+                      onChange={(v) => patchSettings({ gptPreSendDelaySec: Math.max(0, Math.min(60, Number(v) || 0)) })}
+                      addonAfter="秒"
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">操作停顿 / 条间间隔</Text>
+                    <Space.Compact style={{ width: '100%', marginTop: 5 }}>
+                      <InputNumber
+                        style={{ width: '50%' }}
+                        min={0}
+                        max={10}
+                        value={settings.gptActionPauseSec ?? 2}
+                        onChange={(v) => patchSettings({ gptActionPauseSec: Math.max(0, Math.min(10, Number(v) || 0)) })}
+                        addonAfter="步s"
+                      />
+                      <InputNumber
+                        style={{ width: '50%' }}
+                        min={0}
+                        max={120}
+                        value={settings.gptTaskIntervalSec ?? 5}
+                        onChange={(v) => patchSettings({ gptTaskIntervalSec: Math.max(0, Math.min(120, Number(v) || 0)) })}
+                        addonAfter="条s"
+                      />
+                    </Space.Compact>
+                  </div>
+                  <div>
+                    <Tooltip title="设为 0 表示不限制，持续生图直到该号触发限额并精准解析恢复时间后自动换号">
+                      <Text type="secondary" style={{ cursor: 'help' }}>单号上限(0=用到尽) ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0}
+                      max={500}
+                      value={settings.gptMaxPerAccount ?? 0}
+                      onChange={(v) => patchSettings({ gptMaxPerAccount: Math.max(0, Math.min(500, Number(v) || 0)) })}
+                      addonAfter="条"
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">资料库复用 / 文字补发</Text>
+                    <div style={{ marginTop: 7, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <Tooltip title="优先从该账号 ChatGPT 资料库勾选复用已上传过的参考图，节省免费号上传额度">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                          <Switch size="small" checked={settings.gptUseLibraryFirst !== false} onChange={(c) => patchSettings({ gptUseLibraryFirst: c })} />
+                          资料库
+                        </span>
+                      </Tooltip>
+                      <Tooltip title="GPT 只回文字未出图时，在原对话自动补发「请直接生成图片」再等一次">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                          <Switch size="small" checked={settings.gptNudgeTextOnly !== false} onChange={(c) => patchSettings({ gptNudgeTextOnly: c })} />
+                          文字补发
+                        </span>
+                      </Tooltip>
+                    </div>
+                  </div>
+                  <div>
+                    <Text type="secondary">网页搜索（可选）</Text>
+                    <div style={{ marginTop: 5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <Switch size="small" checked={Boolean(settings.gptWebSearch)} onChange={(c) => patchSettings({ gptWebSearch: c })} />
+                      <Input
+                        size="small"
+                        disabled={!settings.gptWebSearch}
+                        value={settings.gptSearchHint || ''}
+                        onChange={(e) => patchSettings({ gptSearchHint: e.target.value })}
+                        placeholder="搜索要求（可选，如参考当地实景）"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : isDolaVideoMode ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: 8, marginTop: 6 }}>
+                  <div>
+                    <Text type="secondary">Dola 视频模型</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.dolaModel || 'Seedance 2.0 Fast'}
+                      options={DOLA_MODEL_OPTIONS}
+                      onChange={(v) => {
+                        const maxD = v === 'Seedance 2.5' ? 30 : 10;
+                        patchSettings({ dolaModel: v, dolaDuration: Math.min(maxD, settings.dolaDuration || 5) });
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="Seedance 2.0 Fast 支持 4~10s（≤5s耗2分，6~10s耗4分，剩2分也可跑10s）；Seedance 2.5 支持 4~30s">
+                      <Text type="secondary" style={{ cursor: 'help' }}>视频时长（秒） ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={4}
+                      max={(settings.dolaModel || 'Seedance 2.0 Fast') === 'Seedance 2.5' ? 30 : 10}
+                      value={settings.dolaDuration ?? 5}
+                      onChange={(v) => patchSettings({ dolaDuration: Math.max(4, Number(v) || 5) })}
+                      addonAfter="秒"
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">画面比例</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.dolaAspectRatio || '9:16'}
+                      options={DOLA_ASPECT_OPTIONS}
+                      onChange={(v) => patchSettings({ dolaAspectRatio: v })}
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">提交间隔</Text>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0}
+                      max={60}
+                      value={settings.dolaSubmitDelaySec ?? 3}
+                      onChange={(v) => patchSettings({ dolaSubmitDelaySec: Math.max(0, Math.min(60, Number(v) || 0)) })}
+                      addonAfter="秒"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="设为 0 表示按每日 4 积分自动跑完换号（UTC 00:00 / 北京时间 08:00 自动重置）">
+                      <Text type="secondary" style={{ cursor: 'help' }}>单号上限(0=用到尽) ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0}
+                      max={200}
+                      value={settings.dolaMaxPerAccount ?? 0}
+                      onChange={(v) => patchSettings({ dolaMaxPerAccount: Math.max(0, Math.min(200, Number(v) || 0)) })}
+                      addonAfter="条"
+                    />
+                  </div>
+                </div>
+              ) : isRhVideoMode ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: 8, marginTop: 6 }}>
+                  <div>
+                    <Text type="secondary">RunningHub 工作流模块</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.rhModule || 'multi'}
+                      options={RH_MODULE_OPTIONS}
+                      onChange={(v) => patchSettings({ rhModule: v })}
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">视频时长（1~30s）</Text>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={1}
+                      max={30}
+                      value={settings.rhDuration ?? 10}
+                      onChange={(v) => patchSettings({ rhDuration: Math.max(1, Math.min(30, Number(v) || 10)) })}
+                      addonAfter="秒"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="0.6~2.0 MP（H3 多参考默认 1.5 MP，H3 数字人推荐 2.0 MP）">
+                      <Text type="secondary" style={{ cursor: 'help' }}>分辨率（MP） ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0.6}
+                      max={2.0}
+                      step={0.1}
+                      value={settings.rhResolutionMp ?? 1.5}
+                      onChange={(v) => patchSettings({ rhResolutionMp: Math.max(0.6, Math.min(2.0, Number(v) || 1.5)) })}
+                      addonAfter="MP"
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary">画面比例</Text>
+                    <Select
+                      style={{ width: '100%', marginTop: 5 }}
+                      value={settings.rhAspectRatio || '9:16'}
+                      options={RH_ASPECT_OPTIONS}
+                      disabled={(settings.rhModule || 'multi') === 'inf'}
+                      onChange={(v) => patchSettings({ rhAspectRatio: v })}
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="仅会员账号支持 Plus 高显存算力模式，普通号保持关闭">
+                      <Text type="secondary" style={{ cursor: 'help' }}>Plus 高显存 / 单号上限 ⓘ</Text>
+                    </Tooltip>
+                    <div style={{ marginTop: 5, display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Switch size="small" checked={Boolean(settings.rhPlus)} onChange={(c) => patchSettings({ rhPlus: c })} />
+                      <InputNumber
+                        style={{ flex: 1 }}
+                        min={0}
+                        max={200}
+                        value={settings.rhMaxPerAccount ?? 0}
+                        onChange={(v) => patchSettings({ rhMaxPerAccount: Math.max(0, Math.min(200, Number(v) || 0)) })}
+                        addonAfter="条"
+                      />
+                    </div>
+                  </div>
+                  {(settings.rhModule === 'mv' || settings.rhModule === 'inf') ? (
+                    <div style={{ gridColumn: 'span 2' }}>
+                      <Text type="secondary">数字人默认音频（单行未选音频时使用）</Text>
+                      <Space.Compact style={{ width: '100%', marginTop: 5 }}>
+                        <Input value={settings.rhDefaultAudioPath || ''} readOnly placeholder="选择 mp3 / wav / m4a 音频文件" />
+                        <Button onClick={() => run(() => IPC.send('flowPoolPickAudio', { currentAudioPath: settings.rhDefaultAudioPath }), (r) => r?.canceled ? '' : `已设置默认音频：${r.audioName}`)}>选择音频</Button>
+                        {settings.rhDefaultAudioPath ? (
+                          <Button onClick={() => patchSettings({ rhDefaultAudioPath: '' })}>清除</Button>
+                        ) : null}
+                      </Space.Compact>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
+                  <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
+                  <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
+                  <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首尾帧）' }]} /></div>
+                  <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
+                  <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
+                </div>
+              )}
+            </section>
+            <section style={{ padding: 10, border: `1px solid ${isFlowImageMode ? '#fed7aa' : isFlowVideoMode ? '#bfdbfe' : '#e5eaf1'}`, borderRadius: 10, background: isFlowImageMode ? '#fffaf5' : isFlowVideoMode ? '#f8fbff' : '#fff' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                <Text strong>
+                  {isFlowImageMode
+                    ? (isFirefoxImageEngine ? '🦊 Flow 生图 · 并发与领单' : '🖼 Flow 生图 · 并发与领单')
+                    : isFlowVideoMode
+                      ? '🎬 Flow 视频 · 并发与任务分配'
+                      : '🌐 账号并发与启动节奏'}
+                </Text>
+                <Tag color={isFlowImageMode ? 'orange' : isFlowVideoMode ? 'blue' : 'default'} style={{ margin: 0, fontSize: 11 }}>
+                  {isFlowImageMode
+                    ? '仅对 Flow 生图生效（与视频并发独立）'
+                    : isFlowVideoMode
+                      ? '仅对 Flow 视频生效（与生图并发独立）'
+                      : '当前工作台生效'}
+                </Tag>
+              </div>
+              {isFlowImageMode ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 8 }}>
+                  <div>
+                    <Tooltip title={`一次最多同时运行几个 Flow 生图账号（与 Flow 视频互不影响；${isFirefoxImageEngine ? '火狐多容器支持 1～20 个标签页' : 'Chrome 窗口支持 1～10 个'}）`}>
+                      <Text type="secondary" style={{ cursor: 'help' }}>同时运行账号数 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={1}
+                      max={imageConcCap}
+                      value={activeMaxConcurrent}
+                      onChange={(v) => {
+                        const nextConc = Math.max(1, Math.min(imageConcCap, Number(v) || 1));
+                        patchSettings({ imageMaxConcurrent: nextConc });
+                      }}
+                      addonAfter="个"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="每批一次拉起几个生图账号；设为与「同时运行账号数」相同即可一次开满，小于上限则会按「批次间隔」分批拉起">
+                      <Text type="secondary" style={{ cursor: 'help' }}>每批启动账号 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={1}
+                      max={imageConcCap}
+                      value={activeBatchSize}
+                      onChange={(v) => patchSettings({ imageBatchSize: Math.max(1, Math.min(imageConcCap, Number(v) || 1)) })}
+                      addonAfter="个"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="分批拉起生图账号时，两批之间等待的秒数（若「每批启动账号」≥「同时运行账号数」，启动即一次拉满）">
+                      <Text type="secondary" style={{ cursor: 'help' }}>批次启动间隔 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={5}
+                      max={600}
+                      value={settings.batchIntervalSec}
+                      onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })}
+                      addonAfter="秒"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="同一个账号标签页内同时排队生成的任务条数（建议 1～2 更稳，提速优先多开并发账号）">
                       <Text type="secondary" style={{ cursor: 'help' }}>单号页内并发 ⓘ</Text>
                     </Tooltip>
                     <InputNumber
@@ -4820,7 +5676,7 @@ export default function FlowPool() {
                     />
                   </div>
                   <div>
-                    <Tooltip title="同窗口连续提交多条生图之间的错峰间隔秒数（实际会叠加 0～1.4s 随机抖动防风控）">
+                    <Tooltip title="同账号连续提交两条生图之间的错峰间隔秒数（实际叠加 0～1.4s 随机抖动防风控）">
                       <Text type="secondary" style={{ cursor: 'help' }}>连发错峰间隔 ⓘ</Text>
                     </Tooltip>
                     <InputNumber
@@ -4833,61 +5689,113 @@ export default function FlowPool() {
                     />
                   </div>
                   <div>
-                    <Tooltip title="设为 0 表示不限制，持续生图直到该号今日实际额度耗尽后自动换下一个账号">
+                    <Tooltip title="每个并发账号每轮默认领取的任务条数（默认 100 条，优先把同一张参考图整组归给同一个号）；做完这轮后若未达单号上限且还有额度，会自动继续再领下一轮直到不能生成才开新号接力">
+                      <Text type="secondary" style={{ cursor: 'help' }}>单轮领单数 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={1}
+                      max={1000}
+                      value={settings.imageRoundBatchSize ?? 100}
+                      onChange={(v) => patchSettings({ imageRoundBatchSize: Math.max(1, Math.min(1000, Number(v) || 100)) })}
+                      addonAfter="条"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="设为 0 表示不限制，跑完一轮若还能生成则继续领下一轮，直到该号今日实际额度耗尽后自动换新号">
                       <Text type="secondary" style={{ cursor: 'help' }}>单号上限(0=用到尽) ⓘ</Text>
                     </Tooltip>
                     <InputNumber
                       style={{ width: '100%', marginTop: 5 }}
                       min={0}
-                      max={500}
+                      max={5000}
                       value={settings.imageMaxPerAccount ?? 0}
-                      onChange={(v) => patchSettings({ imageMaxPerAccount: Math.max(0, Math.min(500, Number(v) || 0)) })}
+                      onChange={(v) => patchSettings({ imageMaxPerAccount: Math.max(0, Math.min(5000, Number(v) || 0)) })}
+                      addonAfter="条"
+                    />
+                  </div>
+                  <div>
+                    <Tooltip title="每个账号的当前生图项目累计生成达到指定条数后自动新建项目；设为 0 则关闭">
+                      <Text type="secondary" style={{ cursor: 'help' }}>新建项目间隔 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber
+                      style={{ width: '100%', marginTop: 5 }}
+                      min={0}
+                      max={500}
+                      value={settings.newProjectEvery ?? 0}
+                      onChange={(v) => patchSettings({ newProjectEvery: v == null ? 0 : Math.max(0, Number(v) || 0) })}
                       addonAfter="条"
                     />
                   </div>
                 </div>
+              ) : isFlowVideoMode ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: 8, marginTop: 8 }}>
+                  <div>
+                    <Tooltip title="一次最多同时打开几个 Flow 视频浏览器窗口（仅控制视频/其他模式，不影响 Flow 生图）">
+                      <Text type="secondary" style={{ cursor: 'help' }}>同时运行窗口 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} addonAfter="个" />
+                  </div>
+                  <div>
+                    <Tooltip title="每批一次启动几个视频账号窗口；设为与「同时运行窗口」相同即可一次开满">
+                      <Text type="secondary" style={{ cursor: 'help' }}>每批启动账号 ⓘ</Text>
+                    </Tooltip>
+                    <InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} addonAfter="个" />
+                  </div>
+                  <div><Text type="secondary">批次启动间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} addonAfter="秒" /></div>
+                  <div><Text type="secondary">视频任务间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} addonAfter="秒" /></div>
+                  <div><Text type="secondary">每账号最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerAccount || 4} onChange={(v) => patchSettings({ maxPerAccount: Number(v) || 4 })} addonAfter="条" /></div>
+                  <div><Text type="secondary">每批最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} addonAfter="条" /></div>
+                  <div><Text type="secondary">积分未知时任务数</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 4 })} addonAfter="条" /></div>
+                  <div><Tooltip title="每个账号的当前视频项目生成达到指定条数后自动新建项目；设为 0 则关闭"><Text type="secondary" style={{ cursor: 'help' }}>新建项目间隔 ⓘ</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={500} value={settings.newProjectEvery ?? 0} onChange={(v) => patchSettings({ newProjectEvery: v == null ? 0 : Math.max(0, Number(v) || 0) })} addonAfter="条" /></div>
+                </div>
               ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 6 }}>
-                  <div><Text type="secondary">模型</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.model} options={MODEL_OPTIONS} onChange={(v) => patchSettings({ model: v })} /></div>
-                  <div><Text type="secondary">画面比例</Text><div style={{ marginTop: 5 }}><Segmented block value={settings.aspectRatio} options={[{ label: '9:16 竖屏', value: '9:16' }, { label: '16:9 横屏', value: '16:9' }]} onChange={(v) => patchSettings({ aspectRatio: v as any })} /></div></div>
-                  <div><Text type="secondary">生成模式</Text><Select style={{ width: '100%', marginTop: 5 }} value={settings.mode} onChange={(v) => patchSettings({ mode: v })} options={[{ value: 'VIDEO_REFERENCES', label: '素材模式（默认）' }, { value: 'VIDEO_FRAMES', label: '帧模式（首尾帧）' }]} /></div>
-                  <div><Text type="secondary">视频时长（秒）</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={4} max={10} value={settings.duration} onChange={(v) => patchSettings({ duration: Number(v) || 8 })} /></div>
-                  <div><Text type="secondary">每条预计积分</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={500} value={settings.costPerTask} onChange={(v) => patchSettings({ costPerTask: Number(v) || 12 })} /></div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, marginTop: 8 }}>
+                  <div><Text type="secondary">同时运行窗口</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} addonAfter="个" /></div>
+                  <div><Text type="secondary">每批启动账号</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} addonAfter="个" /></div>
+                  <div><Text type="secondary">批次启动间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} addonAfter="秒" /></div>
                 </div>
               )}
             </section>
             <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10 }}>
-              <Text strong>执行与重试</Text><Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>控制账号轮换、任务节奏和失败处理</Text>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: 8, marginTop: 6 }}>
-                <div><Text type="secondary">每批启动账号</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.batchSize} onChange={(v) => patchSettings({ batchSize: Number(v) || 1 })} addonAfter="个" /></div>
-                <div><Text type="secondary">同时运行上限</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={10} value={settings.maxConcurrent} onChange={(v) => patchSettings({ maxConcurrent: Math.min(10, Number(v) || 1) })} addonAfter="个" /></div>
-                <div><Text type="secondary">批次间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={5} max={600} value={settings.batchIntervalSec} onChange={(v) => patchSettings({ batchIntervalSec: Number(v) || 30 })} addonAfter="秒" /></div>
-                <div><Text type="secondary">任务间隔</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={300} value={settings.interval} onChange={(v) => patchSettings({ interval: Number(v) || 0 })} addonAfter="秒" /></div>
-                <div><Text type="secondary">每账号最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerAccount || 4} onChange={(v) => patchSettings({ maxPerAccount: Number(v) || 4 })} addonAfter="条" /></div>
-                <div><Text type="secondary">每批最多任务</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.maxPerChunk} onChange={(v) => patchSettings({ maxPerChunk: Number(v) || 4 })} addonAfter="条" /></div>
-                <div><Text type="secondary">积分未知时任务数</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={50} value={settings.fallbackChunk} onChange={(v) => patchSettings({ fallbackChunk: Number(v) || 4 })} addonAfter="条" /></div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                <Text strong>🛡️ 通用容错与冷却</Text>
+                <Text type="secondary" style={{ fontSize: 12 }}>所有模式共用：失败换号重试、超时回收与额度耗尽冷却</Text>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: 8, marginTop: 6 }}>
                 <div><Text type="secondary">失败重试</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={10} value={Math.max(3, settings.maxRetries || 3)} onChange={(v) => patchSettings({ maxRetries: Math.max(3, Number(v) || 3) })} addonAfter="次" /></div>
-                <div><Tooltip title="打开浏览器后若因验证账号、未注册、白屏或未进项目页等原因迟迟没进入 Flow 主界面，超过该秒数自动关闭浏览器释放名额（设为 0 则不限时）"><Text type="secondary" style={{ cursor: 'help' }}>进主界面超时 ⓘ</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={600} step={15} value={settings.enterFlowTimeoutSec ?? 90} onChange={(v) => patchSettings({ enterFlowTimeoutSec: v == null ? 90 : Math.max(0, Math.min(600, Math.floor(Number(v) || 0))) })} addonAfter="秒" /></div>
+                <div><Tooltip title="打开浏览器后若因验证账号、未注册、白屏或未进项目页等原因迟迟没进入主界面，超过该秒数自动关闭释放名额（设为 0 则不限时）"><Text type="secondary" style={{ cursor: 'help' }}>进主界面超时 ⓘ</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={600} step={15} value={settings.enterFlowTimeoutSec ?? 90} onChange={(v) => patchSettings({ enterFlowTimeoutSec: v == null ? 90 : Math.max(0, Math.min(600, Math.floor(Number(v) || 0))) })} addonAfter="秒" /></div>
                 <div><Text type="secondary">卡住判定</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={3} max={120} value={settings.stuckMinutes} onChange={(v) => patchSettings({ stuckMinutes: Number(v) || 15 })} addonAfter="分钟" /></div>
                 <div><Text type="secondary">连续失败报警</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={1} max={20} value={settings.alertThreshold} onChange={(v) => patchSettings({ alertThreshold: Number(v) || 5 })} addonAfter="个账号" /></div>
-                <div><Tooltip title="每个账号的当前项目生成达到指定条数后自动新建项目；设为 0 则关闭"><Text type="secondary">新建项目间隔</Text></Tooltip><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={500} value={settings.newProjectEvery ?? 0} onChange={(v) => patchSettings({ newProjectEvery: v == null ? 0 : Math.max(0, Number(v) || 0) })} addonAfter="条" /></div>
-                <div><Text type="secondary">积分耗尽冷却</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={168} value={settings.exhaustedCooldownHours} onChange={(v) => patchSettings({ exhaustedCooldownHours: Number(v) ?? 24 })} addonAfter="小时" /></div>
+                <div><Text type="secondary">{isFlowVideoMode ? '积分耗尽冷却' : '额度耗尽冷却'}</Text><InputNumber style={{ width: '100%', marginTop: 5 }} min={0} max={168} value={settings.exhaustedCooldownHours} onChange={(v) => patchSettings({ exhaustedCooldownHours: Number(v) ?? 24 })} addonAfter="小时" /></div>
               </div>
             </section>
-            <section style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
-              <Text strong>自动化与预览</Text>
+            <section className="fp-section-box" style={{ padding: 10, border: '1px solid #e5eaf1', borderRadius: 10, background: '#fafbfc' }}>
+              <Text strong>{isImageMode ? '⚙️ 自动化与图片预览' : '⚙️ 自动化与视频预览'}</Text>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: 8 }}>
-                <Tooltip title="每批前清空 Flow 项目中的素材与视频，已下载文件不受影响"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>每批前清空 Flow 项目</span><Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></div></Tooltip>
-                <Tooltip title="上传被拒时自动水平翻转素材"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>上传被拒时自动翻转</span><Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></div></Tooltip>
-                <Tooltip title="没有历史项目的账号自动创建项目"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>首次自动创建项目</span><Switch size="small" checked={settings.autoCreateFirstProject === true} onChange={(v) => patchSettings({ autoCreateFirstProject: v })} /></div></Tooltip>
-                <Tooltip title="打开浏览器后若检测到谷歌身份验证/登录失效/账号停用，或 Flow 未注册引导页/地区无资格，无需等超时直接关闭浏览器换下一个号"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>验证/未注册直接关窗</span><Switch size="small" checked={settings.autoCloseInvalidAccount !== false} onChange={(v) => patchSettings({ autoCloseInvalidAccount: v })} /></div></Tooltip>
-                <Tooltip title="自动处理浏览器权限和公告弹窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>自动处理权限与公告弹窗</span><Switch size="small" checked={settings.autoDismissPopups === true} onChange={(v) => patchSettings({ autoDismissPopups: v })} /></div></Tooltip>
-                <Tooltip title="后台启动浏览器，不置顶抢占焦点"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>浏览器后台启动</span><Switch size="small" checked={settings.backgroundLaunch === true} onChange={(v) => patchSettings({ backgroundLaunch: v })} /></div></Tooltip>
-                <Tooltip title="默认关闭；开启后轮换池启动浏览器时会自动弹出 Mini 悬浮窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>运行自动弹出 Mini 窗</span><Switch size="small" checked={settings.showSwitcher === true} onChange={(v) => patchSettings({ showSwitcher: v })} /></div></Tooltip>
-                <Tooltip title="开启预览视频声音"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>播放预览声音</span><Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></div></Tooltip>
+                {(isFlowVideoMode || isFlowImageMode) ? (
+                  <>
+                    <Tooltip title="每批前清空 Flow 项目中的旧素材与历史生成物（已保存同参考图项目会自动跳过清空以复用），已下载本地文件不受影响"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>每批前清空 Flow 项目</span><Switch size="small" checked={settings.clearBeforeBatch !== false} onChange={(v) => patchSettings({ clearBeforeBatch: v })} /></div></Tooltip>
+                    <Tooltip title="上传被拒时自动水平翻转素材"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>上传被拒时自动翻转</span><Switch size="small" checked={settings.autoFlipOnReject === true} onChange={(v) => patchSettings({ autoFlipOnReject: v })} /></div></Tooltip>
+                    <Tooltip title="没有历史项目的账号自动创建项目"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>首次自动创建项目</span><Switch size="small" checked={settings.autoCreateFirstProject === true} onChange={(v) => patchSettings({ autoCreateFirstProject: v })} /></div></Tooltip>
+                    <Tooltip title="打开账号后若检测到谷歌身份验证/登录失效/账号停用，或 Flow 未注册引导页/地区无资格，无需等超时直接关闭释放名额换下一个号"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>验证/未注册直接关窗</span><Switch size="small" checked={settings.autoCloseInvalidAccount !== false} onChange={(v) => patchSettings({ autoCloseInvalidAccount: v })} /></div></Tooltip>
+                  </>
+                ) : null}
+                {!isFirefoxImageEngine ? (
+                  <>
+                    <Tooltip title="自动处理 Chrome 权限和公告弹窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>自动处理权限与公告弹窗</span><Switch size="small" checked={settings.autoDismissPopups === true} onChange={(v) => patchSettings({ autoDismissPopups: v })} /></div></Tooltip>
+                    <Tooltip title="后台启动 Chrome 浏览器，不置顶抢占焦点"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>浏览器后台启动</span><Switch size="small" checked={settings.backgroundLaunch === true} onChange={(v) => patchSettings({ backgroundLaunch: v })} /></div></Tooltip>
+                    <Tooltip title="默认关闭；开启后轮换池启动 Chrome 浏览器时会自动弹出 Mini 悬浮窗"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>运行自动弹出 Mini 窗</span><Switch size="small" checked={settings.showSwitcher === true} onChange={(v) => patchSettings({ showSwitcher: v })} /></div></Tooltip>
+                  </>
+                ) : null}
+                {!isImageMode ? (
+                  <Tooltip title="开启预览视频声音"><div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 9px', background: '#fff', border: '1px solid #dce4ee', borderRadius: 6, fontSize: 13 }}><span>播放预览声音</span><Switch size="small" checked={settings.previewSound !== false} onChange={(v) => patchSettings({ previewSound: v })} /></div></Tooltip>
+                ) : null}
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, alignItems: 'center', marginTop: 10, paddingTop: 8, borderTop: '1px solid #e5eaf1' }}>
-                <Space><Text type="secondary">预览倍速</Text><Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })} options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} /></Space>
+                {!isImageMode ? (
+                  <Space><Text type="secondary">预览倍速</Text><Select style={{ width: 90 }} value={settings.previewRate || 3} onChange={(v) => patchSettings({ previewRate: v })} options={[1, 1.5, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: `${v}×` }))} /></Space>
+                ) : null}
                 <Space><Text type="secondary">预览尺寸</Text><Segmented value={settings.previewSize || 'large'} onChange={(v) => patchSettings({ previewSize: v as any })} options={[{ label: '大窗口', value: 'large' }, { label: '原始尺寸', value: 'original' }]} /></Space>
               </div>
             </section>
@@ -4909,6 +5817,7 @@ export default function FlowPool() {
                   {/* 第 1 层：多任务标签栏 + VK打回实时提醒横幅 */}
                   <div style={{ display: 'grid', gap: 6, marginBottom: 8 }}>
                     <div
+                      className="fp-tab-bar"
                       style={{
                         padding: '8px 10px',
                         border: '1.5px solid #bfdbfe',
@@ -5116,7 +6025,7 @@ export default function FlowPool() {
                           ♻️ 同图自动归类分包 · 坏片重跑/同图优先复用有积分原账号（0上传等待）
                         </Tag>
                         <Text type="secondary" style={{ fontSize: 11.5 }}>
-                          多标签共享账号池与总并发上限（{Math.min(10, settings.maxConcurrent)}窗口），互不抢号
+                          多标签共享账号池与当前车道并发上限（{activeMaxConcurrent}{isFirefoxImageEngine ? '容器' : '窗口'}），互不抢号
                         </Text>
                       </Space>
                     </div>
@@ -5214,6 +6123,7 @@ export default function FlowPool() {
                     >
                       {/* 卡片 ①：任务导入与素材 */}
                       <div
+                        className="fp-step-card"
                         style={{
                           padding: 12,
                           borderRadius: 12,
@@ -5435,6 +6345,7 @@ export default function FlowPool() {
 
                       {/* 卡片 ②：生成执行 */}
                       <div
+                        className={`fp-step-card ${running ? 'fp-step-card--running' : ''}`}
                         style={{
                           padding: 12,
                           borderRadius: 12,
@@ -5462,9 +6373,9 @@ export default function FlowPool() {
                             >
                               {running
                                 ? state.paused
-                                  ? `⏸ 已暂停 (${state.slots.length}/${Math.min(10, settings.maxConcurrent)})`
-                                  : `🌐 运行窗口 ${state.slots.length}/${Math.min(10, settings.maxConcurrent)}`
-                                : `🌐 窗口 0/${Math.min(10, settings.maxConcurrent)}`}
+                                  ? `⏸ 已暂停 (${activeLaneSlots.length}/${activeMaxConcurrent})`
+                                  : `${isFirefoxImageEngine ? '🦊 运行容器' : '🌐 运行窗口'} ${activeLaneSlots.length}/${activeMaxConcurrent}`
+                                : `${isFirefoxImageEngine ? '🦊 容器' : '🌐 窗口'} 0/${activeMaxConcurrent}`}
                             </span>
                             {running && (activeTaskTab?.targetRounds || 1) > 1 ? (
                               <span
@@ -5482,8 +6393,36 @@ export default function FlowPool() {
                                   : `第 ${activeTaskTab?.currentRound || 1}/${activeTaskTab?.targetRounds} 轮`}
                               </span>
                             ) : null}
+                            <Tooltip title="开启后忽略账号的「今日异常限制」与「额度/积分冷却」，强制拉起全部已勾选账号（运行中开启也会立即拉起冷却中的号）">
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: '1px 6px',
+                                  borderRadius: 5,
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                  background: settings.forceUseAccounts ? '#fef3c7' : '#f8fafc',
+                                  border: `1px solid ${settings.forceUseAccounts ? '#f59e0b' : '#cbd5e1'}`,
+                                  color: settings.forceUseAccounts ? '#b45309' : '#64748b',
+                                }}
+                                onClick={() => patchSettings({ forceUseAccounts: !settings.forceUseAccounts })}
+                              >
+                                <span>⚡ 强制使用</span>
+                                <Switch
+                                  size="small"
+                                  checked={Boolean(settings.forceUseAccounts)}
+                                  onClick={(_, ev) => ev.stopPropagation()}
+                                  onChange={(checked) => patchSettings({ forceUseAccounts: checked })}
+                                />
+                              </span>
+                            </Tooltip>
                             <span style={{ fontSize: 11, color: '#64748b', fontWeight: 600 }}>
-                              {running ? `🔄 生成中 ${stats.running} · 待跑 ${stats.pending}` : `待跑 ${stats.multiRoundReady + stats.failed}`}
+                              {running
+                                ? `🔄 生成中 ${stats.running}${stats.assigned > 0 ? ` · 已分配排队 ${stats.assigned}` : ''} · 待跑 ${stats.pending}`
+                                : `待跑 ${stats.multiRoundReady + stats.failed}`}
                             </span>
                           </div>
                         </div>
@@ -5672,6 +6611,7 @@ export default function FlowPool() {
 
                       {/* 卡片 ③：成片审核与归档（高频「未标合格移入不合格」+ 清晰区分未出片 vs 有片不合格） */}
                       <div
+                        className="fp-step-card fp-step-card--review"
                         style={{
                           padding: 12,
                           borderRadius: 12,
@@ -5819,6 +6759,7 @@ export default function FlowPool() {
 
                       {/* 卡片 ④：VK 双向联动（含多实例选择 & VK 重启后重新推送本批） */}
                       <div
+                        className="fp-step-card fp-step-card--vk"
                         style={{
                           padding: 12,
                           borderRadius: 12,
@@ -7638,12 +8579,61 @@ export default function FlowPool() {
             },
             {
               key: 'accounts',
-              label: `账号池（已选 ${selectedIds.length} / 参与组共 ${groupFilteredAccounts.length}）`,
+              label: `${curToolPoolSpec.icon} ${curToolPoolSpec.label}账号池（已选 ${selectedIds.length} / 参与组共 ${groupFilteredAccounts.length}）`,
               children: mainTabKey === 'accounts' ? (
                 <>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', justifyContent: 'space-between', paddingBottom: 6, borderBottom: '1px dashed #cbd5e1' }}>
+                      <Space size={6} wrap>
+                        <Tooltip title="每个批量工具（Flow 生视频 / Flow 生图 / GPT 生图 / Dola / RH）各自独立保存账号组与勾选，切换或并行运行时互不串号！点击可快速切换工具配置对应账号组。">
+                          <Text strong>按工具独立账号组：</Text>
+                        </Tooltip>
+                        {TOOL_POOL_SPECS.map((spec) => {
+                          const isCur = spec.kind === workbenchKind;
+                          const poolCfg = settings?.accountPoolsByKind?.[spec.kind];
+                          const cnt = isCur ? selectedIds.length : (poolCfg?.accountIds?.length ?? 0);
+                          const grpCnt = isCur ? enabledGroups.length : (poolCfg?.enabledGroups?.length ?? 0);
+                          return (
+                            <Tooltip
+                              key={spec.kind}
+                              title={
+                                isCur
+                                  ? `当前正在配置【${spec.label}】的专属账号组（已选 ${cnt} 个账号）`
+                                  : `点击切换到【${spec.label}】配置其专属账号组（当前已选 ${cnt} 个账号${grpCnt ? `，${grpCnt} 个分组` : ''}）`
+                              }
+                            >
+                              <Tag
+                                color={isCur ? '#722ed1' : 'default'}
+                                onClick={() => { if (!isCur) void handleSwitchWorkbenchKind(spec.kind); }}
+                                style={{
+                                  margin: 0,
+                                  padding: '2px 8px',
+                                  cursor: isCur ? 'default' : 'pointer',
+                                  userSelect: 'none',
+                                  fontWeight: isCur ? 600 : 400,
+                                  border: isCur ? '1px solid #722ed1' : '1px solid #cbd5e1',
+                                }}
+                              >
+                                {spec.icon} {spec.label} ({cnt})
+                              </Tag>
+                            </Tooltip>
+                          );
+                        })}
+                      </Space>
+                      <Select
+                        size="small"
+                        value={undefined}
+                        placeholder="📋 从其他工具复制账号组…"
+                        style={{ width: 200 }}
+                        onChange={(srcKind: FlowWorkbenchKind) => copyAccountPoolFromKind(srcKind)}
+                        options={TOOL_POOL_SPECS.filter((t) => t.kind !== workbenchKind).map((t) => {
+                          const cnt = settings?.accountPoolsByKind?.[t.kind]?.accountIds?.length ?? 0;
+                          return { value: t.kind, label: `复制 ${t.icon} ${t.label} (${cnt}号)` };
+                        })}
+                      />
+                    </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', paddingBottom: 6, borderBottom: '1px dashed #cbd5e1' }}>
-                      <Tooltip title="可添加多批账号预设（第一批、第二批、第三批…），每批单独记住参与分组与勾选。后面批次若有与第一批（前序批次）重复的账号，自动以第一批为准去重！">
+                      <Tooltip title="可添加多批账号预设（第一批、第二批、第三批…），每批单独记住参与分组与勾选。默认各批次独立不去重；如需后面批次自动剔除与前序批次重叠的账号，可勾选右侧「批次间自动去重」。">
                         <Text strong>账号批次预设：</Text>
                       </Tooltip>
                       {batchBuckets.buckets.map((bk) => {
@@ -7689,6 +8679,15 @@ export default function FlowPool() {
                       <Button size="small" type="dashed" onClick={addAccountBatch}>
                         + 新增第{ZH_NUMS[accountBatches.length + 1] || accountBatches.length + 1}批账号
                       </Button>
+                      <Tooltip title="关闭（默认）：各批次完全独立，不剔除与前面批次重叠的账号；开启：后面批次自动剔除与前序批次重叠的账号（以第一批为准）">
+                        <Checkbox
+                          checked={dedupeAccountBatches}
+                          onChange={(e) => toggleDedupeAccountBatches(e.target.checked)}
+                          style={{ marginLeft: 6, fontSize: 12 }}
+                        >
+                          批次间自动去重
+                        </Checkbox>
+                      </Tooltip>
                       {activeBucket && activeBucket.duplicateCount > 0 ? (
                         <Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
                           （已自动剔除与前序批次重复的 {activeBucket.duplicateCount} 个账号，以第一批为准）
@@ -7701,7 +8700,13 @@ export default function FlowPool() {
                         mode="multiple"
                         allowClear
                         maxTagCount="responsive"
-                        placeholder={activeBatchIndex === 0 ? '默认包含全部分组（点此只选第一批要参与轮换的分组）' : `点此选择「${activeBatch?.name}」包含的分组（与第一批重叠的账号会自动去重）`}
+                        placeholder={
+                          activeBatchIndex === 0
+                            ? '默认包含全部分组（点此只选第一批要参与轮换的分组）'
+                            : dedupeAccountBatches
+                              ? `点此选择「${activeBatch?.name}」包含的分组（与前序批次重叠的账号会自动去重）`
+                              : `点此选择「${activeBatch?.name}」包含的分组（独立计算，不与前序批次去重）`
+                        }
                         style={{ minWidth: 300, flex: 1 }}
                         value={enabledGroups}
                         onChange={(vals) => updateGroupFilter(vals, excludedGroups)}
@@ -7947,6 +8952,20 @@ export default function FlowPool() {
                       <Popconfirm title={`清除当前列表 ${shownAccounts.length} 个账号上次记住的项目链接（下次运行时自动新建项目）？`} onConfirm={() => IPC.send('flowPoolClearAccountProject', shownAccounts.map((a) => a.id))}>
                         <Button size="small">批量清项目链接</Button>
                       </Popconfirm>
+                      <Tooltip title="一键解除当前列表所有账号的「今日异常限制」与「额度/积分冷却」（不抹除历史异常次数），若任务正在运行中会立即拉起">
+                        <Button
+                          size="small"
+                          style={{ borderColor: '#d97706', color: '#b45309', background: '#fffbeb', fontWeight: 600 }}
+                          onClick={async () => {
+                            const ids = shownAccounts.map((a) => a.id);
+                            if (!ids.length) return;
+                            await IPC.send('flowPoolForceUseAccounts', ids);
+                            message.success(`⚡ 已强制启用当前列表 ${ids.length} 个账号`);
+                          }}
+                        >
+                          ⚡ 批量强制使用
+                        </Button>
+                      </Tooltip>
                       <Button size="small" onClick={() => IPC.send('flowPoolClearCooldown', shownAccounts.map((a) => a.id))}>批量清冷却</Button>
                     </Space>
                   </Space>
@@ -8102,6 +9121,13 @@ export default function FlowPool() {
               覆盖当前表格
             </Button>
           ),
+          rows.length > 0 && pasteMatchAnalysis.matchedCount > 0 ? (
+            <Tooltip key="batch-update-only-tip" title="更新匹配任务的描述词、图片和独立文案，保留描述词历史版本；不改变任务状态、勾选或重跑标记。未匹配的行不会追加。">
+              <Button key="batch-update-only" type="primary" style={{ background: '#0f766e', borderColor: '#0f766e' }} onClick={confirmUpdateVersionOnly}>
+                🧬 仅替换新版·不标记重跑 ({pasteMatchAnalysis.matchedCount}条)
+              </Button>
+            </Tooltip>
+          ) : null,
           rows.length > 0 && pasteMatchAnalysis.matchedCount > 0 && pasteMatchAnalysis.promptChangedCount > 0 ? (
             <Tooltip
               key="batch-ver-mark-tip"

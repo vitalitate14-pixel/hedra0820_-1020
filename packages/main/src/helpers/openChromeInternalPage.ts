@@ -1,5 +1,6 @@
 import { request } from 'node:http';
 import { execFile } from 'node:child_process';
+import { runBrowserWindowNative } from './browserWindowNative';
 import WebSocket from 'ws';
 
 export class ChromeExtensionActionError extends Error {}
@@ -208,10 +209,15 @@ export function openChromeInternalPage(port: number, url: string, chromePid?: nu
             try {
               if (!target.webSocketDebuggerUrl) throw new Error('扩展管理页调试连接不可用');
               await enableExtensionsDeveloperMode(target.webSocketDebuggerUrl);
-              if (process.platform === 'darwin' && chromePid) {
+              if ((process.platform === 'darwin' || process.platform === 'win32') && chromePid) {
                 await enqueueExtensionDialog(async () => {
                   await evaluateExtensionAction(target.webSocketDebuggerUrl, clickLoadUnpackedExpression);
-                  await confirmCurrentExtensionDirectory(chromePid);
+                  if (process.platform === 'darwin') {
+                    await confirmCurrentExtensionDirectory(chromePid);
+                  } else {
+                    const res = await runBrowserWindowNative(['confirm-folder-dialog', String(chromePid), '', '1']);
+                    if (res?.error) throw new Error(res.error);
+                  }
                 });
               }
             } catch (error) {

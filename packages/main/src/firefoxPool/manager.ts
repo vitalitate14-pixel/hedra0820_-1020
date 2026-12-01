@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BrowserWindow, dialog, shell } from 'electron';
+import { app, BrowserWindow, dialog, shell } from 'electron';
 import sqlite3 from 'sqlite3';
 import totp from 'totp-generator';
 import { db } from '@main/db/DBServer';
@@ -13,6 +13,7 @@ import {
   ensureFirefoxExtensionInstalled,
   getFirefoxProfilesRoot,
   inspectFirefoxExecutable,
+  killMarionetteProcessesForProfile,
   launchFirefoxProcess,
   listRunningFirefoxProfiles,
   normalizeProfilePath,
@@ -48,10 +49,14 @@ export class FirefoxPoolManager {
   private onChanged: (() => void) | null = null;
 
   private controllerClientIdByInst = new Map<string, string>();
+  private flowCapableByInst = new Map<string, boolean>();
   private liveContainersByInst = new Map<string, FirefoxLiveContainerInfo[]>();
   private liveTabsByInst = new Map<string, FirefoxLiveTabInfo[]>();
   private lastKnownPidByInst = new Map<string, number>();
   private launchingLocks = new Map<string, Promise<string>>();
+  private flowUpgradeLocks = new Map<string, Promise<string>>();
+  private flowRpcListeners = new Map<string, Set<(ev: any) => void>>();
+  private flowDownloadListeners = new Set<(ev: any) => void>();
   private miniFrameCacheByAcc = new Map<number, CachedMiniFrame>();
   private miniCaptureInFlightByAcc = new Map<number, Promise<CachedMiniFrame | null>>();
   private initialized = false;
@@ -83,11 +88,33 @@ export class FirefoxPoolManager {
     server.on('ff_resolve_container_account', (client: MusePluginClient, msg: any) => {
       this.handleResolveContainerAccount(client, msg);
     });
+    const dispatchFlowRpc = (client: MusePluginClient, msg: any) => {
+      const instId = String(msg?.ffInstanceId || client.ffInstanceId || '').trim();
+      const tabId = Number(msg?.tabId);
+      if (!instId || !Number.isFinite(tabId)) return;
+      const key = `${instId}:${tabId}`;
+      const set = this.flowRpcListeners.get(key);
+      if (!set) return;
+      for (const fn of [...set]) {
+        try { fn(msg); } catch {}
+      }
+    };
+    server.on('flow_rpc_start', dispatchFlowRpc);
+    server.on('flow_rpc_done', dispatchFlowRpc);
+    server.on('flow_rpc_error', dispatchFlowRpc);
+    server.on('flow_download_done', (client: MusePluginClient, msg: any) => {
+      const instId = String(msg?.ffInstanceId || client.ffInstanceId || '').trim();
+      const ev = { ...msg, ffInstanceId: instId, ts: Date.now() };
+      for (const fn of [...this.flowDownloadListeners]) {
+        try { fn(ev); } catch {}
+      }
+    });
     server.on('disconnect', (client: MusePluginClient) => {
       if (client.clientRole === 'firefox_controller' && client.ffInstanceId) {
         const curId = this.controllerClientIdByInst.get(client.ffInstanceId);
         if (curId === client.id) {
           this.controllerClientIdByInst.delete(client.ffInstanceId);
+          this.flowCapableByInst.delete(client.ffInstanceId);
           this.liveTabsByInst.delete(client.ffInstanceId);
           this.onChanged?.();
         }
@@ -101,12 +128,14 @@ export class FirefoxPoolManager {
     const accId = Number(msg?.accountId) || 0;
     try {
       const acc = accId > 0 ? await db.Account.getAccountById(accId) : null;
-      const rawSecret = String(acc?.twoFactorCode || '').replace(/\s+/g, '');
+      const rawSecret = String(acc?.twoFactorCode || '')
+        .replace(/[\s\-\u200B-\u200D\uFEFF]+/g, '')
+        .toUpperCase();
       if (!rawSecret) {
         this.server.sendRaw(client, { ff_resp_id: respId, ok: false, error: '该账号未配置 2FA 密钥' });
         return;
       }
-      const code = totp(rawSecret);
+      const code = String(totp(rawSecret) || '').replace(/\D/g, '').padStart(6, '0');
       this.server.sendRaw(client, { ff_resp_id: respId, ok: true, code });
     } catch (e: any) {
       this.server.sendRaw(client, {
@@ -172,6 +201,10 @@ export class FirefoxPoolManager {
     if (!instId) return;
 
     this.controllerClientIdByInst.set(instId, client.id);
+    this.flowCapableByInst.set(
+      instId,
+      Boolean(rawData?.capabilities?.flow && rawData?.capabilities?.flowHook && Number(rawData?.capabilities?.flowHookVersion || 0) >= 4),
+    );
 
     const containers: FirefoxLiveContainerInfo[] = Array.isArray(rawData?.containers)
       ? rawData.containers.map((c: any) => ({
@@ -180,6 +213,7 @@ export class FirefoxPoolManager {
           color: c?.color ? String(c.color) : undefined,
           icon: c?.icon ? String(c.icon) : undefined,
           hasMuseSession: typeof c?.hasMuseSession === 'boolean' ? c.hasMuseSession : undefined,
+          hasGoogleSession: typeof c?.hasGoogleSession === 'boolean' ? c.hasGoogleSession : undefined,
         }))
       : [];
     const tabs: FirefoxLiveTabInfo[] = Array.isArray(rawData?.tabs)
@@ -217,6 +251,11 @@ export class FirefoxPoolManager {
         bindingUpdated = true;
       } else if (!loginRequired && !b.museLoginStatus && cInfo?.hasMuseSession === true && !b.museSyncedAt) {
         b.museSyncedAt = Date.now();
+        bindingUpdated = true;
+      }
+      // 同步火狐容器内 Google / Gmail 登录态（与 Muse 同步登录完全独立）
+      if (!b.googleLoginStatus && cInfo?.hasGoogleSession === true && !b.googleLoggedInAt) {
+        b.googleLoggedInAt = Date.now();
         bindingUpdated = true;
       }
       // museSyncedAt 是同步成功记录；一次空 Cookie 快照不能抹掉历史成功记录。
@@ -340,7 +379,7 @@ export class FirefoxPoolManager {
   }
 
   private async activateOsFirefoxWindow(instId: string): Promise<void> {
-    if (process.platform !== 'darwin') return;
+    if (process.platform !== 'darwin' && process.platform !== 'win32') return;
     const inst = this.store.state.instances.find((it) => it.id === instId);
     if (!inst) return;
     const pid = await this.resolveInstancePid(inst);
@@ -554,13 +593,21 @@ export class FirefoxPoolManager {
 
     const task = (async () => {
       if (!this.server) throw new Error('Muse 通信服务尚未初始化');
+      const inst = this.ensureInstanceRecord(instId);
+      // 防止误连到扩展初始化阶段残留的无头 -marionette 进程（否则用户看不到任何浏览器窗口且处于 webdriver 模式）
+      const killedZombie = await killMarionetteProcessesForProfile(inst.profileDir).catch(() => 0);
+      if (killedZombie > 0) {
+        this.controllerClientIdByInst.delete(instId);
+        this.liveTabsByInst.delete(instId);
+        await sleep(400);
+      }
+
       const existingCtrl = this.controllerClientIdByInst.get(instId);
       if (existingCtrl && this.server.clients.has(existingCtrl)) {
         await this.syncContainersForInstance(instId).catch(() => {});
         return existingCtrl;
       }
 
-      const inst = this.ensureInstanceRecord(instId);
       const exe = resolveFirefoxExecutable(this.store.state.settings.firefoxExecutablePath);
       if (!exe || !existsSync(exe)) {
         throw new Error(
@@ -698,6 +745,7 @@ export class FirefoxPoolManager {
       }
       this.lastKnownPidByInst.delete(instId);
       this.controllerClientIdByInst.delete(instId);
+      this.flowCapableByInst.delete(instId);
       this.liveTabsByInst.delete(instId);
       this.onChanged?.();
     }
@@ -1603,6 +1651,26 @@ export class FirefoxPoolManager {
     this.onChanged?.();
   }
 
+  /** 标记某托管账号容器的 Google / Gmail 邮箱登录状态（与 Muse 同步登录独立记录） */
+  markAccountGoogleLoggedIn(accountId: number, loggedIn = true): void {
+    this.setAccountGoogleLoginCheck(accountId, loggedIn ? 'logged_in' : 'login_required');
+  }
+
+  setAccountGoogleLoginCheck(accountId: number, status: 'logged_in' | 'login_required' | 'unknown'): void {
+    this.ensureStoreLoaded();
+    const b = this.store.state.bindings[`acc:${accountId}`];
+    if (!b) return;
+    b.googleLoginStatus = status;
+    b.googleLoginCheckedAt = Date.now();
+    if (status === 'logged_in') {
+      b.googleLoggedInAt = Date.now();
+    } else if (status === 'login_required') {
+      b.googleLoggedInAt = undefined;
+    }
+    this.store.save();
+    this.onChanged?.();
+  }
+
   /** 将已创建的临时注册容器直接绑定到新入库的账号 */
   bindContainerToAccount(opts: {
     accountId: number;
@@ -1841,6 +1909,137 @@ export class FirefoxPoolManager {
 
     this.miniCaptureInFlightByAcc.set(accountId, job);
     return job;
+  }
+
+  // ───────────────────────────── Flow 生图共享火狐容器桥接 API ─────────────────────────────
+
+  hasFlowCapability(instId: string): boolean {
+    return this.flowCapableByInst.get(instId) === true;
+  }
+
+  isInstanceConnected(instId: string): boolean {
+    const ctrlId = this.controllerClientIdByInst.get(instId);
+    return Boolean(ctrlId && this.server?.clients.has(ctrlId));
+  }
+
+  getInstanceName(instId: string): string {
+    this.ensureStoreLoaded();
+    const inst = this.store.state.instances.find((it) => it.id === instId);
+    return inst?.name || instId;
+  }
+
+  getInstanceProfileDir(instId: string): string {
+    this.ensureStoreLoaded();
+    const inst = this.store.state.instances.find((it) => it.id === instId);
+    return inst?.profileDir || '';
+  }
+
+  getInstanceDownloadDir(instId: string): string {
+    const profileDir = this.getInstanceProfileDir(instId);
+    if (profileDir) {
+      for (const fname of ['user.js', 'prefs.js']) {
+        const p = join(profileDir, fname);
+        if (!existsSync(p)) continue;
+        try {
+          const text = readFileSync(p, 'utf8');
+          const m = text.match(/user_pref\(\s*"browser\.download\.dir"\s*,\s*"([^"]+)"\s*\)/);
+          if (m && m[1]) {
+            const unescaped = m[1].replace(/\\\\/g, '\\').replace(/\\"/g, '"');
+            if (existsSync(unescaped)) return unescaped;
+          }
+        } catch {}
+      }
+    }
+    try {
+      return app.getPath('downloads');
+    } catch {
+      return join(homedir(), 'Downloads');
+    }
+  }
+
+  getLiveTab(instId: string, tabId: number): FirefoxLiveTabInfo | undefined {
+    const list = this.liveTabsByInst.get(instId) || [];
+    return list.find((t) => t.tabId === tabId);
+  }
+
+  async refreshInstanceState(instId: string): Promise<FirefoxLiveTabInfo[]> {
+    const ctrlId = this.controllerClientIdByInst.get(instId);
+    if (!ctrlId || !this.server?.clients.has(ctrlId)) return [];
+    const res = await this.server.call(ctrlId, 'ff_list_state', {}, 8_000).catch(() => null);
+    if (res?.ok && res?.data) {
+      const client = this.server.clients.get(ctrlId);
+      if (client) this.handleControllerState(client, res.data, false);
+    }
+    return this.liveTabsByInst.get(instId) || [];
+  }
+
+  /**
+   * 确保指定 FirefoxPool 实例已启动且加载了带 Flow 能力的扩展（v1.4.9+）。
+   * 若当前实例正在运行旧版扩展（无 flow 能力），会自动重启一次该实例完成热升级。
+   */
+  async ensureInstanceFlowReady(instId: string, opts?: { background?: boolean }): Promise<string> {
+    const existingLock = this.flowUpgradeLocks.get(instId);
+    if (existingLock) return existingLock;
+
+    const task = (async () => {
+      let ctrlId = await this.ensureInstanceReady(instId, opts);
+      if (!this.hasFlowCapability(instId)) {
+        // 给刚连接的扩展短暂同步窗口
+        await this.refreshInstanceState(instId).catch(() => {});
+      }
+      if (!this.hasFlowCapability(instId)) {
+        await this.closeInstance(instId).catch(() => {});
+        await sleep(500);
+        ctrlId = await this.ensureInstanceReady(instId, opts);
+        await this.refreshInstanceState(instId).catch(() => {});
+      }
+      if (!this.hasFlowCapability(instId)) {
+        throw new Error(`火狐实例 ${this.getInstanceName(instId)} 扩展升级未生效，请关闭该火狐窗口后重试`);
+      }
+      return ctrlId;
+    })();
+
+    this.flowUpgradeLocks.set(instId, task);
+    try {
+      return await task;
+    } finally {
+      this.flowUpgradeLocks.delete(instId);
+    }
+  }
+
+  async callInstance(
+    instId: string,
+    action: string,
+    params: Record<string, any> = {},
+    timeoutMs = 25_000,
+  ): Promise<any> {
+    if (!this.server) throw new Error('Muse/火狐通信服务未启动');
+    const ctrlId = this.controllerClientIdByInst.get(instId);
+    if (!ctrlId || !this.server.clients.has(ctrlId)) {
+      throw new Error(`火狐实例 ${this.getInstanceName(instId)} 未连接（${action}）`);
+    }
+    return this.server.call(ctrlId, action, params, timeoutMs);
+  }
+
+  onFlowRpcEvent(instId: string, tabId: number, fn: (ev: any) => void): () => void {
+    const key = `${instId}:${tabId}`;
+    let set = this.flowRpcListeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.flowRpcListeners.set(key, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) this.flowRpcListeners.delete(key);
+    };
+  }
+
+  onFlowDownloadDone(fn: (ev: any) => void): () => void {
+    this.flowDownloadListeners.add(fn);
+    return () => {
+      this.flowDownloadListeners.delete(fn);
+    };
   }
 }
 

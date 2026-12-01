@@ -535,23 +535,15 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
       const closeExtraByScan = async (dir: string) => {
         try {
           if (process.platform === 'win32') {
-            // 使用 PowerShell 查询 chrome.exe 的命令行，匹配 --profile-directory
-            const { execSync } = require('node:child_process');
-            const out: string = execSync('powershell -NoProfile -Command "Get-CimInstance Win32_Process | where { $_.Name -eq \"chrome.exe\" } | Select-Object ProcessId,CommandLine | Format-Table -HideTableHeaders"', { encoding: 'utf8' });
-            const lines = out.split(/\r?\n/).map((l: string) => l.trim()).filter(Boolean);
-            for (const line of lines) {
-              // 解析形如: 12345  C:\...\chrome.exe --user-data-dir=... --profile-directory=Profile 1 ...
-              const m = line.match(/^(\d+)\s+(.*)$/);
-              if (!m) continue;
-              const pid = Number(m[1]);
-              const cmd = m[2] || '';
-              // 兼容 --profile-directory=Profile 1 或 --profile-directory="Profile 1"
-              const re = new RegExp(`--profile-directory\s*=\s*\"?${dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\"?`, 'i');
-              if (re.test(cmd)) {
-                try {
-                  // Windows：结束整个进程树
-                  require('node:child_process').execSync(`taskkill /PID ${pid} /T /F`);
-                } catch { }
+            // 使用 PowerShell JSON 输出查询 chrome.exe 完整命令行，避免 Format-Table 截断
+            const { listWindowsProcesses, killWindowsProcessTree } = await import('@main/helpers/win32ProcessHelper');
+            const procs = await listWindowsProcesses(true);
+            const escapedDir = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const re = new RegExp(`--profile-directory\\s*=\\s*"?${escapedDir}"?(?:\\s|$)`, 'i');
+            for (const p of procs) {
+              if (!/^chrome(\.exe)?$/i.test(p.name)) continue;
+              if (re.test(p.commandLine)) {
+                await killWindowsProcessTree(p.pid);
               }
             }
           } else {
@@ -1463,6 +1455,11 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
   // 小工具
   IPC.on('writeToClipboard', async (str: string) => clipboard.writeText(str));
 
+  IPC.on('cleanAllAccounts', async (params?: { clearAll?: boolean }) => {
+    const { cleanAllAccountsCache } = await import('@main/helpers/cacheCleaner');
+    return cleanAllAccountsCache(params);
+  });
+
   // 浏览器历史记录
   IPC.on('getBrowserHistory', async (payload) => {
     const { getBrowserHistory } = await import('@main/helpers/browserHistory');
@@ -1833,6 +1830,94 @@ export function SystemHandler(IPC: IPCMain<RenderMessage, MainMessage>) {
           openArgs.push('--args', `--profile-directory=${targetProfile}`);
         }
         return launchDetached('open', openArgs);
+      }
+
+      if (sourceBrowser && process.platform === 'win32') {
+        const local = process.env.LOCALAPPDATA || '';
+        const pf = process.env.PROGRAMFILES || 'C:\\Program Files';
+        const pf86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+        const WIN_BROWSER_MAP: Record<string, { candidates: string[]; chromium?: boolean; firefox?: boolean }> = {
+          'Chrome': {
+            chromium: true,
+            candidates: [
+              join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+              join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+              join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            ],
+          },
+          'Chrome Canary': {
+            chromium: true,
+            candidates: [join(local, 'Google', 'Chrome SxS', 'Application', 'chrome.exe')],
+          },
+          'Edge': {
+            chromium: true,
+            candidates: [
+              join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+              join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+              join(local, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            ],
+          },
+          'Brave': {
+            chromium: true,
+            candidates: [
+              join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+              join(pf86, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+              join(local, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+            ],
+          },
+          'Vivaldi': {
+            chromium: true,
+            candidates: [
+              join(local, 'Vivaldi', 'Application', 'vivaldi.exe'),
+              join(pf, 'Vivaldi', 'Application', 'vivaldi.exe'),
+            ],
+          },
+          'Opera': {
+            chromium: true,
+            candidates: [
+              join(local, 'Programs', 'Opera', 'opera.exe'),
+              join(local, 'Programs', 'Opera', 'launcher.exe'),
+              join(pf, 'Opera', 'opera.exe'),
+            ],
+          },
+          'Opera GX': {
+            chromium: true,
+            candidates: [
+              join(local, 'Programs', 'Opera GX', 'opera.exe'),
+              join(local, 'Programs', 'Opera GX', 'launcher.exe'),
+            ],
+          },
+          'Yandex': {
+            chromium: true,
+            candidates: [join(local, 'Yandex', 'YandexBrowser', 'Application', 'browser.exe')],
+          },
+          'Firefox': {
+            firefox: true,
+            candidates: [
+              join(pf, 'Mozilla Firefox', 'firefox.exe'),
+              join(pf86, 'Mozilla Firefox', 'firefox.exe'),
+              join(pf, 'Firefox Developer Edition', 'firefox.exe'),
+            ],
+          },
+        };
+        const winMapped = WIN_BROWSER_MAP[sourceBrowser];
+        const exe = winMapped?.candidates.find((p) => p && existsSync(p));
+        if (exe && winMapped) {
+          if (winMapped.chromium) {
+            const args = [
+              ...(targetProfile ? [`--profile-directory=${targetProfile}`] : []),
+              '--no-first-run',
+              '--no-default-browser-check',
+              targetUrl,
+            ];
+            return launchDetached(exe, args);
+          }
+          if (winMapped.firefox) {
+            const args = targetProfile ? ['-P', targetProfile, targetUrl] : [targetUrl];
+            return launchDetached(exe, args);
+          }
+          return launchDetached(exe, [targetUrl]);
+        }
       }
 
       // 其他平台或未知浏览器，回退系统默认浏览器

@@ -1,295 +1,295 @@
-/* ==== Unified Ant Design button and group header styles (project-wide) ==== */
+/* ==========================================================================
+   Global Unified UI Styles — Clean Modern Office (Feishu / macOS Light)
+   Lets Ant Design 5 ConfigProvider tokens style every button state cleanly
+   with ZERO !important color wars or unreadable contrast conflicts.
+   ========================================================================== */
+
+@import './scrollbar';
+@import './theme.less';
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: transparent;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-variant-numeric: tabular-nums;
+}
+
+body:not(.desktop-pet-body):not(.browser-switcher-body) {
+  background-color: var(--color-bg-layout);
+}
+
+.ant-app {
+  height: 100%;
+  overflow: hidden;
+}
+
+/* ==========================================================================
+   Clean Non-Conflicting Button Structural Defaults
+   ========================================================================== */
 .ant-btn {
-  border-radius: var(--btn-radius) !important;
-  /* 圆角 */
-  font-weight: 400 !important;
-  /* 加粗 */
-  height: var(--btn-height) !important;
-  /* 高度 */
-  padding: 0 10px !important;
-  /* 内边距 */
-  background-color: #baffb65d !important;
-  /* 背景色（绿色示例） */
-  border-color: #4eb5517a !important;
-  color: rgb(0, 0, 0) !important;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
-  display: inline-flex !important;
-  justify-content: center !important;
-  align-items: center !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-weight: 500;
+  transition: all 0.15s cubic-bezier(0.2, 0, 0, 1);
+
+  &:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
 }
 
-.ant-btn:active {
-  transform: scale(0.96);
+/* Unified legible disabled state — prevents custom inline dark backgrounds
+   (e.g. FlowPool green/indigo primary buttons) from rendering dark text on dark bg */
+.ant-btn:disabled,
+.ant-btn[disabled] {
+  background: #F2F4F7 !important;
+  border-color: #E5E6EB !important;
+  color: #98A2B3 !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  cursor: not-allowed !important;
 }
 
-/* Keep the active Flow task group visible over the global button theme. */
+.ant-btn.ant-btn-text:disabled,
+.ant-btn.ant-btn-text[disabled],
+.ant-btn.ant-btn-link:disabled,
+.ant-btn.ant-btn-link[disabled] {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: #B0B7C3 !important;
+}
+
+/* Crisp, uniform semantic AntD Tags (balanced pastel in light, rich translucent in dark) */
+.ant-tag.ant-tag-success:not(.ant-tag-has-color) {
+  background: var(--color-success-bg, #ECFDF5) !important;
+  border-color: var(--color-success-border, #A7F3D0) !important;
+  color: var(--color-success, #15803D) !important;
+}
+
+.ant-tag.ant-tag-error:not(.ant-tag-has-color) {
+  background: var(--color-danger-bg, #FEF2F2) !important;
+  border-color: var(--color-danger-border, #FECACA) !important;
+  color: var(--color-danger, #DC2626) !important;
+}
+
+.ant-tag.ant-tag-warning:not(.ant-tag-has-color) {
+  background: var(--color-warning-bg, #FFFBEB) !important;
+  border-color: var(--color-warning-border, #FDE68A) !important;
+  color: var(--color-warning, #B45309) !important;
+}
+
+.ant-tag.ant-tag-processing:not(.ant-tag-has-color) {
+  background: var(--color-primary-weak, #EFF6FF) !important;
+  border-color: var(--color-primary-border, #BFDBFE) !important;
+  color: var(--field-tag-text, var(--color-primary, #2563EB)) !important;
+}
+
+body[theme='dark'] {
+  .ant-btn:disabled,
+  .ant-btn[disabled] {
+    background: #1C2433 !important;
+    border-color: #2B364B !important;
+    color: #64748B !important;
+  }
+
+  .ant-btn.ant-btn-text:disabled,
+  .ant-btn.ant-btn-text[disabled],
+  .ant-btn.ant-btn-link:disabled,
+  .ant-btn.ant-btn-link[disabled] {
+    background: transparent !important;
+    border-color: transparent !important;
+    color: #4E5D75 !important;
+  }
+
+  .flow-group-grid-cell {
+    background: var(--color-bg-container);
+    border-color: var(--color-border);
+    color: var(--text-strong);
+
+    &:hover {
+      background: var(--row-hover-bg);
+      border-color: var(--color-border-strong);
+    }
+
+    &.is-checked {
+      background: var(--color-bg-subtle);
+    }
+
+    &.is-active {
+      background: var(--color-primary-weak);
+      border-color: var(--color-primary);
+      box-shadow: inset 0 0 0 1px var(--color-primary);
+    }
+  }
+
+  /* FlowPool full dark mode structural card & bar adaptation */
+  .flow-pool-root {
+    .fp-tab-bar {
+      background: var(--header-bg) !important;
+      border-color: var(--color-border) !important;
+
+      .ant-typography {
+        color: var(--text-strong) !important;
+      }
+    }
+
+    .fp-section-box {
+      background: var(--color-bg-sidebar) !important;
+      border-color: var(--color-border) !important;
+
+      div[style*='background: rgb(255, 255, 255)'],
+      div[style*='background: #fff'] {
+        background: var(--color-bg-container) !important;
+        border-color: var(--color-border) !important;
+        color: var(--text-strong) !important;
+      }
+    }
+
+    .fp-step-card {
+      background: var(--color-bg-container) !important;
+      border-color: var(--color-border) !important;
+      color: var(--text-strong) !important;
+      box-shadow: none !important;
+
+      > div:first-child > span:first-child {
+        color: var(--text-strong) !important;
+      }
+    }
+
+    .fp-step-card--running {
+      background: #0F261E !important;
+      border-color: #1F6B4E !important;
+    }
+
+    .fp-step-card--review {
+      background: #0E2326 !important;
+      border-color: #1A5C63 !important;
+
+      > div:first-child > span:first-child {
+        color: #5EEAD4 !important;
+      }
+    }
+
+    .fp-step-card--vk {
+      background: #141B33 !important;
+      border-color: #2B3A70 !important;
+
+      > div:first-child > span:first-child {
+        color: #A5B4FC !important;
+      }
+    }
+  }
+}
+
+/* Add Account primary CTA — synced with active theme preset */
+.ant-btn.add-account-btn {
+  background-color: var(--color-primary, #2563EB) !important;
+  border-color: var(--color-primary, #2563EB) !important;
+  color: #FFFFFF !important;
+  font-weight: 600 !important;
+  box-shadow: 0 1px 2px var(--color-primary-ring, rgba(37, 99, 235, 0.24)) !important;
+
+  &:hover:not(:disabled) {
+    background-color: var(--color-primary-hover, #1D4ED8) !important;
+    border-color: var(--color-primary-hover, #1D4ED8) !important;
+    color: #FFFFFF !important;
+  }
+}
+
+/* Flow Pool active group tab */
 .ant-btn.flow-group-tab[aria-pressed='true'],
 .ant-btn.flow-group-tab[aria-pressed='true']:hover {
-  background-color: #1677ff !important;
-  border-color: #1677ff !important;
-  color: #fff !important;
+  background-color: var(--color-primary, #2563EB) !important;
+  border-color: var(--color-primary, #2563EB) !important;
+  color: #FFFFFF !important;
   font-weight: 600 !important;
 }
 
-.ant-btn.add-account-btn {
-  background-color: #f97316 !important;
-  border-color: #f97316 !important;
-  color: #ffffff !important;
-}
-
-.ant-btn.add-account-btn:hover {
-  background-color: #fb923c !important;
-  border-color: #f97316 !important;
-  color: #ffffff !important;
-}
-
-/* 鼠标悬停效果 */
-.ant-btn:hover {
-  background-color: #e8f7ed !important;
-  border-color: #52c41a !important;
-  box-shadow: 0 2px 8px rgba(76, 175, 80, 0.2) !important;
-}
-
-/* 图标按钮：移除绿色底色与边框并统一尺寸，避免高低不齐 */
-.ant-btn-icon-only,
-.ant-btn.icon-plain {
-  background-color: transparent !important;
-  border-color: transparent !important;
-  box-shadow: none !important;
-  width: 32px !important;
-  height: 32px !important;
-  padding: 0 !important;
-  color: inherit !important;
-  display: inline-flex !important;
-  justify-content: center !important;
-  align-items: center !important;
-}
-
-.ant-btn-icon-only:hover,
-.ant-btn.icon-plain:hover,
-.ant-btn-icon-only:active,
-.ant-btn.icon-plain:active {
-  background-color: transparent !important;
-  border-color: transparent !important;
-  box-shadow: none !important;
-}
-
-/* 纯符号按钮：用于自定义 className="btn-plain" 的按钮 */
-.ant-btn.btn-plain {
-  background-color: transparent !important;
-  border-color: transparent !important;
-  box-shadow: none !important;
-  color: inherit !important;
-}
-
-.ant-btn.btn-plain.ant-btn-icon-only,
-.ant-btn.btn-plain.icon-plain,
-.ant-btn.btn-plain.btn-char {
-  width: 32px !important;
-  height: 32px !important;
-  padding: 0 !important;
-  display: inline-flex !important;
-  justify-content: center !important;
-  align-items: center !important;
-}
-
-.ant-btn.btn-plain:hover,
-.ant-btn.btn-plain:active {
+.ant-btn.btn-transparent-force {
   background-color: transparent !important;
   border-color: transparent !important;
   box-shadow: none !important;
 }
 
 .btn-char {
-  min-width: 32px !important;
-  width: 32px !important;
-  height: 32px !important;
+  min-width: 28px !important;
+  width: 28px !important;
+  height: 28px !important;
   padding: 0 !important;
-  justify-content: center !important;
-  align-items: center !important;
 }
 
-.accounts-toolbar {
-  padding: 8px 12px;
-  border-bottom: 1px solid #f0f0f0;
-  background: #fff;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+/* ==========================================================================
+   Cards, Modals, Popovers, Tables — Clean Soft Elevation
+   ========================================================================== */
+.ant-card {
+  border-radius: 12px;
+  background-color: var(--color-bg-container, #FFFFFF);
+  border-color: var(--color-border, #E5E6EB);
+  box-shadow: var(--shadow-sm);
 }
 
-.accounts-toolbar .toolbar-left,
-.accounts-toolbar .toolbar-right,
-.accounts-toolbar .toolbar-inline {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+.ant-card-head {
+  font-weight: 600;
+  border-bottom-color: var(--color-border-weak, #EFF0F3);
 }
 
-.accounts-toolbar .toolbar-inline {
-  gap: 8px;
+.ant-modal .ant-modal-content {
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
 }
 
-.accounts-toolbar .toolbar-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  background: #f7f7f9;
-  border: 1px solid #e5e7eb;
+.ant-popover .ant-popover-inner,
+.ant-dropdown .ant-dropdown-menu {
   border-radius: 10px;
-  padding: 4px 8px;
-  height: 36px;
+  box-shadow: var(--shadow-lg);
 }
 
-.accounts-toolbar .toolbar-chip.toolbar-pagination {
-  gap: 4px;
-  padding: 2px 6px;
-}
-
-.accounts-toolbar .toolbar-icon-btn {
-  width: 32px !important;
-  height: 32px !important;
-}
-
-.accounts-toolbar .group-selector .group-name {
-  font-weight: 700;
-  color: var(--text-strong);
-}
-
-.accounts-toolbar .group-selector .group-count {
+.ant-table-wrapper .ant-table-thead > tr > th {
+  font-weight: 600;
   font-size: 12px;
-  color: var(--text-subtle);
+  color: var(--text-secondary);
 }
 
-.accounts-toolbar .toolbar-label {
-  font-size: 12px;
-  color: #4a5568;
+.ant-table-tbody > tr.ant-table-row-selected > td,
+.ant-table-tbody > tr:has(.ant-checkbox-checked) > td {
+  background-color: var(--row-selected-bg) !important;
 }
 
-.accounts-toolbar .toolbar-label.subtle {
-  color: #8c8c8c;
+/* Space.Compact crisp radius join */
+.ant-space-compact {
+  .ant-space-compact-first-item,
+  .ant-space-compact-item:first-child {
+    border-top-right-radius: 0 !important;
+    border-bottom-right-radius: 0 !important;
+  }
+  .ant-space-compact-last-item,
+  .ant-space-compact-item:last-child {
+    border-top-left-radius: 0 !important;
+    border-bottom-left-radius: 0 !important;
+  }
+  .ant-space-compact-middle-item,
+  .ant-space-compact-item:not(:first-child):not(:last-child) {
+    border-radius: 0 !important;
+  }
 }
 
-.accounts-toolbar .ant-btn,
-.accounts-toolbar .ant-checkbox-wrapper,
-.accounts-toolbar .ant-switch,
-.accounts-toolbar .ant-select-selector,
-.accounts-toolbar .ant-input-affix-wrapper {
-  display: inline-flex;
-  align-items: center;
-}
-
-.accounts-toolbar .ant-select-selector {
-  height: 32px !important;
-}
-
-/* 强力修正工具栏 Select 垂直居中 */
-.toolbar-select .ant-select-selector {
-  display: flex !important;
-  align-items: center !important;
-  height: 22px !important;
-  padding: 0 8px !important;
-}
-
-.toolbar-select .ant-select-selection-wrap {
-  display: flex !important;
-  align-items: center !important;
-  height: 100% !important;
-  width: 100% !important;
-  position: relative !important;
-  top: 0 !important;
-  bottom: 0 !important;
-  left: 0 !important;
-  right: 0 !important;
-}
-
-.toolbar-select .ant-select-selection-item {
-  display: flex !important;
-  align-items: center !important;
-  line-height: normal !important;
-  top: 0 !important;
-  height: 100% !important;
-  margin: 0 !important;
-}
-
-.toolbar-select .ant-select-selection-search {
-  display: flex !important;
-  align-items: center !important;
-  top: 0 !important;
-  height: 100% !important;
-}
-
-.accounts-toolbar .ant-checkbox-wrapper {
-  height: 32px;
-}
-
-.toolbar-select {
-  background: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  width: auto !important;
-  /* 允许宽度自适应 */
-}
-
-/* danger 按钮单独处理 */
-.ant-btn-dangerous {
-  background-color: #ff000010 !important;
-  border-color: #ff91006e !important;
-}
-
-/* 分组行的外观 */
-.ant-table-row.group-header>td {
-  padding: 0 !important;
-  background: #fcfff8 !important;
-  border-bottom: none !important;
-}
-
-.group-tools .ant-btn {
-  height: 22px !important;
-}
-
-.group-header-click:hover {
-  background: #e9eeff !important;
-}
-
-/* 复选框选中状态高亮 */
-.ant-table-tbody>tr.ant-table-row-selected>td {
-  background-color: #f6ffed !important;
-  border-color: #52c41a !important;
-}
-
-.ant-table-tbody>tr.ant-table-row-selected:hover>td {
-  background-color: #f6ffed !important;
-}
-
-/* 复选框选中时的行高亮 */
-.ant-table-tbody>tr:has(.ant-checkbox-checked)>td {
-  background-color: #f6ffed !important;
-  border-color: #52c41a !important;
-}
-
-.ant-table-tbody>tr:has(.ant-checkbox-checked):hover>td {
-  background-color: #f6ffed !important;
-}
-
-/* 让组头吸顶（可选）：*/
-/* .ant-table-body .group-header { position: sticky; top: 0; z-index: 1; } */
-
-/* 拖拽预览/落点提示（设置页表格也复用） */
-.drag-row {
-  position: relative;
-}
-
-.drag-hover-bg {
-  background: rgba(22, 119, 255, 0.10) !important;
-}
-
+/* Drag hints */
+.drag-row { position: relative; }
+.drag-hover-bg { background: var(--color-primary-weak) !important; }
 .drag-hint::before,
 .drag-hint::after {
-  content: "";
+  content: '';
   position: absolute;
   left: 0;
   right: 0;
@@ -297,153 +297,29 @@
   pointer-events: none;
   opacity: 0;
 }
+.drag-pos-top::before { top: -1px; border-top: 3px solid var(--color-primary) !important; opacity: 1; }
+.drag-pos-bottom::after { bottom: -1px; border-bottom: 3px solid var(--color-primary) !important; opacity: 1; }
 
-.drag-pos-top::before {
-  top: -2px;
-  border-top: 8px solid #ffb516 !important;
-  box-shadow: 0 -1px 12px rgba(255, 216, 22, 0.65) !important;
-  opacity: 1;
-}
+.no-drag { -webkit-app-region: no-drag; }
 
-.drag-pos-bottom::after {
-  bottom: -2px;
-  border-bottom: 8px solid #ffbd16 !important;
-  box-shadow: 0 1px 12px rgba(255, 216, 22, 0.65) !important;
-  opacity: 1;
-}
-
-@import './scrollbar';
-@import './theme.less';
-
-body {
-  font-family:
-    -apple-system,
-    Segoe UI,
-    Helvetica,
-    Arial,
-    sans-serif,
-    'Microsoft YaHei',
-    'ST Heiti';
-  font-size: var(--fs-base);
-  line-height: 1.5em;
-  transition: background-color 0.3s ease, color 0.3s ease;
-}
-
-body[theme='dark'] {
-  background-color: #0f172a;
-  color: #fff;
-}
-
-
-/* 虚拟分组列表行：尽量对齐表格的紧凑行距 */
-.virt-list .v-row {
-  margin: 0 !important;
-  line-height: 1.0;
-}
-
-.no-drag {
-  -webkit-app-region: no-drag;
-}
-
-/* Utility to force transparent background on buttons, overriding global .ant-btn styles */
-.btn-transparent-force {
-  background-color: transparent !important;
-  border-color: transparent !important;
-  box-shadow: none !important;
-  color: inherit !important;
-}
-
-.btn-transparent-force:hover,
-.btn-transparent-force:active,
-.btn-transparent-force:focus {
-  background-color: transparent !important;
-  border-color: transparent !important;
-}
-
-/* Fix Space.Compact border-radius when global selectors use !important */
-.ant-space-compact {
-  .ant-space-compact-item,
-  .ant-input,
-  .ant-select-selector,
-  .ant-btn {
-    border-radius: 6px !important;
-  }
-  
-  .ant-space-compact-first-item,
-  .ant-space-compact-item:first-child {
-    border-top-right-radius: 0 !important;
-    border-bottom-right-radius: 0 !important;
-    .ant-input, .ant-select-selector, .ant-btn {
-      border-top-right-radius: 0 !important;
-      border-bottom-right-radius: 0 !important;
-    }
-  }
-  .ant-space-compact-last-item,
-  .ant-space-compact-item:last-child {
-    border-top-left-radius: 0 !important;
-    border-bottom-left-radius: 0 !important;
-    .ant-input, .ant-select-selector, .ant-btn {
-      border-top-left-radius: 0 !important;
-      border-bottom-left-radius: 0 !important;
-    }
-  }
-  .ant-space-compact-middle-item,
-  .ant-space-compact-item:not(:first-child):not(:last-child) {
-    border-radius: 0 !important;
-    .ant-input, .ant-select-selector, .ant-btn {
-      border-radius: 0 !important;
-    }
-  }
-}
-
-/* Style overrides for buttons inside Modals to restore native look and feel */
-.ant-modal-content {
-  .ant-btn:not(.ant-btn-primary):not(.ant-btn-dangerous):not(.add-account-btn) {
-    background-color: #ffffff !important;
-    border-color: #d9d9d9 !important;
-    color: rgba(0, 0, 0, 0.88) !important;
-    box-shadow: 0 2px 0 rgba(0, 0, 0, 0.02) !important;
-
-    &:hover {
-      background-color: #fafafa !important;
-      border-color: #4eb5517a !important;
-      color: #3f6212 !important;
-    }
-  }
-
-  /* Target primary buttons inside modals to match the app's green theme */
-  .ant-btn-primary {
-    background-color: #52c41a !important;
-    border-color: #52c41a !important;
-    color: #ffffff !important;
-    box-shadow: 0 2px 0 rgba(0, 0, 0, 0.043) !important;
-
-    &:hover {
-      background-color: #73d13d !important;
-      border-color: #73d13d !important;
-    }
-  }
-}
-
-/* Scoped styles for nv-preset-links-wrap and nv-quick-group-wrap globally */
+/* Scoped quick-group & preset-links pill container */
 .nv-preset-links-wrap,
 .nv-quick-group-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 0;
-  background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
-  border: 1px solid rgba(148, 163, 184, 0.25);
+  gap: 2px;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
   border-radius: 8px;
   padding: 2px 4px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
-  height: 32px;
+  height: 30px;
   box-sizing: border-box;
 
   .ant-select-selector {
     background: transparent !important;
     border: none !important;
     box-shadow: none !important;
-    height: 26px !important;
+    height: 24px !important;
     padding: 0 8px !important;
     display: flex !important;
     align-items: center !important;
@@ -453,26 +329,31 @@ body[theme='dark'] {
   .ant-select-selection-item {
     display: flex !important;
     align-items: center !important;
-    line-height: 26px !important;
+    line-height: 24px !important;
   }
 
   button {
     border: none !important;
     background: transparent !important;
     border-radius: 6px !important;
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     padding: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    color: #94a3b8;
+    color: var(--text-muted);
     cursor: pointer;
-    transition: all 0.15s;
+    transition: all 0.14s ease;
 
-    &:hover {
-      color: var(--color-primary, #3b82f6);
-      background: rgba(148, 163, 184, 0.12) !important;
+    &:hover:not(:disabled) {
+      color: var(--color-primary);
+      background: var(--color-bg-hover) !important;
+    }
+
+    &:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
     }
 
     &.nv-btn-text {
@@ -480,10 +361,12 @@ body[theme='dark'] {
       padding: 0 8px !important;
       gap: 4px !important;
       font-size: 12px !important;
+      font-weight: 500;
     }
   }
 }
 
+/* Flow Pool group grid */
 .flow-group-grid {
   display: grid;
   padding-top: 1px;
@@ -504,8 +387,8 @@ body[theme='dark'] {
   padding: 7px 12px;
   min-width: 0;
   box-sizing: border-box;
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
+  background: #FFFFFF;
+  border: 1px solid #E5E6EB;
   cursor: pointer;
   user-select: none;
   content-visibility: auto;
@@ -513,19 +396,75 @@ body[theme='dark'] {
   transition: background-color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 
   &:hover {
-    background: #f8fafc;
-    border-color: #cbd5e1;
+    background: #F7F8FA;
+    border-color: #D0D3D9;
     z-index: 2;
   }
 
   &.is-checked {
-    background: #f8fafc;
+    background: #F7F8FA;
   }
 
   &.is-active {
-    background: #eff6ff;
-    border-color: #2563eb;
-    box-shadow: inset 0 0 0 1px #2563eb;
+    background: var(--color-primary-weak, #EFF6FF);
+    border-color: var(--color-primary, #2563EB);
+    box-shadow: inset 0 0 0 1px var(--color-primary, #2563EB);
     z-index: 3;
+  }
+}
+
+/* Settings page clean layout */
+.settings-page {
+  max-width: 900px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.settings-page-title {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-strong);
+  letter-spacing: -0.3px;
+  margin: 0;
+}
+
+.settings-page-sub {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.settings-card {
+  border-radius: 12px !important;
+  overflow: hidden;
+  width: 100%;
+
+  .ant-card-head {
+    min-height: 40px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--color-border-weak);
+  }
+
+  .ant-card-head-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    padding: 10px 0;
+  }
+
+  .ant-card-body {
+    padding: 14px 16px;
   }
 }

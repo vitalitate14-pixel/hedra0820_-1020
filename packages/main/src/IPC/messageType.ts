@@ -60,14 +60,37 @@ export type RenderMessage = {
       | 'google_pwd'
       | 'email'
       | 'gmail'
+      | 'firefox_gmail'
       | 'outlook'
       | 'flow'
       | 'heygen'
+      | 'heygen_email'
       | 'dreamina'
       | 'dreamina_G'
       | 'hailuo_G'
       | 'dola_G'
+      | 'runninghub'
       | 'runninghub_G'
+      | 'grok'
+      | 'grok_G'
+      | 'kling_G'
+      | 'minimax_audio_G'
+      | 'elevenlabs'
+      | 'elevenlabs_G'
+      | 'vidu'
+      | 'vidu_G'
+      | 'pixverse'
+      | 'pixverse_G'
+      | 'byteplus'
+      | 'byteplus_G'
+      | 'runway'
+      | 'runway_G'
+      | 'colossyan'
+      | 'colossyan_G'
+      | 'chatgpt'
+      | 'chatgpt_G'
+      | 'leonardo'
+      | 'leonardo_G'
       | 'muse'
       | 'muse_invite'
       | 'muse_connect'
@@ -184,6 +207,14 @@ export type RenderMessage = {
   // 小工具
   // 写入内容到剪贴板
   writeToClipboard(str: string): Promise<void>;
+
+  // 安全清理所有账号 Chrome 纯临时缓存（不触碰密码/Cookie/登录态/插件）
+  cleanAllAccounts(params?: { clearAll?: boolean }): Promise<{
+    statistics: Record<string, number>;
+    size: number;
+    failedNames: string[];
+    scannedCount: number;
+  }>;
 
   // 设置：窗口自动排列
   getAppSettings(): Promise<{
@@ -437,6 +468,8 @@ export type RenderMessage = {
   flowPoolMarkProblemRows(
     rows: Array<{
       imageName?: string;
+      endImageName?: string;
+      extraImageNames?: string[];
       groupName?: string;
       prompt?: string;
       spokenScript?: string;
@@ -449,6 +482,7 @@ export type RenderMessage = {
       fromStart?: boolean;
       keepOldVideo?: boolean;
       onlyChangedPrompts?: boolean;
+      updateOnly?: boolean;
       preserveSpokenScript?: boolean;
       promptNote?: string;
     },
@@ -606,9 +640,10 @@ export type RenderMessage = {
   flowPoolPause(): Promise<void>;
   flowPoolResume(): Promise<void>;
   flowPoolStop(stopAll?: boolean): Promise<void>;
-  flowPoolSwitchWorkbenchKind(kind: 'video' | 'image'): Promise<FlowPoolState>;
+  flowPoolSwitchWorkbenchKind(kind: 'video' | 'image' | 'gpt_image' | 'dola_video' | 'rh_video'): Promise<FlowPoolState>;
   flowPoolSwitchTaskTab(tabId: string): Promise<FlowPoolState>;
-  flowPoolAddTaskTab(name?: string, kind?: 'video' | 'image'): Promise<FlowPoolState>;
+  flowPoolAddTaskTab(name?: string, kind?: 'video' | 'image' | 'gpt_image' | 'dola_video' | 'rh_video'): Promise<FlowPoolState>;
+  flowPoolPickAudio(payload?: { rowId?: string; currentAudioPath?: string }): Promise<{ canceled: boolean; audioPath?: string; audioName?: string }>;
   flowPoolRenameTaskTab(tabId: string, name: string): Promise<FlowPoolState>;
   flowPoolMoveTaskTab(tabId: string, direction: number): Promise<FlowPoolState>;
   flowPoolDeleteTaskTab(tabId: string): Promise<FlowPoolState>;
@@ -620,8 +655,13 @@ export type RenderMessage = {
   flowPoolAckAlert(): Promise<void>;
   flowPoolClearAccountProject(accountId: number | number[]): Promise<void>;
   flowPoolClearCooldown(accountId: number | number[]): Promise<void>;
+  flowPoolForceUseAccounts(accountId: number | number[]): Promise<{ count: number }>;
   flowPoolMarkAbnormal(accountId: number | number[], mode: 'inc' | 'clear'): Promise<{ count: number }>;
   flowPoolOpenPath(path: string): Promise<void>;
+  flowPoolFirefoxStatus(): Promise<FlowPoolState['firefoxFlowStatus']>;
+  flowPoolFirefoxLaunch(focus?: boolean): Promise<{ ok: boolean; status: FlowPoolState['firefoxFlowStatus'] }>;
+  flowPoolFirefoxClose(): Promise<{ ok: boolean; status: FlowPoolState['firefoxFlowStatus'] }>;
+  flowPoolFirefoxOpenAccount(accountId: number): Promise<{ ok: boolean; email: string; containerName: string; tabId: number }>;
   flowPoolReadClipboard(): Promise<{ html: string; text: string }>;
   flowPoolWriteClipboard(payload: { text: string; html?: string }): Promise<{ ok: boolean }>;
   flowPoolCopyImageToClipboard(imagePath: string): Promise<{ ok: boolean; name: string; path: string }>;
@@ -807,6 +847,16 @@ export type RenderMessage = {
   // Firefox 多容器引擎（与 Chrome 双引擎共存，独立隔离状态）
   firefoxPoolGetState(): Promise<FirefoxPoolState>;
   firefoxPoolCheckLogin(accountId: number): Promise<{ status: 'logged_in' | 'login_required' | 'unknown'; error?: string }>;
+  firefoxPoolCheckGoogleLogin(accountId: number): Promise<{ status: 'logged_in' | 'login_required' | 'unknown'; error?: string }>;
+  firefoxPoolLoginGoogle(payload: {
+    accountId: number;
+    focusWindow?: boolean;
+    closeTabAfterLogin?: boolean;
+    timeoutSec?: number;
+  }): Promise<{ ok: boolean; alreadyLoggedIn?: boolean; aborted?: boolean; error?: string }>;
+  firefoxPoolCancelLoginGoogle(payload?: {
+    accountIds?: number[];
+  }): Promise<{ ok: boolean; cancelled: number }>;
   firefoxPoolUpdateSettings(patch: Partial<FirefoxPoolSettings>): Promise<FirefoxPoolState>;
   firefoxPoolAssignAccounts(payload: {
     accountIds: number[];

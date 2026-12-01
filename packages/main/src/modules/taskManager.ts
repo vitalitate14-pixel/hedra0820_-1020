@@ -18,6 +18,11 @@ import { loginWithHailuo } from './LoginWithHailuo';
 import { loginWithDola } from './LoginWithDola';
 import { loginWithRunningHub } from './LoginWithRunningHub';
 import {
+  isLoginOperationType,
+  loginWithOperation,
+  type LoginOperationRunType,
+} from './loginOperations';
+import {
   loginWithMuse,
   loginWithMuseCollect,
   loginWithMuseConnect,
@@ -36,6 +41,7 @@ import { loginWithEmail } from './LoginWithEmail';
 import { spawnFallbackOpen, isPidAlive, closeChromeProcess } from '@main/helpers/chromeOperator';
 import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
 import { launchFirefoxContainerTask, type FirefoxVirtualBrowserSession } from '@main/firefoxPool/taskRunner';
+import { musePoolManager } from '@main/musePool/manager';
 
 const DELETED_ACCOUNT_NOTE = '账号已注销';
 const QR_VERIFY_MARKER = '需要二维码验证';
@@ -101,6 +107,7 @@ export type TaskRunType =
   | 'google_pwd'
   | 'email'
   | 'gmail'
+  | 'firefox_gmail'
   | 'outlook'
   | 'flow'
   | 'heygen'
@@ -109,6 +116,7 @@ export type TaskRunType =
   | 'hailuo_G'
   | 'dola_G'
   | 'runninghub_G'
+  | LoginOperationRunType
   | 'muse'
   | 'muse_invite'
   | 'muse_connect'
@@ -464,6 +472,9 @@ export class TaskManager {
         loginExecutor = (acc, cb) => loginWithChangeGooglePassword(acc, cb, runOptions);
       } else if (type === 'gmail') {
         loginExecutor = loginWithGmail;
+      } else if (type === 'firefox_gmail') {
+        await musePoolManager.ensureStarted();
+        loginExecutor = (acc, cb) => Promise.resolve(launchFirefoxContainerTask(acc, 'gmail', cb, runOptions));
       } else if (type === 'outlook') {
         loginExecutor = loginWithOutlook;
       } else if (type === 'flow') {
@@ -480,6 +491,8 @@ export class TaskManager {
         loginExecutor = loginWithDola;
       } else if (type === 'runninghub_G') {
         loginExecutor = loginWithRunningHub;
+      } else if (isLoginOperationType(type)) {
+        loginExecutor = (acc, cb) => loginWithOperation(type, acc, cb);
       } else if (type === 'muse') {
         loginExecutor = (acc, cb) => loginWithMuse(acc, cb, runOptions);
       } else if (type === 'muse_invite') {
@@ -547,7 +560,7 @@ export class TaskManager {
             lastVerifiedTimestamp: Date.now(),
             ...(logMessage !== undefined
               ? { logs: logMessage }
-              : type === 'gmail' || type === 'outlook'
+              : type === 'gmail' || type === 'firefox_gmail' || type === 'outlook'
                 ? { logs: '' }
                 : {}),
           });

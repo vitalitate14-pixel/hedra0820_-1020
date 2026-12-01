@@ -1,36 +1,34 @@
 /* ============================================
-   BookmarkManager – Bento Grid Productivity Theme
-   Based on UI UX Pro Max: Bento Grid + Productivity Tool
-   Palette: Teal #0D9488 / #14B8A6 + Orange CTA #F97316
-   Typography: Fira Sans (labels) + Fira Code (URLs/data)
+   BookmarkManager – Clean Modern Office Theme
+   Synced with global Feishu / macOS light tokens
    ============================================ */
 
 /* ─── Design Tokens ─── */
 .bm-layout {
-    --bm-primary: #0D9488;
-    --bm-primary-light: #14B8A6;
-    --bm-primary-pale: rgba(13, 148, 136, 0.08);
-    --bm-primary-glow: rgba(20, 184, 166, 0.15);
-    --bm-accent: #F97316;
-    --bm-accent-light: #FB923C;
-    --bm-bg-page: #F0FDFA;
-    --bm-bg-card: #FFFFFF;
-    --bm-bg-sidebar: #F0FDFA;
-    --bm-text: #134E4A;
-    --bm-text-secondary: #5F7A76;
-    --bm-text-muted: #94A3B8;
-    --bm-border: #D1FAE5;
-    --bm-border-strong: #A7F3D0;
-    --bm-radius-card: 14px;
+    --bm-primary: var(--color-primary, #2563EB);
+    --bm-primary-light: var(--color-primary-hover, #1D4ED8);
+    --bm-primary-pale: var(--color-primary-weak, #EFF6FF);
+    --bm-primary-glow: var(--color-primary-ring, rgba(37, 99, 235, 0.14));
+    --bm-accent: var(--color-primary, #2563EB);
+    --bm-accent-light: var(--color-primary-hover, #1D4ED8);
+    --bm-bg-page: var(--color-bg-layout, #F5F6F8);
+    --bm-bg-card: var(--color-bg-container, #FFFFFF);
+    --bm-bg-sidebar: var(--color-bg-sidebar, #F8F9FB);
+    --bm-text: var(--text-strong, #1F2329);
+    --bm-text-secondary: var(--text-secondary, #4E5969);
+    --bm-text-muted: var(--text-subtle, #8F959E);
+    --bm-border: var(--color-border, #E5E6EB);
+    --bm-border-strong: var(--color-border-strong, #D0D3D9);
+    --bm-radius-card: 12px;
     --bm-radius-sm: 8px;
     --bm-radius-xs: 6px;
     --bm-grid-gap: 12px;
     --bm-card-w: 272px;
     --bm-card-h: 130px;
-    --bm-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.035), 0 1px 1px rgba(0, 0, 0, 0.02);
-    --bm-shadow-hover: 0 3px 10px rgba(13, 148, 136, 0.08), 0 1px 3px rgba(0, 0, 0, 0.03);
-    --bm-font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-    --bm-font-mono: 'SF Mono', Menlo, Consolas, monospace;
+    --bm-shadow-card: 0 1px 2px rgba(31, 35, 41, 0.04);
+    --bm-shadow-hover: 0 4px 12px -2px rgba(31, 35, 41, 0.08);
+    --bm-font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif);
+    --bm-font-mono: var(--font-mono, 'SF Mono', Menlo, Consolas, monospace);
 }
 
 /* ─── Layout ─── */
@@ -73,11 +71,11 @@
     }
 
     &::-webkit-scrollbar-thumb {
-        background: rgba(13, 148, 136, 0.25);
+        background: rgba(37, 99, 235, 0.25);
         border-radius: 3px;
 
         &:hover {
-            background: rgba(13, 148, 136, 0.45);
+            background: rgba(37, 99, 235, 0.45);
         }
     }
 }
@@ -120,8 +118,8 @@
     }
 
     &--active {
-        background: linear-gradient(135deg, rgba(13, 148, 136, 0.12), rgba(20, 184, 166, 0.08)) !important;
-        box-shadow: inset 0 0 0 1px rgba(13, 148, 136, 0.2);
+        background: linear-gradient(135deg, rgba(37, 99, 235, 0.12), rgba(59, 130, 246, 0.08)) !important;
+        box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.2);
         color: var(--bm-primary);
     }
 
@@ -180,8 +178,8 @@
     transition: background-color 0.15s, border-color 0.15s, color 0.15s !important;
 
     &--active {
-        background: rgba(13, 148, 136, 0.2) !important;
-        border-color: rgba(13, 148, 136, 0.4) !important;
+        background: rgba(37, 99, 235, 0.2) !important;
+        border-color: rgba(37, 99, 235, 0.4) !important;
         color: var(--bm-primary) !important;
     }
 }
@@ -214,8 +212,8 @@
     }
 
     &--active {
-        background: rgba(13, 148, 136, 0.12) !important;
-        box-shadow: inset 0 0 0 1px rgba(13, 148, 136, 0.2);
+        background: rgba(37, 99, 235, 0.12) !important;
+        box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.2);
     }
 }
 
@@ -307,7 +305,7 @@
     flex-wrap: wrap;
 
     &+& {
-        border-top: 1px solid rgba(13, 148, 136, 0.06);
+        border-top: 1px solid rgba(37, 99, 235, 0.06);
     }
 }
 
@@ -348,7 +346,7 @@
     padding: 6px 16px;
     flex-wrap: wrap;
     background: var(--bm-primary-pale);
-    border-bottom: 1px solid rgba(13, 148, 136, 0.12);
+    border-bottom: 1px solid rgba(37, 99, 235, 0.12);
     flex-shrink: 0;
 }
 
@@ -391,27 +389,27 @@
     min-height: 0;
     align-content: start;
     scrollbar-width: auto;
-    scrollbar-color: rgba(13, 148, 136, 0.45) rgba(13, 148, 136, 0.08);
+    scrollbar-color: rgba(37, 99, 235, 0.45) rgba(37, 99, 235, 0.08);
 
     &::-webkit-scrollbar {
         width: 10px;
     }
 
     &::-webkit-scrollbar-track {
-        background: rgba(13, 148, 136, 0.06);
+        background: rgba(37, 99, 235, 0.06);
         border-radius: 5px;
         margin: 4px;
     }
 
     &::-webkit-scrollbar-thumb {
-        background: rgba(13, 148, 136, 0.35);
+        background: rgba(37, 99, 235, 0.35);
         border-radius: 5px;
         border: 2px solid transparent;
         background-clip: padding-box;
         min-height: 40px;
 
         &:hover {
-            background: rgba(13, 148, 136, 0.55);
+            background: rgba(37, 99, 235, 0.55);
             background-clip: padding-box;
         }
 
@@ -457,8 +455,8 @@
 
     &--selected {
         border-color: var(--bm-primary) !important;
-        background: rgba(13, 148, 136, 0.04) !important;
-        box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.15);
+        background: rgba(37, 99, 235, 0.04) !important;
+        box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
     }
 
     &--dead {
@@ -685,27 +683,27 @@
     flex: 1;
     min-height: 0;
     scrollbar-width: auto;
-    scrollbar-color: rgba(13, 148, 136, 0.45) rgba(13, 148, 136, 0.08);
+    scrollbar-color: rgba(37, 99, 235, 0.45) rgba(37, 99, 235, 0.08);
 
     &::-webkit-scrollbar {
         width: 10px;
     }
 
     &::-webkit-scrollbar-track {
-        background: rgba(13, 148, 136, 0.06);
+        background: rgba(37, 99, 235, 0.06);
         border-radius: 5px;
         margin: 4px;
     }
 
     &::-webkit-scrollbar-thumb {
-        background: rgba(13, 148, 136, 0.35);
+        background: rgba(37, 99, 235, 0.35);
         border-radius: 5px;
         border: 2px solid transparent;
         background-clip: padding-box;
         min-height: 40px;
 
         &:hover {
-            background: rgba(13, 148, 136, 0.55);
+            background: rgba(37, 99, 235, 0.55);
             background-clip: padding-box;
         }
 
@@ -729,13 +727,13 @@
     box-shadow: var(--bm-shadow-card);
 
     &:hover {
-        background: rgba(13, 148, 136, 0.03);
+        background: rgba(37, 99, 235, 0.03);
         border-color: var(--bm-border-strong);
         box-shadow: var(--bm-shadow-hover);
     }
 
     &--selected {
-        background: rgba(13, 148, 136, 0.06) !important;
+        background: rgba(37, 99, 235, 0.06) !important;
         border-color: var(--bm-primary) !important;
     }
 
@@ -989,7 +987,7 @@
     }
 
     &::-webkit-scrollbar-thumb {
-        background: rgba(13, 148, 136, 0.2);
+        background: rgba(37, 99, 235, 0.2);
         border-radius: 2px;
     }
 }
@@ -1009,7 +1007,7 @@
     }
 
     &--active {
-        background: rgba(13, 148, 136, 0.15) !important;
+        background: rgba(37, 99, 235, 0.15) !important;
     }
 }
 
@@ -1029,7 +1027,7 @@
     }
 
     &::-webkit-scrollbar-thumb {
-        background: rgba(13, 148, 136, 0.2);
+        background: rgba(37, 99, 235, 0.2);
         border-radius: 3px;
     }
 }
@@ -1051,7 +1049,7 @@
     }
 
     &--selected {
-        background: rgba(13, 148, 136, 0.2);
+        background: rgba(37, 99, 235, 0.2);
         outline: 2px solid var(--bm-primary);
     }
 }

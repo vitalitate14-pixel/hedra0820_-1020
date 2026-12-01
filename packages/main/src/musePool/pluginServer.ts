@@ -369,8 +369,18 @@ export class MusePluginServer extends EventEmitter {
       return;
     }
 
-    if (type === 'ff_request_totp' || type === 'ff_resolve_container_account') {
+    if (
+      type === 'ff_request_totp' ||
+      type === 'ff_resolve_container_account' ||
+      type === 'flow_rpc_start' ||
+      type === 'flow_rpc_done' ||
+      type === 'flow_rpc_error' ||
+      type === 'flow_download_done'
+    ) {
       client.clientRole = 'firefox_controller';
+      if (msg?.ffInstanceId) {
+        client.ffInstanceId = String(msg.ffInstanceId);
+      }
       client.lastActiveAt = Date.now();
       this.emit(type, client, msg);
       return;

@@ -1756,7 +1756,7 @@ export default function BookmarkManager() {
 
                         return (
                             <div style={{ maxHeight: 380, overflowY: 'auto' }}>
-                                <div style={{ marginBottom: 8, fontSize: 12, color: 'rgba(255,255,255,0.5)', display: 'flex', justifyContent: 'space-between' }}>
+                                <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-muted, #646A73)', display: 'flex', justifyContent: 'space-between' }}>
                                     <span>
                                         检测到 {activeSources.length} 个书签来源，共{' '}
                                         {activeSources.reduce((s: number, x: any) => s + x.bookmarkCount, 0)} 个书签
@@ -1787,8 +1787,8 @@ export default function BookmarkManager() {
                                             style={{
                                                 display: 'flex', alignItems: 'center', gap: 10,
                                                 padding: '8px 12px', borderRadius: 8, marginBottom: 4,
-                                                background: checked ? 'rgba(99,102,241,0.1)' : 'rgba(255,255,255,0.03)',
-                                                border: `1px solid ${checked ? 'rgba(99,102,241,0.3)' : 'transparent'}`,
+                                                background: checked ? 'var(--color-primary-weak, #EFF6FF)' : 'var(--color-bg-subtle, #F2F4F7)',
+                                                border: `1px solid ${checked ? 'var(--color-primary-border, #BFDBFE)' : 'var(--color-border-weak, #EFF0F3)'}`,
                                                 cursor: 'pointer',
                                                 transition: 'all 0.15s',
                                             }}
@@ -1805,7 +1805,7 @@ export default function BookmarkManager() {
                                                 <img
                                                     src={src.accountAvatar}
                                                     alt=""
-                                                    style={{ width: 24, height: 24, borderRadius: '50%', flexShrink: 0, background: 'rgba(255,255,255,0.06)' }}
+                                                    style={{ width: 24, height: 24, borderRadius: '50%', flexShrink: 0, background: 'var(--color-bg-subtle, #F2F4F7)' }}
                                                     onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
                                                 />
                                             ) : (
@@ -1814,26 +1814,26 @@ export default function BookmarkManager() {
                                                 </span>
                                             )}
                                             <div style={{ flex: 1, minWidth: 0 }}>
-                                                <div style={{ fontWeight: 500, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                <div style={{ fontWeight: 500, fontSize: 13, color: 'var(--text-strong, #1F2329)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                                     {tabKey === 'account' ? (src.accountEmail || src.profileName || src.profile) : src.browser}
                                                     {tabKey === 'system' && src.profileName && (
-                                                        <span style={{ fontWeight: 400, opacity: 0.6, marginLeft: 6 }}>
+                                                        <span style={{ fontWeight: 400, opacity: 0.65, marginLeft: 6 }}>
                                                             ({src.profileName})
                                                         </span>
                                                     )}
                                                     {tabKey === 'system' && src.profile && !src.profileName && (
-                                                        <span style={{ fontWeight: 400, opacity: 0.4, marginLeft: 6 }}>
+                                                        <span style={{ fontWeight: 400, opacity: 0.55, marginLeft: 6 }}>
                                                             {src.profile}
                                                         </span>
                                                     )}
                                                     {tabKey === 'account' && src.profileName && src.profileName !== src.accountEmail && (
-                                                        <span style={{ fontWeight: 400, opacity: 0.55, marginLeft: 6 }}>
+                                                        <span style={{ fontWeight: 400, opacity: 0.65, marginLeft: 6 }}>
                                                             ({src.profileName})
                                                         </span>
                                                     )}
                                                 </div>
                                                 {src.accountEmail && (
-                                                    <div style={{ fontSize: 11, opacity: 0.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                    <div style={{ fontSize: 11, color: 'var(--text-muted, #646A73)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                                         {src.accountEmail}
                                                     </div>
                                                 )}
@@ -1842,7 +1842,7 @@ export default function BookmarkManager() {
                                                 count={src.bookmarkCount}
                                                 overflowCount={99999}
                                                 style={{
-                                                    backgroundColor: checked ? '#6366f1' : 'rgba(255,255,255,0.15)',
+                                                    backgroundColor: checked ? '#2563EB' : '#94A3B8',
                                                     fontSize: 11,
                                                 }}
                                             />
@@ -1868,7 +1868,7 @@ export default function BookmarkManager() {
             >
                 {/* Toolbar: source filter + quick actions */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.5)' }}>筛选来源：</span>
+                    <span style={{ fontSize: 12, color: 'var(--text-muted, #646A73)' }}>筛选来源：</span>
                     <Select
                         value={dupSourceFilter}
                         onChange={setDupSourceFilter}
@@ -1928,16 +1928,17 @@ export default function BookmarkManager() {
                                 key={url}
                                 style={{
                                     marginBottom: 12,
-                                    border: '1px solid rgba(255,255,255,0.08)',
+                                    border: '1px solid var(--color-border, #E5E6EB)',
                                     borderRadius: 8,
                                     overflow: 'hidden',
+                                    background: '#FFFFFF',
                                 }}
                             >
                                 {/* Group header */}
                                 <div style={{
                                     padding: '8px 12px',
-                                    background: 'rgba(255,255,255,0.03)',
-                                    borderBottom: '1px solid rgba(255,255,255,0.06)',
+                                    background: 'var(--color-bg-sidebar, #F8F9FB)',
+                                    borderBottom: '1px solid var(--color-border-weak, #EFF0F3)',
                                     display: 'flex',
                                     alignItems: 'center',
                                     gap: 8,
@@ -1955,11 +1956,11 @@ export default function BookmarkManager() {
                                         overflow: 'hidden',
                                         textOverflow: 'ellipsis',
                                         whiteSpace: 'nowrap',
-                                        color: 'rgba(255,255,255,0.7)',
+                                        color: 'var(--text-strong, #1F2329)',
                                     }} title={url}>
                                         {nodes[0]?.name || url}
                                     </span>
-                                    <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.35)', flexShrink: 0 }}>
+                                    <span style={{ fontSize: 11, color: 'var(--text-subtle, #8F959E)', flexShrink: 0 }}>
                                         {nodes.length} 个重复
                                     </span>
                                 </div>
@@ -1983,8 +1984,8 @@ export default function BookmarkManager() {
                                                 gap: 8,
                                                 padding: '6px 12px',
                                                 cursor: 'pointer',
-                                                background: isMarkedForDelete ? 'rgba(239,68,68,0.06)' : 'transparent',
-                                                borderBottom: '1px solid rgba(255,255,255,0.03)',
+                                                background: isMarkedForDelete ? '#FEF2F2' : 'transparent',
+                                                borderBottom: '1px solid var(--color-border-weak, #EFF0F3)',
                                                 transition: 'background 0.15s',
                                             }}
                                         >
@@ -2011,8 +2012,8 @@ export default function BookmarkManager() {
                                                     textOverflow: 'ellipsis',
                                                     whiteSpace: 'nowrap',
                                                     textDecoration: isMarkedForDelete ? 'line-through' : 'none',
-                                                    opacity: isMarkedForDelete ? 0.5 : 1,
-                                                    color: 'rgba(255,255,255,0.8)',
+                                                    opacity: isMarkedForDelete ? 0.55 : 1,
+                                                    color: 'var(--text-strong, #1F2329)',
                                                 }}>
                                                     {n.name}
                                                 </div>
@@ -2020,7 +2021,7 @@ export default function BookmarkManager() {
                                             {src && (
                                                 <span style={{
                                                     fontSize: 11,
-                                                    color: 'rgba(255,255,255,0.4)',
+                                                    color: 'var(--text-muted, #646A73)',
                                                     flexShrink: 0,
                                                     maxWidth: 140,
                                                     overflow: 'hidden',
@@ -2030,7 +2031,7 @@ export default function BookmarkManager() {
                                                     {src}
                                                 </span>
                                             )}
-                                            <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.3)', flexShrink: 0, width: 80, textAlign: 'right' }}>
+                                            <span style={{ fontSize: 11, color: 'var(--text-subtle, #8F959E)', flexShrink: 0, width: 80, textAlign: 'right' }}>
                                                 {n.dateAdded ? dayjs(n.dateAdded).format('MM-DD HH:mm') : ''}
                                             </span>
                                             {isMarkedForDelete && (

@@ -2,7 +2,64 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { FlowAccountRecord, FlowPoolSettings, FlowRow, FlowTaskTab } from './types';
+import type {
+  FlowAccountBatchPreset,
+  FlowAccountPoolConfig,
+  FlowAccountRecord,
+  FlowPoolSettings,
+  FlowRow,
+  FlowTaskTab,
+  FlowWorkbenchKind,
+} from './types';
+
+export const ALL_WORKBENCH_KINDS: FlowWorkbenchKind[] = [
+  'video',
+  'image',
+  'gpt_image',
+  'dola_video',
+  'rh_video',
+];
+
+export function cloneAccountPoolConfig(src?: Partial<FlowAccountPoolConfig> | null): FlowAccountPoolConfig {
+  const rawBatches: FlowAccountBatchPreset[] =
+    Array.isArray(src?.accountBatches) && src!.accountBatches!.length > 0
+      ? src!.accountBatches!.map((b, idx) => ({
+          id: String(b?.id || `batch_${idx + 1}`),
+          name: String(b?.name || `第${idx + 1}批账号`),
+          groups: Array.isArray(b?.groups) ? b.groups.map(String) : [],
+          accountIds: Array.isArray(b?.accountIds)
+            ? b.accountIds.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+            : [],
+        }))
+      : [
+          {
+            id: 'batch_1',
+            name: '第一批账号',
+            groups: Array.isArray(src?.enabledGroups) ? src!.enabledGroups!.map(String) : [],
+            accountIds: Array.isArray(src?.accountIds)
+              ? src!.accountIds!.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+              : [],
+          },
+          { id: 'batch_2', name: '第二批账号', groups: [], accountIds: [] },
+        ];
+  const activeBatchId =
+    src?.activeBatchId && rawBatches.some((b) => b.id === src.activeBatchId)
+      ? String(src.activeBatchId)
+      : rawBatches[0].id;
+  const activeBatch = rawBatches.find((b) => b.id === activeBatchId) || rawBatches[0];
+  return {
+    enabledGroups: Array.isArray(src?.enabledGroups)
+      ? src!.enabledGroups!.map(String)
+      : [...(activeBatch.groups || [])],
+    excludedGroups: Array.isArray(src?.excludedGroups) ? src!.excludedGroups!.map(String) : [],
+    accountBatches: rawBatches,
+    activeBatchId,
+    accountIds: Array.isArray(src?.accountIds)
+      ? src!.accountIds!.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      : [...(activeBatch.accountIds || [])],
+    lastLaunchedAccountId: Number(src?.lastLaunchedAccountId) || 0,
+  };
+}
 
 /**
  * Flow 批量的持久化存储（userData/flow-pool/state.json）。
@@ -38,6 +95,7 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   stuckMinutes: 15,
   alertThreshold: 5,
   exhaustedCooldownHours: 24,
+  forceUseAccounts: false,
   newProjectEvery: 0,
   autoFlipOnReject: false,
   autoCreateFirstProject: false,
@@ -50,6 +108,7 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
     { id: 'batch_2', name: '第二批账号', groups: [], accountIds: [] },
   ],
   activeBatchId: 'batch_1',
+  dedupeAccountBatches: false,
   startOrderMode: 'continue',
   generateRounds: 1,
   multiRoundMode: 'by_round',
@@ -64,6 +123,35 @@ export const DEFAULT_FLOW_POOL_SETTINGS: FlowPoolSettings = {
   imagePerAccountConcurrency: 2,
   imageSubmitDelaySec: 20,
   imageMaxPerAccount: 0,
+  imageRoundBatchSize: 100,
+  imageMaxConcurrent: 4,
+  imageBatchSize: 4,
+  imageBrowserEngine: 'chrome',
+  imageUploadCompressMode: 'original',
+  gptPerChat: 15,
+  gptActionPauseSec: 2,
+  gptPreSendDelaySec: 5,
+  gptTaskIntervalSec: 5,
+  gptMaxMessageChars: 8500,
+  gptNudgeTextOnly: true,
+  gptUseLibraryFirst: true,
+  gptCollageMode: 'smart',
+  gptWebSearch: false,
+  gptSearchHint: '',
+  gptAspectRatio: 'auto',
+  gptMaxPerAccount: 0,
+  dolaModel: 'Seedance 2.0 Fast',
+  dolaDuration: 5,
+  dolaAspectRatio: '9:16',
+  dolaMaxPerAccount: 0,
+  dolaSubmitDelaySec: 3,
+  rhModule: 'multi',
+  rhDuration: 10,
+  rhResolutionMp: 1.5,
+  rhAspectRatio: '9:16',
+  rhPlus: false,
+  rhMaxPerAccount: 0,
+  rhDefaultAudioPath: '',
   accountIds: [],
 };
 
@@ -131,7 +219,9 @@ export function loadFlowPoolState(): FlowPoolPersisted {
     settings.autoCloseInvalidAccount = settings.autoCloseInvalidAccount !== false;
     settings.generateRounds = Math.max(1, Math.min(10, Math.floor(Number(settings.generateRounds) || 1)));
     settings.multiRoundMode = settings.multiRoundMode === 'by_clip' ? 'by_clip' : 'by_round';
-    settings.workbenchKind = settings.workbenchKind === 'image' ? 'image' : 'video';
+    const normKind = (k: any): FlowPoolSettings['workbenchKind'] =>
+      k === 'image' || k === 'gpt_image' || k === 'dola_video' || k === 'rh_video' ? k : 'video';
+    settings.workbenchKind = normKind(settings.workbenchKind);
     settings.imageModel =
       settings.imageModel === 'nano_banana_pro' || settings.imageModel === 'nano_banana_2_lite'
         ? settings.imageModel
@@ -157,6 +247,63 @@ export function loadFlowPoolState(): FlowPoolPersisted {
     settings.imagePerAccountConcurrency = Math.max(1, Math.min(6, Math.floor(Number(settings.imagePerAccountConcurrency) || 2)));
     settings.imageSubmitDelaySec = Math.max(0, Math.min(120, Math.floor(Number(settings.imageSubmitDelaySec ?? 20) || 0)));
     settings.imageMaxPerAccount = Math.max(0, Math.min(500, Math.floor(Number(settings.imageMaxPerAccount ?? 0) || 0)));
+    settings.imageBrowserEngine = settings.imageBrowserEngine === 'firefox' ? 'firefox' : 'chrome';
+    settings.imageUploadCompressMode =
+      settings.imageUploadCompressMode === 'auto_on_slow' || settings.imageUploadCompressMode === 'always_jpg'
+        ? settings.imageUploadCompressMode
+        : 'original';
+
+    // GPT 生图设置规范化
+    settings.gptPerChat = Math.max(1, Math.min(50, Math.floor(Number(settings.gptPerChat ?? 15) || 15)));
+    settings.gptActionPauseSec = Math.max(0, Math.min(10, Number(settings.gptActionPauseSec ?? 2) || 0));
+    settings.gptPreSendDelaySec = Math.max(0, Math.min(60, Math.floor(Number(settings.gptPreSendDelaySec ?? 5) || 0)));
+    settings.gptTaskIntervalSec = Math.max(0, Math.min(120, Math.floor(Number(settings.gptTaskIntervalSec ?? 5) || 0)));
+    settings.gptMaxMessageChars = Math.max(0, Math.min(20000, Math.floor(Number(settings.gptMaxMessageChars ?? 8500) || 0)));
+    settings.gptNudgeTextOnly = settings.gptNudgeTextOnly !== false;
+    settings.gptUseLibraryFirst = settings.gptUseLibraryFirst !== false;
+    settings.gptCollageMode = settings.gptCollageMode === 'on' || settings.gptCollageMode === 'off' ? settings.gptCollageMode : 'smart';
+    settings.gptWebSearch = Boolean(settings.gptWebSearch ?? false);
+    settings.gptSearchHint = typeof settings.gptSearchHint === 'string' ? settings.gptSearchHint : '';
+    settings.gptAspectRatio =
+      settings.gptAspectRatio === '2:3' ||
+      settings.gptAspectRatio === '1:1' ||
+      settings.gptAspectRatio === '3:2' ||
+      settings.gptAspectRatio === '9:16' ||
+      settings.gptAspectRatio === '16:9'
+        ? settings.gptAspectRatio
+        : 'auto';
+    settings.gptMaxPerAccount = Math.max(0, Math.min(500, Math.floor(Number(settings.gptMaxPerAccount ?? 0) || 0)));
+
+    // Dola 生视频设置规范化
+    settings.dolaModel = settings.dolaModel === 'Seedance 2.5' ? 'Seedance 2.5' : 'Seedance 2.0 Fast';
+    const dolaMaxDur = settings.dolaModel === 'Seedance 2.5' ? 30 : 10;
+    settings.dolaDuration = Math.max(4, Math.min(dolaMaxDur, Math.floor(Number(settings.dolaDuration ?? 5) || 5)));
+    settings.dolaAspectRatio =
+      settings.dolaAspectRatio === '16:9' ||
+      settings.dolaAspectRatio === '1:1' ||
+      settings.dolaAspectRatio === '4:3' ||
+      settings.dolaAspectRatio === '3:4' ||
+      settings.dolaAspectRatio === '21:9' ||
+      settings.dolaAspectRatio === 'auto'
+        ? settings.dolaAspectRatio
+        : '9:16';
+    settings.dolaMaxPerAccount = Math.max(0, Math.min(200, Math.floor(Number(settings.dolaMaxPerAccount ?? 0) || 0)));
+    settings.dolaSubmitDelaySec = Math.max(0, Math.min(60, Math.floor(Number(settings.dolaSubmitDelaySec ?? 3) || 0)));
+
+    // RunningHub 生视频设置规范化
+    settings.rhModule = settings.rhModule === 'mv' || settings.rhModule === 'inf' ? settings.rhModule : 'multi';
+    settings.rhDuration = Math.max(1, Math.min(30, Math.floor(Number(settings.rhDuration ?? 10) || 10)));
+    settings.rhResolutionMp = Math.max(0.6, Math.min(2.0, Number(Number(settings.rhResolutionMp ?? 1.5).toFixed(1)) || 1.5));
+    settings.rhAspectRatio =
+      settings.rhAspectRatio === '16:9' ||
+      settings.rhAspectRatio === '1:1' ||
+      settings.rhAspectRatio === '3:4' ||
+      settings.rhAspectRatio === '4:3'
+        ? settings.rhAspectRatio
+        : '9:16';
+    settings.rhPlus = Boolean(settings.rhPlus ?? false);
+    settings.rhMaxPerAccount = Math.max(0, Math.min(200, Math.floor(Number(settings.rhMaxPerAccount ?? 0) || 0)));
+    settings.rhDefaultAudioPath = typeof settings.rhDefaultAudioPath === 'string' ? settings.rhDefaultAudioPath : '';
     // 自动迁移老的 enabledGroups 到「第一批账号」，并默认准备好「第二批账号」
     if (!Array.isArray(raw?.settings?.accountBatches) || raw.settings.accountBatches.length === 0) {
       const initGroups = Array.isArray(settings.enabledGroups) ? [...settings.enabledGroups] : [];
@@ -169,12 +316,40 @@ export function loadFlowPoolState(): FlowPoolPersisted {
     } else if (!settings.activeBatchId || !settings.accountBatches?.some((b) => b.id === settings.activeBatchId)) {
       settings.activeBatchId = settings.accountBatches![0].id;
     }
+
+    // 按工具模式（video / image / gpt_image / dola_video / rh_video）独立持久化账号池，老配置无损迁移
+    const legacyBasePool = cloneAccountPoolConfig({
+      enabledGroups: settings.enabledGroups,
+      excludedGroups: settings.excludedGroups,
+      accountBatches: settings.accountBatches,
+      activeBatchId: settings.activeBatchId,
+      accountIds: settings.accountIds,
+      lastLaunchedAccountId: settings.lastLaunchedAccountId,
+    });
+    const rawPoolsByKind =
+      raw?.settings?.accountPoolsByKind && typeof raw.settings.accountPoolsByKind === 'object'
+        ? raw.settings.accountPoolsByKind
+        : {};
+    const poolsByKind: Partial<Record<FlowWorkbenchKind, FlowAccountPoolConfig>> = {};
+    for (const k of ALL_WORKBENCH_KINDS) {
+      poolsByKind[k] = rawPoolsByKind[k]
+        ? cloneAccountPoolConfig(rawPoolsByKind[k])
+        : cloneAccountPoolConfig(legacyBasePool);
+    }
+    settings.accountPoolsByKind = poolsByKind;
+    const activePool = poolsByKind[settings.workbenchKind || 'video'] || legacyBasePool;
+    settings.enabledGroups = [...activePool.enabledGroups];
+    settings.excludedGroups = [...activePool.excludedGroups];
+    settings.accountBatches = cloneAccountPoolConfig(activePool).accountBatches;
+    settings.activeBatchId = activePool.activeBatchId;
+    settings.accountIds = [...activePool.accountIds];
+    settings.lastLaunchedAccountId = activePool.lastLaunchedAccountId || 0;
     const initialRows: FlowRow[] = Array.isArray(raw?.rows) ? raw.rows : [];
     let taskTabs: FlowTaskTab[] = Array.isArray(raw?.taskTabs) && raw.taskTabs.length > 0
       ? raw.taskTabs.map((t: any, idx: number) => ({
           id: String(t?.id || `task_tab_${idx + 1}`),
           name: String(t?.name || `任务 ${idx + 1}`),
-          kind: t?.kind === 'image' ? 'image' : 'video',
+          kind: normKind(t?.kind),
           rows: Array.isArray(t?.rows) ? t.rows : [],
           materialDir: typeof t?.materialDir === 'string' ? t.materialDir : settings.materialDir,
           currentBatchSubdir: typeof t?.currentBatchSubdir === 'string' ? t.currentBatchSubdir : '',

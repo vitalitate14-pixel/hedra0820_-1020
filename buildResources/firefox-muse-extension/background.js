@@ -206,11 +206,18 @@
     const containerInfos = await Promise.all(
       containers.map(async (c) => {
         let hasMuseSession = false;
+        let hasGoogleSession = false;
         try {
           const cks = await browser.cookies.getAll({ storeId: c.cookieStoreId, name: 'hatch_sess' });
           hasMuseSession =
             Array.isArray(cks) &&
             cks.some((ck) => ck && ck.value && /muse\.ai/i.test(String(ck.domain || '')));
+        } catch (_) {}
+        try {
+          const gCks = await browser.cookies.getAll({ storeId: c.cookieStoreId, name: 'SAPISID' });
+          hasGoogleSession =
+            Array.isArray(gCks) &&
+            gCks.some((ck) => ck && ck.value && /(^|\.)google\.com$/i.test(String(ck.domain || '')));
         } catch (_) {}
         return {
           cookieStoreId: c.cookieStoreId,
@@ -218,11 +225,14 @@
           color: c.color,
           icon: c.icon,
           hasMuseSession,
+          hasGoogleSession,
         };
       }),
     );
     return {
       ffInstanceId,
+      extVersion: (browser.runtime.getManifest && browser.runtime.getManifest().version) || '1.5.3',
+      capabilities: { flow: true, flowHook: true, flowHookVersion: 4 },
       containers: containerInfos,
       tabs: tabs.map((t) => {
         const c = containerByStoreId.get(t.cookieStoreId);
@@ -380,7 +390,7 @@
       const chosen = matching || (reuseOnlySameHost ? null : existingTabs[0]);
       if (chosen) {
         await setTabAutoDiscardable(chosen.id, false);
-        if (!matching || isErrorTab(chosen)) {
+        if (!matching || isErrorTab(chosen) || params?.forceNavigate) {
           await browser.tabs.update(chosen.id, { url: targetUrl, active, autoDiscardable: false });
         } else if (active) {
           await browser.tabs.update(chosen.id, { active: true, autoDiscardable: false });
@@ -401,26 +411,35 @@
           windowId: chosen.windowId,
           cookieStoreId: storeId,
           containerName,
+          url: (!matching || isErrorTab(chosen) || params?.forceNavigate) ? targetUrl : (chosen.url || targetUrl),
         };
       }
     }
+
+    const preTabsInWin = await browser.tabs.query({ windowId: win.id }).catch(() => []);
+    const preBlanks = preTabsInWin.filter(
+      (t) =>
+        t.cookieStoreId === 'firefox-default' &&
+        (t.url === 'about:blank' || t.url === 'about:newtab' || t.url === 'about:home'),
+    );
+    const shouldActivateNew = active || (preBlanks.length > 0 && preTabsInWin.length === preBlanks.length);
 
     const tab = await browser.tabs.create({
       windowId: win.id,
       url: targetUrl,
       cookieStoreId: storeId,
-      active,
+      active: shouldActivateNew,
     });
     await setTabAutoDiscardable(tab.id, false);
 
-    // 关闭默认新建窗口自带的空白 about:blank 标签页（保留新容器标签即可）
+    // 关闭默认新建窗口自带的空白 about:blank / about:newtab / about:home 标签页（保留新容器标签即可）
     try {
       const allInWin = await browser.tabs.query({ windowId: win.id });
       const blanks = allInWin.filter(
         (t) =>
           t.id !== tab.id &&
           t.cookieStoreId === 'firefox-default' &&
-          (t.url === 'about:blank' || t.url === 'about:newtab'),
+          (t.url === 'about:blank' || t.url === 'about:newtab' || t.url === 'about:home'),
       );
       if (blanks.length > 0 && allInWin.length > blanks.length) {
         await browser.tabs.remove(blanks.map((b) => b.id)).catch(() => {});
@@ -438,6 +457,7 @@
       windowId: tab.windowId,
       cookieStoreId: storeId,
       containerName,
+      url: tab.url || targetUrl,
     };
   }
 
@@ -566,6 +586,7 @@
             hasTotp: Boolean(params?.hasTotp),
             containerName: openRes.containerName || String(params?.containerName || ''),
             autoRedirectMuse: params?.autoRedirectMuse !== false,
+            targetRedirectUrl: String(params?.targetRedirectUrl || ''),
             expiresAt: Date.now() + 15 * 60 * 1000,
           });
         }
@@ -606,6 +627,41 @@
         await browser.tabs.remove(tabId).catch(() => {});
         scheduleStatePush(250);
         if (reqId) sendWs({ request_id: reqId, ok: true, closedCount: 1 });
+        return;
+      }
+
+      if (action === 'ff_get_cookies') {
+        const storeId = String(params?.cookieStoreId || 'firefox-default');
+        const urls = Array.isArray(params?.urls) ? params.urls : ['https://flow.google.com/', 'https://lh3.googleusercontent.com/'];
+        const seen = new Set();
+        const cookies = [];
+        for (const u of urls) {
+          const list = await browser.cookies.getAll({ storeId, url: u }).catch(() => []);
+          for (const c of list || []) {
+            if (!c?.name || seen.has(c.name)) continue;
+            seen.add(c.name);
+            cookies.push({ name: c.name, value: c.value, domain: c.domain });
+          }
+        }
+        if (reqId) sendWs({ request_id: reqId, ok: true, cookies });
+        return;
+      }
+
+      if (action === 'ff_exec_in_tab') {
+        const tabId = Number(params?.tabId);
+        const code = String(params?.code || '');
+        if (!Number.isFinite(tabId) || tabId <= 0 || !code) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '缺少 tabId 或脚本' });
+          return;
+        }
+        await setTabAutoDiscardable(tabId, false);
+        const tabInfo = await browser.tabs.get(tabId).catch(() => null);
+        if (!tabInfo) {
+          if (reqId) sendWs({ request_id: reqId, ok: false, error: '标签页已关闭' });
+          return;
+        }
+        const results = await browser.tabs.executeScript(tabId, { code, runAt: 'document_idle' });
+        if (reqId) sendWs({ request_id: reqId, ok: true, result: results ? results[0] : null });
         return;
       }
 
@@ -1048,6 +1104,7 @@
         hasTotp: entry.hasTotp,
         containerName: entry.containerName,
         autoRedirectMuse: entry.autoRedirectMuse,
+        targetRedirectUrl: entry.targetRedirectUrl || '',
       });
     }
 
@@ -1062,6 +1119,197 @@
 
     return undefined;
   });
+
+  // ── Flow 生图零页面注入通道：webRequest.filterResponseData（截获 ogiZ0b / as29s / SPrCad）+ downloads 落盘追踪 ──
+  const flowRpcMetaByReqId = new Map();
+  function decodeFlowRequestBody(requestBody) {
+    if (!requestBody) return '';
+    if (requestBody.formData && requestBody.formData['f.req']) {
+      const v = requestBody.formData['f.req'];
+      return Array.isArray(v) ? String(v[0] || '') : String(v || '');
+    }
+    if (Array.isArray(requestBody.raw) && requestBody.raw.length > 0) {
+      try {
+        const decoder = new TextDecoder('utf-8');
+        let rawText = '';
+        for (const part of requestBody.raw) {
+          if (part && part.bytes) rawText += decoder.decode(part.bytes, { stream: true });
+        }
+        rawText += decoder.decode();
+        return rawText;
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  try {
+    if (browser.webRequest && browser.webRequest.onBeforeRequest) {
+      browser.webRequest.onBeforeRequest.addListener(
+        (details) => {
+          try {
+            if (!details || details.tabId < 0) return;
+            const url = String(details.url || '');
+            const m = url.match(/[?&]rpcids=([^&]+)/);
+            if (!m) return;
+            const rpcRaw = decodeURIComponent(m[1] || '');
+            const rpcs = rpcRaw.split(',').map((x) => x.trim()).filter(Boolean);
+            const matchedRpc = rpcs.includes('ogiZ0b')
+              ? 'ogiZ0b'
+              : rpcs.includes('as29s')
+                ? 'as29s'
+                : rpcs.includes('SPrCad')
+                  ? 'SPrCad'
+                  : null;
+            if (!matchedRpc) return;
+
+            const postData = decodeFlowRequestBody(details.requestBody);
+            flowRpcMetaByReqId.set(details.requestId, {
+              tabId: details.tabId,
+              rpc: matchedRpc,
+              postData,
+              statusCode: 200,
+            });
+            sendWs({
+              type: 'flow_rpc_start',
+              ffInstanceId,
+              tabId: details.tabId,
+              requestId: details.requestId,
+              rpc: matchedRpc,
+              rpcRaw,
+              postData,
+            });
+
+            if (typeof browser.webRequest.filterResponseData === 'function') {
+              const filter = browser.webRequest.filterResponseData(details.requestId);
+              const chunks = [];
+              filter.ondata = (event) => {
+                chunks.push(event.data);
+                filter.write(event.data);
+              };
+              filter.onstop = () => {
+                try {
+                  filter.disconnect();
+                } catch (_) {}
+                const meta = flowRpcMetaByReqId.get(details.requestId);
+                flowRpcMetaByReqId.delete(details.requestId);
+                try {
+                  const totalLen = chunks.reduce((acc, ab) => acc + ab.byteLength, 0);
+                  const merged = new Uint8Array(totalLen);
+                  let offset = 0;
+                  for (const ab of chunks) {
+                    merged.set(new Uint8Array(ab), offset);
+                    offset += ab.byteLength;
+                  }
+                  const body = new TextDecoder('utf-8').decode(merged);
+                  sendWs({
+                    type: 'flow_rpc_done',
+                    ffInstanceId,
+                    tabId: details.tabId,
+                    requestId: details.requestId,
+                    rpc: matchedRpc,
+                    statusCode: meta ? meta.statusCode : 200,
+                    body,
+                  });
+                } catch (decErr) {
+                  sendWs({
+                    type: 'flow_rpc_error',
+                    ffInstanceId,
+                    tabId: details.tabId,
+                    requestId: details.requestId,
+                    rpc: matchedRpc,
+                    error: String(decErr && decErr.message ? decErr.message : decErr),
+                  });
+                }
+              };
+              filter.onerror = () => {
+                flowRpcMetaByReqId.delete(details.requestId);
+                sendWs({
+                  type: 'flow_rpc_error',
+                  ffInstanceId,
+                  tabId: details.tabId,
+                  requestId: details.requestId,
+                  rpc: matchedRpc,
+                  error: String(filter.error || 'stream_error'),
+                });
+              };
+            }
+          } catch (_) {}
+        },
+        { urls: ['https://flow.google.com/*/batchexecute*', 'https://flow.google.com/batchexecute*'] },
+        ['blocking', 'requestBody'],
+      );
+
+      browser.webRequest.onHeadersReceived.addListener(
+        (details) => {
+          const meta = flowRpcMetaByReqId.get(details.requestId);
+          if (meta && details.statusCode) {
+            meta.statusCode = details.statusCode;
+          }
+        },
+        { urls: ['https://flow.google.com/*/batchexecute*', 'https://flow.google.com/batchexecute*'] },
+      );
+
+      browser.webRequest.onErrorOccurred.addListener(
+        (details) => {
+          const meta = flowRpcMetaByReqId.get(details.requestId);
+          if (meta) {
+            flowRpcMetaByReqId.delete(details.requestId);
+            sendWs({
+              type: 'flow_rpc_error',
+              ffInstanceId,
+              tabId: details.tabId,
+              requestId: details.requestId,
+              rpc: meta.rpc,
+              error: String(details.error || 'network_error'),
+            });
+          }
+        },
+        { urls: ['https://flow.google.com/*/batchexecute*', 'https://flow.google.com/batchexecute*'] },
+      );
+    }
+  } catch (e) {
+    console.warn('[MuseFF] Flow webRequest hook init error', e);
+  }
+
+  const flowDownloadInfoById = new Map();
+  try {
+    if (browser.downloads && browser.downloads.onCreated) {
+      browser.downloads.onCreated.addListener((item) => {
+        if (!item) return;
+        flowDownloadInfoById.set(item.id, {
+          id: item.id,
+          filename: item.filename || '',
+          url: item.url || '',
+          mime: item.mime || '',
+        });
+      });
+      browser.downloads.onChanged.addListener(async (delta) => {
+        if (!delta || !delta.id) return;
+        const prev = flowDownloadInfoById.get(delta.id) || { id: delta.id, filename: '', url: '', mime: '' };
+        if (delta.filename && delta.filename.current) prev.filename = delta.filename.current;
+        flowDownloadInfoById.set(delta.id, prev);
+        if (delta.state && delta.state.current === 'complete') {
+          const [full] = await browser.downloads.search({ id: delta.id }).catch(() => []);
+          const filename = (full && full.filename) || prev.filename || '';
+          const fileSize = (full && full.fileSize) || 0;
+          const url = (full && full.url) || prev.url || '';
+          const mime = (full && full.mime) || prev.mime || '';
+          flowDownloadInfoById.delete(delta.id);
+          sendWs({
+            type: 'flow_download_done',
+            ffInstanceId,
+            downloadId: delta.id,
+            filename,
+            fileSize,
+            url,
+            mime,
+          });
+        } else if (delta.state && delta.state.current === 'interrupted') {
+          flowDownloadInfoById.delete(delta.id);
+        }
+      });
+    }
+  } catch (_) {}
 
   browser.tabs.onCreated.addListener(() => scheduleStatePush(200));
   browser.tabs.onRemoved.addListener(() => scheduleStatePush(200));

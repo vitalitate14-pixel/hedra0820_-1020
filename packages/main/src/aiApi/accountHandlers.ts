@@ -26,13 +26,16 @@ import {
 import { getGoogle2FABackupPath } from '@main/modules/ChangeGoogle2FA';
 import {
   addMuseInviteCodes,
+  clearCollectedMuseInviteCodes,
   clearExhaustedMuseInviteCodes,
   getMuseInvitePoolState,
+  removeCollectedMuseInviteCode,
   removeMuseInviteCode,
   resetMuseAccountRedemptions,
   transferCollectedCodesToRedeemPool,
   updateMuseInviteMaxUses,
 } from '@main/modules/MuseInviteStore';
+import { getFocusGuardStatus, pauseFocusGuard } from '@main/helpers/focusGuard';
 import { firefoxPoolManager } from '@main/firefoxPool/manager';
 import { musePoolManager } from '@main/musePool/manager';
 import { ensureBaseDataPath } from '@main/helpers/bookmarksTemplate';
@@ -44,14 +47,37 @@ const VALID_RUN_TYPES = new Set<TaskRunType>([
   'google_pwd',
   'email',
   'gmail',
+  'firefox_gmail',
   'outlook',
   'flow',
   'heygen',
+  'heygen_email',
   'dreamina',
   'dreamina_G',
   'hailuo_G',
   'dola_G',
+  'runninghub',
   'runninghub_G',
+  'grok',
+  'grok_G',
+  'kling_G',
+  'minimax_audio_G',
+  'elevenlabs',
+  'elevenlabs_G',
+  'vidu',
+  'vidu_G',
+  'pixverse',
+  'pixverse_G',
+  'byteplus',
+  'byteplus_G',
+  'runway',
+  'runway_G',
+  'colossyan',
+  'colossyan_G',
+  'chatgpt',
+  'chatgpt_G',
+  'leonardo',
+  'leonardo_G',
   'muse',
   'muse_invite',
   'muse_connect',
@@ -420,6 +446,51 @@ export function createAccountHandlers(): Record<string, (body: any) => Promise<a
         return { groups };
       }
 
+      if (action === 'rename_group') {
+        const oldName = String(body?.oldName || body?.group || '').trim();
+        const newName = String(body?.newName || body?.name || '').trim();
+        if (!oldName || !newName || oldName === newName || ['全部', '未分组'].includes(newName)) {
+          throw new Error('请提供有效的 oldName 和 newName');
+        }
+        const groups = readGlobalGroups();
+        if (groups.includes(newName)) throw new Error(`新分组名称「${newName}」已存在`);
+        const nextGroups = Array.from(
+          new Set(groups.includes(oldName) ? groups.map((g) => (g === oldName ? newName : g)) : [...groups, newName]),
+        );
+        const prevMeta = (lowDb.get('accountMeta').value() as Record<string, any>) || {};
+        const nextMeta = { ...prevMeta };
+        let migratedAccounts = 0;
+        for (const [k, meta] of Object.entries(prevMeta)) {
+          if (!meta || typeof meta !== 'object') continue;
+          const tags = Array.isArray(meta.tags) ? meta.tags : [];
+          const running = Array.isArray(meta.runningGroups) ? meta.runningGroups : undefined;
+          const times = meta.lastOpenTimeByGroup && typeof meta.lastOpenTimeByGroup === 'object' ? meta.lastOpenTimeByGroup : undefined;
+          const hasOldTag = tags.includes(oldName);
+          const hasOldRunning = Boolean(running?.includes(oldName));
+          const hasOldTime = Boolean(times && Object.prototype.hasOwnProperty.call(times, oldName));
+          if (!hasOldTag && !hasOldRunning && !hasOldTime) continue;
+          const updated = { ...meta };
+          if (hasOldTag) {
+            updated.tags = Array.from(new Set(tags.map((t: string) => (t === oldName ? newName : t))));
+            migratedAccounts++;
+          }
+          if (hasOldRunning && running) {
+            updated.runningGroups = Array.from(new Set(running.map((g: string) => (g === oldName ? newName : g))));
+          }
+          if (hasOldTime && times) {
+            const copy = { ...times };
+            copy[newName] = Math.max(Number(copy[newName] || 0), Number(copy[oldName] || 0));
+            delete copy[oldName];
+            updated.lastOpenTimeByGroup = copy;
+          }
+          nextMeta[k] = updated;
+        }
+        lowDb.set('groups', nextGroups).write();
+        lowDb.set('accountMeta', nextMeta).write();
+        IPC.send('groupsChange', nextGroups);
+        return { ok: true, oldName, newName, migratedAccounts, groups: nextGroups };
+      }
+
       if (action === 'delete_group') {
         if (!body?.confirm) throw new Error('删除分组需传 confirm:true');
         const name = String(body?.group || body?.name || '').trim();
@@ -557,6 +628,28 @@ export function createAccountHandlers(): Record<string, (body: any) => Promise<a
           await taskManager.closeBrowsersByIds(ids).catch(() => {});
         }
         return { engine, accountIds: ids, closedFirefox };
+      }
+
+      if (action === 'browser_states') {
+        const targetIds = await resolveAccountIds(body);
+        const all = await db.Account.getAllAccounts();
+        const emailById = new Map(all.map((a) => [Number(a.id), String(a.email || '')]));
+        const checkIds = targetIds.length > 0 ? targetIds : all.map((a) => Number(a.id));
+        const chromeMap = taskManager.getOpenStatesByIds(checkIds) || {};
+        const items = checkIds
+          .map((id) => {
+            const chrome = Boolean(chromeMap[id]);
+            const firefox = firefoxPoolManager.hasLiveTabForAccount(id);
+            return { accountId: id, email: emailById.get(id) || '', chrome, firefox, open: chrome || firefox };
+          })
+          .filter((x) => (targetIds.length > 0 ? true : x.open));
+        return {
+          totalChecked: checkIds.length,
+          openCount: items.filter((x) => x.open).length,
+          chromeOpenCount: items.filter((x) => x.chrome).length,
+          firefoxOpenCount: items.filter((x) => x.firefox).length,
+          accounts: items.slice(0, 300),
+        };
       }
 
       if (action === 'enable_dev_mode') {
@@ -763,11 +856,21 @@ export function createAccountHandlers(): Record<string, (body: any) => Promise<a
         if (!emails.length) throw new Error('请提供 emails');
         return resetMuseAccountRedemptions(emails);
       }
+      if (action === 'remove_collected') {
+        if (!body?.confirm) throw new Error('删除已收集邀约码需传 confirm:true');
+        const code = String(body?.code || '').trim();
+        if (!code) throw new Error('请提供 code');
+        return removeCollectedMuseInviteCode(code);
+      }
+      if (action === 'clear_collected') {
+        if (!body?.confirm) throw new Error('清空全部已收集邀约码需传 confirm:true');
+        return clearCollectedMuseInviteCodes();
+      }
 
       throw new Error(`未知 muse_invites action：${action}`);
     },
 
-    /** 应用全局设置读取与修改（并发数、运行开关、自动关窗、人工人机验证、路径等） */
+    /** 应用全局设置读取与修改（并发数、运行开关、自动关窗、人工人机验证、路径、防抢焦点等） */
     async settings(body) {
       const action = String(body?.action || 'get');
 
@@ -776,6 +879,7 @@ export function createAccountHandlers(): Record<string, (body: any) => Promise<a
         return {
           settings: s,
           baseDataPath: ensureBaseDataPath(),
+          focusGuard: getFocusGuardStatus(),
         };
       }
 
@@ -792,6 +896,15 @@ export function createAccountHandlers(): Record<string, (body: any) => Promise<a
         await db.Settings.updateSettings(patch);
         const latest = await db.Settings.getSettings();
         return { updated: true, settings: latest };
+      }
+
+      if (action === 'focus_guard_status') {
+        return getFocusGuardStatus();
+      }
+
+      if (action === 'focus_guard_pause') {
+        const minutes = Number(body?.minutes ?? 0);
+        return pauseFocusGuard(Number.isFinite(minutes) ? minutes : 0);
       }
 
       throw new Error(`未知 settings action：${action}`);

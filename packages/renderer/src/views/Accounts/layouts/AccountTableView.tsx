@@ -19,6 +19,7 @@ import type { MuseCloudLinkRecord } from '@main/modules/MuseCloudLinkStore';
 import type { FlowPoolAccountSnapshot, FlowPoolState } from '@main/flowPool/types';
 import { formatQuotaDisplay } from '@renderer/utils/museQuota';
 import { buildFlowAccountDisplayMap, extractFlowAccountSnapshot, type FlowAccountDisplayInfo } from '@renderer/utils/flowPoolAccountDisplay';
+import { AiPlatformRunBar, buildGroupedRunMenuItems } from '../components/AiPlatformRunBar';
 
 const MIN_TABLE_PAGE_SIZE = 1;
 // 表格使用虚拟滚动，只渲染可见行，每页条数不再实际限制
@@ -43,7 +44,7 @@ type ColumnVisibility = {
     groupTags: boolean; bookmarkTags: boolean; note: boolean;
     runStatus: boolean; openStatus: boolean; lastRunTime: boolean;
     openButton: boolean; closeButton: boolean; menu: boolean;
-    badges: boolean; actions: boolean; ext: boolean; fbBanStatus: boolean; gmailLoginStatus: boolean; employeeNumber: boolean; firefoxInstance: boolean; museSync: boolean; museQuota: boolean; museCloudLink: boolean; googleMuseLink: boolean;
+    badges: boolean; actions: boolean; ext: boolean; fbBanStatus: boolean; gmailLoginStatus: boolean; employeeNumber: boolean; firefoxInstance: boolean; firefoxGoogleLogin: boolean; museSync: boolean; museQuota: boolean; museCloudLink: boolean; googleMuseLink: boolean;
     flowPoints: boolean; flowResetTime: boolean; flowLastUsed: boolean;
 };
 
@@ -55,6 +56,7 @@ const COL_LABELS: Record<string, string> = {
     flowResetTime: 'Flow 每日更新点数时间',
     flowLastUsed: 'Flow 最近使用(轮换池)',
     firefoxInstance: '火狐实例',
+    firefoxGoogleLogin: '火狐邮箱登录',
     museSync: 'Muse 同步登录',
     museQuota: 'Muse 额度',
     museCloudLink: 'Muse 云端',
@@ -79,6 +81,7 @@ const COL_WIDTHS = {
     flowResetTime: 196,
     flowLastUsed: 206,
     firefoxInstance: 190,
+    firefoxGoogleLogin: 146,
     museSync: 158,
     museQuota: 162,
     museCloudLink: 136,
@@ -95,7 +98,7 @@ const COL_WIDTHS = {
 } as const;
 
 const isColumnVisible = (vis: ColumnVisibility, key: string): boolean =>
-    (key === 'flowPoints' || key === 'flowResetTime' || key === 'flowLastUsed' || key === 'museQuota' || key === 'museCloudLink' || key === 'googleMuseLink' || key === 'fbBanStatus' || key === 'gmailLoginStatus')
+    (key === 'flowPoints' || key === 'flowResetTime' || key === 'flowLastUsed' || key === 'firefoxGoogleLogin' || key === 'museQuota' || key === 'museCloudLink' || key === 'googleMuseLink' || key === 'fbBanStatus' || key === 'gmailLoginStatus')
         ? vis[key] !== false
         : !!vis[key as keyof ColumnVisibility];
 
@@ -108,6 +111,7 @@ type FilterColKey =
     | 'flowResetTime'
     | 'flowLastUsed'
     | 'firefoxInstance'
+    | 'firefoxGoogleLogin'
     | 'museSync'
     | 'museQuota'
     | 'museCloudLink'
@@ -125,7 +129,7 @@ type FilterColKey =
 
 const ALL_FILTER_COL_KEYS: FilterColKey[] = [
     'actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed',
-    'firefoxInstance', 'museSync', 'museQuota',
+    'firefoxInstance', 'firefoxGoogleLogin', 'museSync', 'museQuota',
     'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext',
     'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags',
 ];
@@ -1044,7 +1048,17 @@ const TableRow = ({
                             icon={<Icon icon="mdi:note-text-outline" width={16} />}
                             onClick={() => IPC?.send('toggleNoteWidget', { email: rec.email, systemDir: rec.directory })} />
                     </Tooltip>
-                    <Dropdown menu={{ items: runOrder.map(type => ({ key: type, label: runConfig[type]?.tooltip || type, onClick: () => onRun(type, [Number(rec.id)]), disabled: !runFlag })) }} trigger={['click']}>
+                    <Dropdown
+                        menu={{
+                            items: buildGroupedRunMenuItems({
+                                email: rec.email,
+                                runConfig,
+                                runFlag,
+                                onRun: (type) => onRun(type, [Number(rec.id)]),
+                            }),
+                        }}
+                        trigger={['click']}
+                    >
                         <Tooltip title="运行任务">
                             <Button type="text" size="small" className="nv-action-btn nv-action-btn--run"
                                 icon={<Icon icon="mdi:play-circle-outline" width={16} />} />
@@ -1166,6 +1180,29 @@ const TableRow = ({
                     }
                     case 'firefoxInstance':
                         return <div key="firefoxInstance" className="nv-col" style={{ width: COL_WIDTHS.firefoxInstance, flex: `0 0 ${COL_WIDTHS.firefoxInstance}px` }}><Tooltip title={firefoxStatusBinding ? `${firefoxStatusBinding.ffInstanceId} / ${firefoxStatusBinding.containerName}` : '尚未分配到火狐实例'}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{firefoxStatusBinding ? `🦊 ${firefoxInstanceNames?.[firefoxStatusBinding.ffInstanceId] || firefoxStatusBinding.ffInstanceId} (${firefoxStatusBinding.ffInstanceId})` : '未分配'}</span></Tooltip></div>;
+                    case 'firefoxGoogleLogin': {
+                        if (!firefoxStatusBinding) {
+                            return <div key="firefoxGoogleLogin" className="nv-col" style={{ width: COL_WIDTHS.firefoxGoogleLogin, flex: `0 0 ${COL_WIDTHS.firefoxGoogleLogin}px` }}><span>—</span></div>;
+                        }
+                        const gStatus = firefoxStatusBinding.googleLoginStatus;
+                        const isGoogleLogged = gStatus === 'logged_in' || (!gStatus && Boolean(firefoxStatusBinding.googleLoggedInAt));
+                        const isGoogleRequired = gStatus === 'login_required';
+                        const ts = firefoxStatusBinding.googleLoginCheckedAt || firefoxStatusBinding.googleLoggedInAt;
+                        const tip = isGoogleLogged
+                            ? `火狐容器 ${firefoxStatusBinding.ffInstanceId} / ${firefoxStatusBinding.containerName} · Google 邮箱已登录${ts ? `（${dayjs(ts).format('MM-DD HH:mm')}）` : ''}（与 Muse 同步登录独立）`
+                            : isGoogleRequired
+                                ? `火狐容器 ${firefoxStatusBinding.ffInstanceId} / ${firefoxStatusBinding.containerName} · Google 邮箱未登录或需验证${ts ? `（${dayjs(ts).format('MM-DD HH:mm')}）` : ''}`
+                                : `已分配火狐容器 ${firefoxStatusBinding.ffInstanceId} / ${firefoxStatusBinding.containerName}，尚未登录或核验 Google 邮箱（与 Muse 同步登录独立）`;
+                        return (
+                            <div key="firefoxGoogleLogin" className="nv-col" style={{ width: COL_WIDTHS.firefoxGoogleLogin, flex: `0 0 ${COL_WIDTHS.firefoxGoogleLogin}px` }}>
+                                <Tooltip title={tip}>
+                                    <Tag color={isGoogleLogged ? 'cyan' : isGoogleRequired ? 'red' : 'default'} style={{ margin: 0 }}>
+                                        {isGoogleLogged ? '🦊 邮箱已登录' : isGoogleRequired ? '🦊 邮箱未登录' : '🦊 邮箱未确认'}
+                                    </Tag>
+                                </Tooltip>
+                            </div>
+                        );
+                    }
                     case 'museSync':
                         return <div key="museSync" className="nv-col" style={{ width: COL_WIDTHS.museSync, flex: `0 0 ${COL_WIDTHS.museSync}px` }}>{firefoxStatusBinding ? <Tooltip title="记录是否已成功同步登录；不代表当前登录状态一定有效"><Tag color={firefoxStatusBinding.museSyncedAt ? 'green' : 'orange'} style={{ margin: 0 }}>{firefoxStatusBinding.museSyncedAt ? '🦊 Muse已同步' : '🦊 Muse未确认'}</Tag></Tooltip> : <span>—</span>}</div>;
                     case 'museQuota': {
@@ -1402,6 +1439,7 @@ export default function AccountTableView({
     checkingMuseQuota,
     firefoxBindings, firefoxStatusBindings, firefoxInstanceNames,
 }: AccountTableViewProps) {
+    const [colsBarOpen, setColsBarOpen] = useState(false);
     const [employees, setEmployees] = useState<MuseWorkerCard[]>([]);
     const [employeesLoaded, setEmployeesLoaded] = useState(false);
     useEffect(() => {
@@ -1549,7 +1587,7 @@ export default function AccountTableView({
         return Array.from(names).sort(tagNameCollator.compare).map(value => ({ value, label: value }));
     }, [metaMap, tagOrder.custom]);
     const [columnOrder, setColumnOrder] = useState<string[]>(() => {
-        const defaultCols = ['actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed', 'firefoxInstance', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
+        const defaultCols = ['actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed', 'firefoxInstance', 'firefoxGoogleLogin', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
         try {
             const saved = localStorage.getItem('__COLUMN_ORDER__');
             if (saved) {
@@ -1570,7 +1608,8 @@ export default function AccountTableView({
                         else if (c === 'flowResetTime') merged.splice(merged.indexOf('flowPoints') + 1, 0, c);
                         else if (c === 'flowLastUsed') merged.splice(merged.indexOf('flowResetTime') + 1, 0, c);
                         else if (c === 'firefoxInstance') merged.splice(merged.indexOf('flowLastUsed') + 1, 0, c);
-                        else if (c === 'museSync') merged.splice(merged.indexOf('firefoxInstance') + 1, 0, c);
+                        else if (c === 'firefoxGoogleLogin') merged.splice(merged.indexOf('firefoxInstance') + 1, 0, c);
+                        else if (c === 'museSync') merged.splice(merged.indexOf('firefoxGoogleLogin') + 1, 0, c);
                         else if (c === 'museQuota') merged.splice(merged.indexOf('museSync') + 1, 0, c);
                         else if (c === 'museCloudLink') merged.splice(merged.indexOf('museQuota') + 1, 0, c);
                         else if (c === 'googleMuseLink') merged.splice(merged.indexOf('museCloudLink') + 1, 0, c);
@@ -1586,7 +1625,7 @@ export default function AccountTableView({
     });
     useEffect(() => {
         const hasLegacy = columnOrder.includes('fbCheckResult');
-        const missing = ['flowPoints', 'flowResetTime', 'flowLastUsed', 'museQuota', 'museCloudLink', 'googleMuseLink', 'fbBanStatus', 'gmailLoginStatus'].filter((c) => !columnOrder.includes(c));
+        const missing = ['flowPoints', 'flowResetTime', 'flowLastUsed', 'firefoxGoogleLogin', 'museQuota', 'museCloudLink', 'googleMuseLink', 'fbBanStatus', 'gmailLoginStatus'].filter((c) => !columnOrder.includes(c));
         const actionsNotFirst = columnOrder[0] !== 'actions';
         if (hasLegacy || missing.length > 0 || actionsNotFirst) {
             setColumnOrder((prev) => {
@@ -1607,6 +1646,10 @@ export default function AccountTableView({
                 if (!next.includes('flowLastUsed')) {
                     const idx = next.indexOf('flowResetTime');
                     next.splice(idx >= 0 ? idx + 1 : 0, 0, 'flowLastUsed');
+                }
+                if (!next.includes('firefoxGoogleLogin')) {
+                    const idx = next.indexOf('firefoxInstance');
+                    next.splice(idx >= 0 ? idx + 1 : 0, 0, 'firefoxGoogleLogin');
                 }
                 if (!next.includes('museQuota')) {
                     const idx = next.indexOf('museSync');
@@ -1908,6 +1951,17 @@ export default function AccountTableView({
                 const searchText = b ? `${label} ${b.containerName || ''}` : '未分配';
                 return { values: [label], searchText };
             }
+            case 'firefoxGoogleLogin': {
+                const b = firefoxStatusBindings?.[String(rec.id)];
+                if (!b) return { values: ['未分配'], searchText: '未分配' };
+                const isLogged = b.googleLoginStatus === 'logged_in' || (!b.googleLoginStatus && Boolean(b.googleLoggedInAt));
+                const label = isLogged
+                    ? '邮箱已登录'
+                    : b.googleLoginStatus === 'login_required'
+                        ? '邮箱未登录'
+                        : '邮箱未确认';
+                return { values: [label], searchText: `${label} ${b.ffInstanceId} ${b.containerName || ''}` };
+            }
             case 'museSync': {
                 const b = firefoxStatusBindings?.[String(rec.id)];
                 const label = !b ? '未分配' : b.museSyncedAt ? 'Muse已同步' : 'Muse未确认';
@@ -2016,6 +2070,12 @@ export default function AccountTableView({
             case 'firefoxInstance': {
                 const b = firefoxStatusBindings?.[String(rec.id)];
                 return b ? `${firefoxInstanceNames?.[b.ffInstanceId] || b.ffInstanceId} (${b.ffInstanceId})` : '';
+            }
+            case 'firefoxGoogleLogin': {
+                const b = firefoxStatusBindings?.[String(rec.id)];
+                if (!b) return 0;
+                const isLogged = b.googleLoginStatus === 'logged_in' || (!b.googleLoginStatus && Boolean(b.googleLoggedInAt));
+                return isLogged ? 3 : b.googleLoginStatus === 'login_required' ? 1 : 2;
             }
             case 'museSync': {
                 const b = firefoxStatusBindings?.[String(rec.id)];
@@ -2300,6 +2360,7 @@ export default function AccountTableView({
         if (isColumnVisible(columnVisibility, 'flowResetTime')) w += COL_WIDTHS.flowResetTime;
         if (isColumnVisible(columnVisibility, 'flowLastUsed')) w += COL_WIDTHS.flowLastUsed;
         if (isColumnVisible(columnVisibility, 'firefoxInstance')) w += COL_WIDTHS.firefoxInstance;
+        if (isColumnVisible(columnVisibility, 'firefoxGoogleLogin')) w += COL_WIDTHS.firefoxGoogleLogin;
         if (isColumnVisible(columnVisibility, 'museSync')) w += COL_WIDTHS.museSync;
         if (isColumnVisible(columnVisibility, 'museQuota')) w += COL_WIDTHS.museQuota;
         if (isColumnVisible(columnVisibility, 'museCloudLink')) w += COL_WIDTHS.museCloudLink;
@@ -2499,6 +2560,16 @@ export default function AccountTableView({
                                     行高 {rowHeight}px
                                 </Button>
                             </Popover>
+                            <Tooltip title="展开/收起列显示与拖拽排序控制栏">
+                                <Button
+                                    size="small"
+                                    type={colsBarOpen ? 'primary' : 'default'}
+                                    icon={<Icon icon="mdi:view-column-outline" width={14} />}
+                                    onClick={() => setColsBarOpen((v) => !v)}
+                                >
+                                    列管理 ({columnOrder.filter(k => COL_LABELS[k] && isColumnVisible(columnVisibility, k)).length}/{columnOrder.filter(k => !!COL_LABELS[k]).length})
+                                </Button>
+                            </Tooltip>
                             {onOpenFirefoxPool && (
                                 <Tooltip title="管理 Muse 的 Firefox 多容器实例与绑定关系">
                                     <Button
@@ -2530,9 +2601,18 @@ export default function AccountTableView({
                                 </div>
                             </div>
                             <div className="nv-layout-switch">
-                                <Tooltip title="经典视图"><button className={`nv-layout-btn ${layoutMode === 'classic' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('classic')}><Icon icon="mdi:view-list" width={16} /></button></Tooltip>
-                                <Tooltip title="全宽表格"><button className={`nv-layout-btn ${layoutMode === 'table' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('table')}><Icon icon="mdi:table" width={16} /></button></Tooltip>
-                                <Tooltip title="三栏详情"><button className={`nv-layout-btn ${layoutMode === 'detail' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('detail')}><Icon icon="mdi:view-column" width={16} /></button></Tooltip>
+                                <Tooltip title="全宽表格">
+                                    <button className={`nv-layout-btn ${layoutMode === 'table' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('table')}>
+                                        <Icon icon="mdi:table" width={15} />
+                                        <span>表格</span>
+                                    </button>
+                                </Tooltip>
+                                <Tooltip title="三栏详情">
+                                    <button className={`nv-layout-btn ${layoutMode === 'detail' ? 'nv-layout-btn--active' : ''}`} onClick={() => onLayoutModeChange('detail')}>
+                                        <Icon icon="mdi:view-column" width={15} />
+                                        <span>详情</span>
+                                    </button>
+                                </Tooltip>
                             </div>
 
                             <div className="nv-top-quick-group">
@@ -2612,8 +2692,8 @@ export default function AccountTableView({
                         setPresetModalOpen={setPresetModalOpen} />
 
                     <div className="nv-content-area">
-                        {/* 全列显示/隐藏 + 直接拖拽排序控制栏：绿=已显示，灰虚线=已隐藏，点击切换、拖拽调顺序 */}
-                        {(() => {
+                        {/* 全列显示/隐藏 + 直接拖拽排序控制栏（默认收起保持界面清爽，点顶部「列管理」展开） */}
+                        {colsBarOpen && (() => {
                             const visibleCount = columnOrder.filter(k => COL_LABELS[k] && isColumnVisible(columnVisibility, k)).length;
                             const totalCols = columnOrder.filter(k => !!COL_LABELS[k]).length;
                             const hiddenCols = columnOrder.filter(k => COL_LABELS[k] && !isColumnVisible(columnVisibility, k));
@@ -2621,15 +2701,10 @@ export default function AccountTableView({
                                 <div
                                     className="nv-cols-control-bar"
                                     onDragOver={(e) => { if (draggingColKey) e.preventDefault(); }}
-                                    style={{
-                                        display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 5, padding: '6px 10px',
-                                        background: '#f8fafc', borderBottom: '1px solid rgba(15, 23, 42, 0.08)',
-                                        fontSize: 11, color: '#64748b', flexShrink: 0,
-                                    }}
                                 >
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 500, color: '#475569', marginRight: 2 }}>
+                                    <span className="nv-cols-control-label">
                                         <Icon icon="mdi:view-column-outline" width={14} />
-                                        <span>列显示 ({visibleCount}/{totalCols}):</span>
+                                        <span>列显示 ({visibleCount}/{totalCols})</span>
                                     </span>
                                     {columnOrder.map((k) => {
                                         const label = COL_LABELS[k];
@@ -2641,8 +2716,8 @@ export default function AccountTableView({
                                         const isDropTarget = dragOverCol?.key === k && draggingColKey !== k;
                                         const dropShadow = isDropTarget
                                             ? dragOverCol.side === 'before'
-                                                ? '-3px 0 0 0 #1677ff'
-                                                : '3px 0 0 0 #1677ff'
+                                                ? '-3px 0 0 0 var(--color-primary)'
+                                                : '3px 0 0 0 var(--color-primary)'
                                             : undefined;
                                         return (
                                             <Tooltip
@@ -2651,7 +2726,9 @@ export default function AccountTableView({
                                                 title={`${visible ? '点击隐藏' : '点击显示'}「${label}」列${isPinnedCol ? ' · 固定在左侧' : ' · 拖拽可调整列顺序'}${filterActive ? '（该列有生效中的筛选）' : ''}`}
                                             >
                                                 <button
+                                                    type="button"
                                                     draggable={!isPinnedCol}
+                                                    className={`nv-col-chip ${visible ? 'nv-col-chip--on' : 'nv-col-chip--off'} ${isDragging ? 'nv-col-chip--dragging' : ''}`}
                                                     onDragStart={(e) => {
                                                         if (isPinnedCol) {
                                                             e.preventDefault();
@@ -2694,40 +2771,17 @@ export default function AccountTableView({
                                                     }}
                                                     onClick={() => toggleColumnVisibility(k as keyof ColumnVisibility)}
                                                     style={{
-                                                        border: visible ? '1px solid #6ee7b7' : '1px dashed #cbd5e1',
-                                                        background: visible ? '#ecfdf5' : '#f1f5f9',
-                                                        borderRadius: 4,
-                                                        padding: '1px 7px',
                                                         cursor: isPinnedCol ? 'pointer' : (isDragging ? 'grabbing' : 'grab'),
-                                                        opacity: isDragging ? 0.45 : 1,
                                                         boxShadow: dropShadow,
-                                                        fontSize: 11,
-                                                        fontWeight: visible ? 500 : 400,
-                                                        color: visible ? '#047857' : '#94a3b8',
-                                                        display: 'inline-flex',
-                                                        alignItems: 'center',
-                                                        gap: 3,
-                                                        transition: 'background 0.15s, color 0.15s, opacity 0.15s',
-                                                        lineHeight: '18px',
-                                                        userSelect: 'none',
-                                                    }}
-                                                    onMouseEnter={e => {
-                                                        if (draggingColKey) return;
-                                                        e.currentTarget.style.background = visible ? '#d1fae5' : '#e2e8f0';
-                                                        if (!visible) e.currentTarget.style.color = '#475569';
-                                                    }}
-                                                    onMouseLeave={e => {
-                                                        e.currentTarget.style.background = visible ? '#ecfdf5' : '#f1f5f9';
-                                                        if (!visible) e.currentTarget.style.color = '#94a3b8';
                                                     }}
                                                 >
-                                                    <Icon icon={visible ? 'mdi:eye' : 'mdi:eye-off-outline'} width={12} />
+                                                    <Icon icon={visible ? 'mdi:eye-outline' : 'mdi:eye-off-outline'} width={12} />
                                                     <span>{label}</span>
                                                     {isPinnedCol && (
-                                                        <Icon icon="mdi:pin" width={11} style={{ opacity: 0.7 }} />
+                                                        <Icon icon="mdi:pin" width={11} style={{ opacity: 0.65 }} />
                                                     )}
                                                     {filterActive && (
-                                                        <Icon icon="mdi:filter" width={11} style={{ color: '#1677ff', marginLeft: 1 }} />
+                                                        <Icon icon="mdi:filter" width={11} style={{ color: 'var(--color-primary)', marginLeft: 1 }} />
                                                     )}
                                                 </button>
                                             </Tooltip>
@@ -2735,21 +2789,9 @@ export default function AccountTableView({
                                     })}
                                     {hiddenCols.length > 0 && (
                                         <button
+                                            type="button"
+                                            className="nv-col-chip nv-col-chip--primary"
                                             onClick={() => hiddenCols.forEach(k => toggleColumnVisibility(k as keyof ColumnVisibility))}
-                                            style={{
-                                                border: '1px solid rgba(22,119,255,0.28)',
-                                                background: 'rgba(22,119,255,0.06)',
-                                                borderRadius: 4,
-                                                padding: '1px 7px',
-                                                cursor: 'pointer',
-                                                fontSize: 11,
-                                                color: '#1677ff',
-                                                display: 'inline-flex',
-                                                alignItems: 'center',
-                                                gap: 3,
-                                                lineHeight: '18px',
-                                                marginLeft: 2,
-                                            }}
                                         >
                                             <Icon icon="mdi:eye-check-outline" width={12} />
                                             全部显示
@@ -2757,23 +2799,12 @@ export default function AccountTableView({
                                     )}
                                     <Tooltip title="恢复所有列的默认排列顺序">
                                         <button
+                                            type="button"
+                                            className="nv-col-chip nv-col-chip--action"
                                             onClick={() => {
-                                                const defaultOrder = ['actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed', 'firefoxInstance', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
+                                                const defaultOrder = ['actions', 'lastRunTime', 'email', 'flowPoints', 'flowResetTime', 'flowLastUsed', 'firefoxInstance', 'firefoxGoogleLogin', 'museSync', 'museQuota', 'museCloudLink', 'googleMuseLink', 'employeeNumber', 'fbBanStatus', 'gmailLoginStatus', 'ext', 'password', 'twoFactor', 'runStatus', 'note', 'badges', 'groupTags'];
                                                 setColumnOrder(defaultOrder);
                                                 try { localStorage.setItem('__COLUMN_ORDER__', JSON.stringify(defaultOrder)); } catch { }
-                                            }}
-                                            style={{
-                                                border: '1px solid rgba(100,116,139,0.25)',
-                                                background: 'transparent',
-                                                borderRadius: 4,
-                                                padding: '1px 7px',
-                                                cursor: 'pointer',
-                                                fontSize: 11,
-                                                color: '#64748b',
-                                                display: 'inline-flex',
-                                                alignItems: 'center',
-                                                gap: 3,
-                                                lineHeight: '18px',
                                             }}
                                         >
                                             <Icon icon="mdi:restore" width={12} />
@@ -2829,6 +2860,8 @@ export default function AccountTableView({
                                             return <div key="flowLastUsed" className="nv-col" style={{ width: COL_WIDTHS.flowLastUsed, flex: `0 0 ${COL_WIDTHS.flowLastUsed}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('flowLastUsed')} /></div>;
                                         case 'firefoxInstance':
                                             return <div key="firefoxInstance" className="nv-col" style={{ width: COL_WIDTHS.firefoxInstance, flex: `0 0 ${COL_WIDTHS.firefoxInstance}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('firefoxInstance')} /></div>;
+                                        case 'firefoxGoogleLogin':
+                                            return <div key="firefoxGoogleLogin" className="nv-col" style={{ width: COL_WIDTHS.firefoxGoogleLogin, flex: `0 0 ${COL_WIDTHS.firefoxGoogleLogin}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('firefoxGoogleLogin')} /></div>;
                                         case 'museSync':
                                             return <div key="museSync" className="nv-col" style={{ width: COL_WIDTHS.museSync, flex: `0 0 ${COL_WIDTHS.museSync}px` }}><ColHeaderToggle {...headerProps} filter={renderColFilter('museSync')} /></div>;
                                         case 'museQuota':
@@ -3032,7 +3065,7 @@ export default function AccountTableView({
                             };
                             const knownTypes = new Set([
                                 'muse', 'muse_invite', 'muse_collect', 'muse_connect', 'muse_disconnect', 'muse_privacy', 'muse_reset',
-                                'gmail', 'outlook', 'google_2fa', 'google_pwd',
+                                'gmail', 'firefox_gmail', 'outlook', 'google_2fa', 'google_pwd',
                                 'flow', 'heygen', 'google', 'email', 'dreamina', 'dreamina_G', 'hailuo_G', 'dola_G', 'runninghub_G',
                             ]);
                             const extraTypes = runOrder.filter((t) => !knownTypes.has(t));
@@ -3174,6 +3207,7 @@ export default function AccountTableView({
                                         <div className="nv-batch-grp nv-grp-sec">
                                             <span className="nv-grp-label">邮箱/安全</span>
                                             {renderTaskBtn('gmail', 'nv-btn-sec-neutral')}
+                                            {renderTaskBtn('firefox_gmail', 'nv-btn-sec-neutral')}
                                             {renderTaskBtn('outlook', 'nv-btn-sec-neutral')}
                                             <span className="nv-grp-vsep" />
                                             {renderTaskBtn('google_2fa', 'nv-btn-sec-warn')}
@@ -3182,20 +3216,14 @@ export default function AccountTableView({
 
                                         <div className="nv-batch-grp nv-grp-ai">
                                             <span className="nv-grp-label">AI软件</span>
-                                            {renderTaskBtn('flow')}
-                                            {renderTaskBtn('heygen')}
-                                            <span className="nv-grp-vsep" />
-                                            {renderTaskBtn('google')}
-                                            {renderTaskBtn('email')}
-                                            <span className="nv-grp-vsep" />
-                                            {renderTaskBtn('dreamina')}
-                                            {renderTaskBtn('dreamina_G')}
-                                            <span className="nv-grp-vsep" />
-                                            {renderTaskBtn('hailuo_G')}
-                                            <span className="nv-grp-vsep" />
-                                            {renderTaskBtn('dola_G')}
-                                            {renderTaskBtn('runninghub_G')}
-                                            {extraTypes.map((t) => renderTaskBtn(t))}
+                                            <AiPlatformRunBar
+                                                runFlag={runFlag}
+                                                selectedEmails={allData
+                                                    .filter((item) => selectedRowKeys.includes(item.id))
+                                                    .map((item) => item.email)}
+                                                onRun={(type) => onRun(type)}
+                                                compact
+                                            />
                                         </div>
                                     </div>
                                 </div>

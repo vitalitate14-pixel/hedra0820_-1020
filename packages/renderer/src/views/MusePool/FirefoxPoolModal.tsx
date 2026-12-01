@@ -114,6 +114,13 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
   const stopBatchOpenRef = useRef(false);
   const [loginCheckProgress, setLoginCheckProgress] = useState('');
   const stopLoginCheckRef = useRef(false);
+  const [googleCheckProgress, setGoogleCheckProgress] = useState('');
+  const stopGoogleCheckRef = useRef(false);
+  const [batchGoogleProgress, setBatchGoogleProgress] = useState<string>('');
+  const batchGoogleAbortRef = useRef<boolean>(false);
+  const [stoppingGoogleLogin, setStoppingGoogleLogin] = useState<boolean>(false);
+  const [googleLoginAccIds, setGoogleLoginAccIds] = useState<Set<number>>(new Set());
+  const [googleErrorByAccId, setGoogleErrorByAccId] = useState<Record<number, string>>({});
   const [loading, setLoading] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [busyAction, setBusyAction] = useState<string>('');
@@ -790,6 +797,184 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
     finally { setBusyAction(''); setLoginCheckProgress(''); }
   };
 
+  const isGoogleLoginRunning =
+    busyAction.startsWith('batchGoogle:') || busyAction.startsWith('googleLogin:') || googleLoginAccIds.size > 0;
+
+  const handleCheckGoogleLogin = async (accountIds: number[]) => {
+    if (!accountIds.length || busyAction) return;
+    setBusyAction('checkGoogleLogin');
+    stopGoogleCheckRef.current = false;
+    let logged = 0, required = 0, unknown = 0;
+    try {
+      for (let i = 0; i < accountIds.length && !stopGoogleCheckRef.current; i++) {
+        setGoogleCheckProgress(`${i + 1}/${accountIds.length}`);
+        const result = await IPC.send('firefoxPoolCheckGoogleLogin', accountIds[i]);
+        if (result.status === 'logged_in') logged++;
+        else if (result.status === 'login_required') required++;
+        else unknown++;
+        await fetchState(false);
+      }
+      onPoolChanged?.();
+      message.info(`谷歌邮箱核验完成：已登录 ${logged}，未登录 ${required}，未确认 ${unknown}`);
+    } catch (e: any) {
+      message.error(`谷歌邮箱检测失败：${e?.message || e}`);
+    } finally {
+      setBusyAction('');
+      setGoogleCheckProgress('');
+    }
+  };
+
+  const handleStopGoogleLogin = async (accountIds?: number[]) => {
+    if (!accountIds || accountIds.length === 0) {
+      batchGoogleAbortRef.current = true;
+    }
+    setStoppingGoogleLogin(true);
+    try {
+      await IPC.send(
+        'firefoxPoolCancelLoginGoogle',
+        accountIds && accountIds.length > 0 ? { accountIds } : undefined,
+      );
+      message.info('已发送停止谷歌登录信号…');
+    } catch (e: any) {
+      message.error(`停止谷歌登录异常：${e?.message || e}`);
+    } finally {
+      setStoppingGoogleLogin(false);
+    }
+  };
+
+  const handleLoginSingleGoogle = async (accountId: number) => {
+    setBusyAction(`googleLogin:${accountId}`);
+    setGoogleLoginAccIds((prev) => new Set(prev).add(accountId));
+    try {
+      const row = rowByAccId.get(accountId);
+      message.loading({
+        key: `ff_google_${accountId}`,
+        content: `正在火狐容器中自动登录 ${row?.email || accountId} 的 Google 邮箱…`,
+        duration: 0,
+      });
+      const res = await IPC.send('firefoxPoolLoginGoogle', {
+        accountId,
+        focusWindow: true,
+        closeTabAfterLogin: false,
+      });
+      if (res.ok) {
+        setGoogleErrorByAccId((prev) => {
+          if (!prev[accountId]) return prev;
+          const next = { ...prev };
+          delete next[accountId];
+          return next;
+        });
+        message.success({
+          key: `ff_google_${accountId}`,
+          content: res.alreadyLoggedIn
+            ? `${row?.email || ''} 该火狐容器已登录 Google 邮箱`
+            : `✅ ${row?.email || ''} 火狐容器 Google 邮箱登录成功`,
+          duration: 4,
+        });
+        await fetchState(false);
+        onPoolChanged?.();
+      } else if (res.aborted) {
+        message.info({
+          key: `ff_google_${accountId}`,
+          content: `⏹ 已停止 ${row?.email || accountId} 的谷歌登录`,
+          duration: 2.5,
+        });
+      } else {
+        const reason = res.error || '未知原因';
+        setGoogleErrorByAccId((prev) => ({ ...prev, [accountId]: reason }));
+        message.error({
+          key: `ff_google_${accountId}`,
+          content: `谷歌登录失败：${reason}`,
+          duration: 5,
+        });
+      }
+    } catch (e: any) {
+      message.error({
+        key: `ff_google_${accountId}`,
+        content: `谷歌登录异常：${e?.message || e}`,
+        duration: 5,
+      });
+    } finally {
+      setGoogleLoginAccIds((prev) => {
+        const next = new Set(prev);
+        next.delete(accountId);
+        return next;
+      });
+      setBusyAction('');
+    }
+  };
+
+  const handleBatchLoginGoogle = async (instanceId: string, targetAccIds: number[]) => {
+    if (!targetAccIds.length || busyAction) {
+      if (!targetAccIds.length) message.info('没有需要登录 Google 邮箱的账号');
+      return;
+    }
+    batchGoogleAbortRef.current = false;
+    setBusyAction(`batchGoogle:${instanceId}`);
+    let okCnt = 0;
+    let failCnt = 0;
+    let lastFailReason = '';
+    try {
+      for (let i = 0; i < targetAccIds.length; i++) {
+        if (batchGoogleAbortRef.current) break;
+        const accId = targetAccIds[i];
+        const row = rowByAccId.get(accId);
+        setGoogleLoginAccIds((prev) => new Set(prev).add(accId));
+        setBatchGoogleProgress(
+          `[${instanceId}] 正在批量登录谷歌邮箱 (${i + 1}/${targetAccIds.length})：${row?.email || accId}…`,
+        );
+        try {
+          const res = await IPC.send('firefoxPoolLoginGoogle', {
+            accountId: accId,
+            focusWindow: i === 0,
+            closeTabAfterLogin: autoCloseAfterSync,
+          }).catch((e: any) => ({ ok: false, aborted: false, error: String(e?.message || e) }));
+          if (res.ok) {
+            okCnt++;
+            setGoogleErrorByAccId((prev) => {
+              if (!prev[accId]) return prev;
+              const next = { ...prev };
+              delete next[accId];
+              return next;
+            });
+            setCheckedSyncAccIds((prev) => {
+              if (!prev.has(accId)) return prev;
+              const next = new Set(prev);
+              next.delete(accId);
+              return next;
+            });
+          } else if (!res.aborted && !batchGoogleAbortRef.current) {
+            failCnt++;
+            const reason = res.error || '未知原因';
+            lastFailReason = `${row?.email || accId}: ${reason}`;
+            setGoogleErrorByAccId((prev) => ({ ...prev, [accId]: reason }));
+            setBatchGoogleProgress(
+              `[${instanceId}] ⚠️ (${i + 1}/${targetAccIds.length}) ${lastFailReason}`,
+            );
+          }
+          await fetchState(false);
+        } finally {
+          setGoogleLoginAccIds((prev) => {
+            const next = new Set(prev);
+            next.delete(accId);
+            return next;
+          });
+        }
+      }
+      onPoolChanged?.();
+      if (batchGoogleAbortRef.current) {
+        message.info(`⏹ 已停止批量登录谷歌（已完成 ${okCnt}/${targetAccIds.length} 个）`);
+      } else if (failCnt > 0) {
+        message.warning(`批量登录谷歌完成：成功 ${okCnt}/${targetAccIds.length}，失败 ${failCnt}（最近：${lastFailReason}）`, 5);
+      } else {
+        message.success(`批量登录谷歌完成：全部成功 ${okCnt} 个`);
+      }
+    } finally {
+      setBatchGoogleProgress('');
+      setBusyAction('');
+    }
+  };
+
   const handleBatchOpenMuse = async (instanceId: string, accountIds: number[]) => {
     if (!accountIds.length || busyAction) return;
     stopBatchOpenRef.current = false;
@@ -1442,6 +1627,23 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                           <SyncOutlined spin /> {batchSyncProgress}
                         </Tag>
                       )}
+                      {batchGoogleProgress && (
+                        <Tag color="cyan" style={{ margin: 0 }}>
+                          <SyncOutlined spin /> {batchGoogleProgress}
+                        </Tag>
+                      )}
+                      {isGoogleLoginRunning && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          danger
+                          icon={<StopOutlined />}
+                          loading={stoppingGoogleLogin}
+                          onClick={() => handleStopGoogleLogin()}
+                        >
+                          ⏹ 停止登录谷歌
+                        </Button>
+                      )}
                       {isSyncRunning && (
                         <Button
                           size="small"
@@ -1502,6 +1704,20 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                         return Boolean(cHit?.hasMuseSession);
                       };
 
+                      const isAccountGoogleReady = (
+                        b: (typeof allBindings)[number],
+                        instObj?: (typeof ffState.instances)[number],
+                      ) => {
+                        if (b.googleLoginStatus) return b.googleLoginStatus === 'logged_in';
+                        if (b.googleLoggedInAt) return true;
+                        const cHit = instObj?.containers?.find(
+                          (c) =>
+                            (b.cookieStoreId && c.cookieStoreId === b.cookieStoreId) ||
+                            (b.containerName && c.name === b.containerName),
+                        );
+                        return Boolean(cHit?.hasGoogleSession);
+                      };
+
                       const inst =
                         ffState.instances.find((i) => i.id === activeInstanceId) || ffState.instances[0];
                       const instBindings = bindingsByInst.get(inst.id) || [];
@@ -1533,10 +1749,14 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                       const unsyncedInInstIds = instBindings
                         .filter((b) => !isAccountMuseReady(b, inst))
                         .map((b) => b.accountId);
+                      const googleUnloggedInInstIds = instBindings
+                        .filter((b) => !isAccountGoogleReady(b, inst))
+                        .map((b) => b.accountId);
                       const unredeemedInInstIds = instBindings
                         .filter((b) => !inviteRedeemedMap[String(b.email || '').trim().toLowerCase()])
                         .map((b) => b.accountId);
                       const readyInInstCount = instBindings.length - unsyncedInInstIds.length;
+                      const googleReadyInInstCount = instBindings.length - googleUnloggedInInstIds.length;
 
                       const visibleIds = filteredInstBindings.map((b) => b.accountId);
                       const checkedVisibleCount = visibleIds.filter((id) => checkedSyncAccIds.has(id)).length;
@@ -1795,7 +2015,10 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                                   容量 {inst.assignedCount} / {ffState.settings.maxAccountsPerBrowser}
                                 </Tag>
                                 <Tag color={readyInInstCount === instBindings.length && instBindings.length > 0 ? 'success' : 'default'} style={{ margin: 0, fontSize: 11 }}>
-                                  已登录 {readyInInstCount} / {instBindings.length}
+                                  Muse {readyInInstCount} / {instBindings.length}
+                                </Tag>
+                                <Tag color={googleReadyInInstCount === instBindings.length && instBindings.length > 0 ? 'cyan' : 'default'} style={{ margin: 0, fontSize: 11 }}>
+                                  谷歌邮箱 {googleReadyInInstCount} / {instBindings.length}
                                 </Tag>
                                 <Tag style={{ margin: 0, fontSize: 11 }}>
                                   已开标签 {inst.tabs?.length || 0} 个
@@ -1809,6 +2032,55 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                                   <Tooltip title="逐个打开并激活 Muse 页面，核验聊天页或验证码登录页；检测结果自动写回。加载超时显示未确认。"><Button size="small" disabled={Boolean(busyAction) || !instBindings.length} onClick={() => void handleCheckLogin(instBindings.map((b) => b.accountId))}>检测全部登录状态</Button></Tooltip>
                                   <Button size="small" disabled={Boolean(busyAction) || !checkedInInstIds.length} onClick={() => void handleCheckLogin(checkedInInstIds)}>检测勾选 ({checkedInInstIds.length})</Button>
                                 </>}
+                                {busyAction === 'checkGoogleLogin' ? (
+                                  <Button size="small" danger onClick={() => { stopGoogleCheckRef.current = true; }}>
+                                    停止核验邮箱 ({googleCheckProgress})
+                                  </Button>
+                                ) : (
+                                  <Tooltip title="核验该实例容器内 Google 邮箱登录态（与 Muse 检测完全独立，不影响 Muse 标签页）">
+                                    <Button
+                                      size="small"
+                                      disabled={Boolean(busyAction) || !(checkedInInstIds.length || instBindings.length)}
+                                      onClick={() => void handleCheckGoogleLogin(checkedInInstIds.length ? checkedInInstIds : instBindings.map((b) => b.accountId))}
+                                    >
+                                      🔍 核验谷歌邮箱 ({checkedInInstIds.length || instBindings.length})
+                                    </Button>
+                                  </Tooltip>
+                                )}
+                                {isGoogleLoginRunning && (
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    danger
+                                    icon={<StopOutlined />}
+                                    loading={stoppingGoogleLogin}
+                                    onClick={() => handleStopGoogleLogin()}
+                                  >
+                                    ⏹ 停止登录谷歌
+                                  </Button>
+                                )}
+                                <Tooltip title="在当前火狐实例的各自容器中，依次自动填邮箱/密码/2FA 登录已勾选账号的 Google 邮箱（独立记录在「火狐邮箱登录」列）">
+                                  <Button
+                                    size="small"
+                                    style={{ borderColor: '#0891b2', color: '#0e7490' }}
+                                    disabled={checkedInInstIds.length === 0 || Boolean(busyAction)}
+                                    onClick={() => handleBatchLoginGoogle(inst.id, checkedInInstIds)}
+                                  >
+                                    📧 登录勾选谷歌 ({checkedInInstIds.length})
+                                  </Button>
+                                </Tooltip>
+                                {googleUnloggedInInstIds.length > 0 && (
+                                  <Tooltip title="一键在火狐容器中批量登录当前实例所有尚未登录 Google 邮箱的账号">
+                                    <Button
+                                      size="small"
+                                      style={{ borderColor: '#06b6d4', color: '#0891b2', background: '#ecfeff' }}
+                                      disabled={Boolean(busyAction)}
+                                      onClick={() => handleBatchLoginGoogle(inst.id, googleUnloggedInInstIds)}
+                                    >
+                                      📧 登录未登谷歌 ({googleUnloggedInInstIds.length})
+                                    </Button>
+                                  </Tooltip>
+                                )}
                                 {batchOpenProgress && busyAction === `batchOpen:${inst.id}` ? (
                                   <Button size="small" danger onClick={() => { stopBatchOpenRef.current = true; }}>
                                     停止打开 ({batchOpenProgress.done}/{batchOpenProgress.total})
@@ -1947,7 +2219,22 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                                         });
                                       }}
                                     >
-                                      选未登录 ({unsyncedInInstIds.length})
+                                      选未登Muse ({unsyncedInInstIds.length})
+                                    </Button>
+                                    <Button
+                                      size="small"
+                                      style={{ fontSize: 11.5 }}
+                                      disabled={googleUnloggedInInstIds.length === 0}
+                                      onClick={() => {
+                                        setCheckedSyncAccIds((prev) => {
+                                          const next = new Set(prev);
+                                          instBindings.forEach((b) => next.delete(b.accountId));
+                                          googleUnloggedInInstIds.forEach((id) => next.add(id));
+                                          return next;
+                                        });
+                                      }}
+                                    >
+                                      选未登谷歌 ({googleUnloggedInInstIds.length})
                                     </Button>
                                     <Button
                                       size="small"
@@ -2024,7 +2311,7 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                                   }}
                                 >
                                   <div className="ff-account-row ff-account-header">
-                                    <div className="ff-account-details"><span /><span>工号 / 容器</span><span>邮箱</span><span>Muse 状态</span><span>邀请码</span></div><span>操作</span>
+                                    <div className="ff-account-details"><span /><span>工号 / 容器</span><span>邮箱</span><span>火狐邮箱</span><span>Muse 状态</span><span>邀请码</span></div><span>操作</span>
                                   </div>
                                   {filteredInstBindings.map((b) => {
                                     const w = workerByAccId.get(b.accountId);
@@ -2037,7 +2324,9 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                                       : liveContainersByName.get(b.containerName);
                                     const isMuseLive = Boolean(rowInfo?.online);
                                     const hasMuseSaved = b.museLoginStatus ? b.museLoginStatus === 'logged_in' : Boolean(b.museSyncedAt || liveContainer?.hasMuseSession);
+                                    const hasGoogleSaved = b.googleLoginStatus ? b.googleLoginStatus === 'logged_in' : Boolean(b.googleLoggedInAt || liveContainer?.hasGoogleSession);
                                     const isRowSyncing = syncingAccIds.has(b.accountId);
+                                    const isRowGoogleLogging = googleLoginAccIds.has(b.accountId);
                                     const isChecked = checkedSyncAccIds.has(b.accountId);
                                     const empLabel = w?.employeeName || rowInfo?.employeeName || '';
 
@@ -2089,6 +2378,35 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                                           <Text style={{ fontSize: 12 }} ellipsis={{ tooltip: b.email }}>
                                             {b.email}
                                           </Text>
+                                          {isRowGoogleLogging ? (
+                                            <Tag color="processing" style={{ margin: 0, fontSize: 10.5 }}>
+                                              <SyncOutlined spin /> 正在登录谷歌…
+                                            </Tag>
+                                          ) : googleErrorByAccId[b.accountId] ? (
+                                            <Tooltip title={googleErrorByAccId[b.accountId]}>
+                                              <Tag color="error" style={{ margin: 0, fontSize: 10.5 }}>
+                                                ⚠️ {googleErrorByAccId[b.accountId].slice(0, 14)}
+                                              </Tag>
+                                            </Tooltip>
+                                          ) : hasGoogleSaved ? (
+                                            <Tooltip title={`Google 邮箱已在火狐容器登录${b.googleLoginCheckedAt || b.googleLoggedInAt ? `（${new Date(b.googleLoginCheckedAt || b.googleLoggedInAt || 0).toLocaleString()}）` : ''}`}>
+                                              <Tag color="cyan" style={{ margin: 0, fontSize: 10.5 }}>
+                                                ✅ 邮箱已登录
+                                              </Tag>
+                                            </Tooltip>
+                                          ) : b.googleLoginStatus === 'login_required' ? (
+                                            <Tooltip title={`最近核验：${b.googleLoginCheckedAt ? new Date(b.googleLoginCheckedAt).toLocaleString() : '暂无'}，需登录 Google 邮箱`}>
+                                              <Tag color="error" style={{ margin: 0, fontSize: 10.5 }}>
+                                                🔑 邮箱未登录
+                                              </Tag>
+                                            </Tooltip>
+                                          ) : (
+                                            <Tooltip title="尚未在该火狐容器登录或核验 Google 邮箱">
+                                              <Tag color="default" style={{ margin: 0, fontSize: 10.5 }}>
+                                                ⚪ 邮箱未确认
+                                              </Tag>
+                                            </Tooltip>
+                                          )}
                                           {b.museLoginStatus && !isRowSyncing ? (
                                             <Tooltip title={`最近检测：${b.museLoginCheckedAt ? new Date(b.museLoginCheckedAt).toLocaleString() : '暂无'}；可点击检测重新核验`}>
                                               <Tag color={b.museLoginStatus === 'logged_in' ? 'success' : b.museLoginStatus === 'login_required' ? 'error' : 'warning'} style={{ margin: 0, fontSize: 10.5 }}>
@@ -2156,6 +2474,30 @@ export const FirefoxPoolModal: React.FC<FirefoxPoolModalProps> = ({
                                                 } catch (e: any) { message.error(`打开 Chrome 失败：${e?.message || e}`); }
                                               }}>打开 Chrome</Button>
                                           </Tooltip>
+                                          {isRowGoogleLogging ? (
+                                            <Button
+                                              size="small"
+                                              type="link"
+                                              danger
+                                              icon={<StopOutlined />}
+                                              style={{ paddingInline: 4, fontSize: 12 }}
+                                              onClick={() => handleStopGoogleLogin([b.accountId])}
+                                            >
+                                              停谷歌
+                                            </Button>
+                                          ) : (
+                                            <Tooltip title="在该火狐专属容器中自动填邮箱/密码/2FA 登录 Google 邮箱">
+                                              <Button
+                                                size="small"
+                                                type="link"
+                                                style={{ paddingInline: 4, fontSize: 12, color: '#0891b2', fontWeight: 500 }}
+                                                disabled={Boolean(busyAction)}
+                                                onClick={() => handleLoginSingleGoogle(b.accountId)}
+                                              >
+                                                📧 登录谷歌
+                                              </Button>
+                                            </Tooltip>
+                                          )}
                                           {isRowSyncing ? (
                                             <Button
                                               size="small"

@@ -1,12 +1,18 @@
-import { colorPrimary } from '@renderer/const';
 import { RouterNameEnum } from '@renderer/enums';
 import { useOpenLinkHooks } from '@renderer/hooks/useOpenLinkHooks';
 import React, { useState } from 'react';
 import { RouterProvider } from 'react-router-dom';
-import { ConfigProvider, theme, Layout, Menu, App as AntdApp, Flex, Button, Tooltip } from 'antd';
+import { ConfigProvider, Layout, Menu, App as AntdApp, Tooltip, Popover } from 'antd';
+import { Icon } from '@iconify/react';
 import MenuItems from './menu';
 import Router from './router';
-import useThemeStore from '@renderer/store/theme';
+import {
+  THEME_PRESETS,
+  buildAntdTheme,
+  getThemePresetById,
+  initAppThemeDOM,
+  useThemePresetStore,
+} from '@renderer/store/theme';
 import InjectGlobalAntdApp from '@renderer/components/InjectGlobalAntdApp';
 import ZhCn from 'antd/locale/zh_CN';
 import { useBackgroundMessage } from '@renderer/hooks/useBackgroundMessage';
@@ -14,17 +20,23 @@ import { useMiniSwitcher } from '@renderer/hooks/useMiniSwitcher';
 import { useDesktopPet } from '@renderer/hooks/useDesktopPet';
 import { IPC } from '@renderer/IPC';
 import { IfNeedInstallVpnExt } from '@renderer/components/IfNeedInstallVpnExt';
-import StyleCenter from '@renderer/components/StyleCenter';
 
 const { Content, Sider } = Layout;
 
 export default function App() {
-  const { isDarkMode, tokens, algorithm, setFontSize, setPrimaryColor, setBorderWidth, setContentMaxWidth, setRadiusBase, setSpacingBase, setTagColors, setHighlightColors, setGroupTagColors, setTableDensity, setButtonStyle, setMenuColors, setAvatarBadge } = useThemeStore();
-
   useOpenLinkHooks();
   useBackgroundMessage();
   const miniSwitcher = useMiniSwitcher();
   const desktopPet = useDesktopPet();
+  const presetId = useThemePresetStore((s) => s.presetId);
+  const setPresetId = useThemePresetStore((s) => s.setPresetId);
+  const activePreset = React.useMemo(() => getThemePresetById(presetId), [presetId]);
+  const antdTheme = React.useMemo(() => buildAntdTheme(activePreset), [activePreset]);
+  const [themePickerOpen, setThemePickerOpen] = useState(false);
+
+  React.useEffect(() => {
+    initAppThemeDOM();
+  }, []);
 
   const urlParams = React.useMemo(() => {
     try {
@@ -44,7 +56,7 @@ export default function App() {
     initialRouteParam || RouterNameEnum.ACCOUNTS,
   ]);
   const [openKeys, setOpenKeys] = useState<string[]>([]);
-  const [collapsed, setCollapsed] = useState<boolean>(true); // 默认收起状态
+  const [collapsed, setCollapsed] = useState<boolean>(true);
   const [openingSecondary, setOpeningSecondary] = useState<boolean>(false);
 
   React.useEffect(() => {
@@ -71,7 +83,6 @@ export default function App() {
 
   React.useEffect(() => {
     const off = IPC.on('openAuthSheetModalFromPet', () => {
-      // 仅由主窗口响应桌面宠物授权跳转，避免劫持正在双开使用的副窗口
       if (secondarySeq) return;
       try {
         sessionStorage.setItem('open_auth_sheet_modal_once', '1');
@@ -88,7 +99,6 @@ export default function App() {
     if (openingSecondary) return;
     setOpeningSecondary(true);
     try {
-      // 若当前窗口正在 Muse 群控，新建副窗口默认跳到「账号管理」，方便一边挂轮巡一边干别的
       const currentKey =
         (Array.isArray(selectedKeys) ? selectedKeys[0] : String(selectedKeys || '')) ||
         RouterNameEnum.ACCOUNTS;
@@ -102,200 +112,229 @@ export default function App() {
     }
   };
 
-  const customTheme = {
-    token: {
-      colorPrimary: tokens.colorPrimary,
-      colorBgContainer: tokens.colorBgContainer,
-      colorBgLayout: tokens.colorBgLayout,
-      colorText: tokens.colorText,
-    },
-    components: {
-      Menu: {
-        darkItemBg: '#1a1a1a',
-        darkSubMenuItemBg: '#1a1a1a',
-        darkItemHoverBg: '#2c2c2c',
-        darkItemSelectedBg: colorPrimary,
-      },
-      Layout: {
-        siderBg: 'transparent',
-        headerBg: 'transparent',
-        // 自定义收起按钮样式 moved to CSS variables in theme.less
-        triggerBg: undefined,
-        triggerColor: undefined,
-      },
-    },
-  };
-
-  // Apply persisted settings on startup to ensure styles stick across restarts
-  React.useEffect(() => {
-    (async () => {
-      try {
-        const s = await (window as any).db?.Settings?.getSettings?.();
-        if (!s) return;
-        if (s.fontSize != null) setFontSize(s.fontSize);
-        if (s.primaryColor) setPrimaryColor(s.primaryColor);
-        if (s.borderWidth != null) setBorderWidth(s.borderWidth);
-        if (s.contentMaxWidth != null) setContentMaxWidth(s.contentMaxWidth);
-        if (s.radiusBase != null) setRadiusBase(s.radiusBase);
-        if (s.spacingBase != null) setSpacingBase(s.spacingBase);
-        if (s.rowHeight != null) setTableDensity({ rowHeight: s.rowHeight });
-        if (s.rowHeightCompact != null) document.body.style.setProperty('--row-height-compact', `${s.rowHeightCompact}px`);
-        if (s.tagBg || s.tagText || s.tagBorder) setTagColors({ bg: s.tagBg, text: s.tagText, border: s.tagBorder });
-        if (s.highlightBg || s.highlightText) setHighlightColors({ bg: s.highlightBg, text: s.highlightText });
-        if (s.groupTagBg || s.groupTagText || s.groupTagBorder) setGroupTagColors({ bg: s.groupTagBg, text: s.groupTagText, border: s.groupTagBorder });
-        if (s.fieldTagBg !== undefined) document.body.style.setProperty('--field-tag-bg', s.fieldTagBg || '');
-        if (s.fieldTagText !== undefined) document.body.style.setProperty('--field-tag-text', s.fieldTagText || '');
-        if (s.fieldTagBorder !== undefined) document.body.style.setProperty('--field-tag-border', s.fieldTagBorder || '');
-      } catch { }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   function handleRouterChange(ev: { key: string; keyPath: string[] }) {
     setSelectedKeys([ev.key]);
     Router.navigate(`/${[...ev.keyPath].reverse().join('/')}`);
   }
 
-  return (
-    <>
-      <ConfigProvider
-        theme={{
-          algorithm,
-          ...customTheme,
+  const petBadgeCount = desktopPet.petState?.badgeCount || 0;
+  const petOpen = Boolean(desktopPet.petState?.open);
+
+  const lightPresets = React.useMemo(() => THEME_PRESETS.filter((p) => !p.isDark), []);
+  const darkPresets = React.useMemo(() => THEME_PRESETS.filter((p) => p.isDark), []);
+  const useDarkRail = Boolean(activePreset.darkRail || activePreset.isDark);
+
+  const renderPresetBtn = (item: (typeof THEME_PRESETS)[number]) => {
+    const active = item.id === activePreset.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        className={`theme-picker-item ${active ? 'is-active' : ''}`}
+        onClick={() => {
+          setPresetId(item.id);
+          setThemePickerOpen(false);
         }}
-        locale={ZhCn}
       >
-        <AntdApp>
-          <IfNeedInstallVpnExt />
-          <InjectGlobalAntdApp />
-          <Layout style={{ minHeight: '100vh' }}>
-            <Layout>
-              <Sider
-                collapsible={true}
-                collapsed={collapsed}
-                onCollapse={(value) => setCollapsed(value)}
-                  style={{
-                    background: 'var(--sider-bg)',
-                    borderRight: '1px solid var(--color-border)',
-                    zIndex: 10,
-                  }}
-                collapsedWidth={50}
-              >
-                <div className={'flex flex-col justify-between h-full'}>
-                  <Menu
-                    selectedKeys={selectedKeys}
-                    theme={isDarkMode ? 'dark' : 'light'}
-                    mode="inline"
-                    multiple={false}
-                    items={MenuItems}
-                    onClick={handleRouterChange}
-                    inlineIndent={18}
-                    onOpenChange={(keys) => setOpenKeys(keys)}
-                    openKeys={collapsed ? [] : openKeys}
-                    inlineCollapsed={collapsed}
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingBottom: 10 }}>
-                    {secondarySeq && (
-                      <div
-                        title={`当前为独立副窗口 #${secondarySeq}（与主窗口共享数据，页面互不干扰）`}
-                        style={{
-                          margin: '0 8px',
-                          padding: '2px 4px',
-                          borderRadius: 4,
-                          fontSize: 10.5,
-                          textAlign: 'center',
-                          fontWeight: 600,
-                          color: '#0284c7',
-                          background: 'rgba(14, 165, 233, 0.12)',
-                          border: '1px solid rgba(14, 165, 233, 0.3)',
-                          userSelect: 'none',
-                        }}
-                      >
-                        {collapsed ? `副#${secondarySeq}` : `🪟 副窗口 #${secondarySeq}`}
-                      </div>
-                    )}
-                    <Tooltip
-                      title="新建独立副窗口（双开视图：一个窗口挂自动轮巡，另一个窗口独立干别的；快捷键 Shift+Cmd/Ctrl+N）"
-                      placement="right"
-                    >
-                      <Button
-                        type="text"
-                        loading={openingSecondary}
-                        aria-label="新建独立副窗口"
-                        onClick={handleOpenSecondaryWindow}
-                        style={{ margin: '2px 8px 0', width: collapsed ? 34 : 180 }}
-                      >
-                        {collapsed ? '🪟' : '🪟 新建副窗口(双开)'}
-                      </Button>
-                    </Tooltip>
-                    <Tooltip
-                      title={
-                        desktopPet.petState?.open
-                          ? '桌面提醒小宠当前已开启（点击隐藏）'
-                          : '桌面提醒小宠（展示 17表进度 + 24表待授权精准提醒）'
-                      }
-                      placement="right"
-                    >
-                      <Button
-                        type={desktopPet.petState?.open ? 'primary' : 'text'}
-                        aria-label={desktopPet.petState?.open ? '关闭桌面宠物' : '打开桌面宠物'}
-                        onClick={() => desktopPet.togglePet().catch(console.error)}
-                        style={{ margin: '2px 8px 4px', width: collapsed ? 34 : 180 }}
-                      >
-                        {collapsed
-                          ? '🐾'
-                          : desktopPet.petState?.open
-                            ? '🐾 隐藏桌面小宠'
-                            : '🐾 打开桌面小宠'}
-                        {(desktopPet.petState?.badgeCount || 0) > 0
-                          ? ` (${desktopPet.petState?.badgeCount})`
-                          : ''}
-                      </Button>
-                    </Tooltip>
-                    <Tooltip
-                      title={
-                        miniSwitcher.open
-                          ? 'Mini 浏览器悬浮窗当前已打开（点击手动关闭）'
-                          : 'Mini 浏览器悬浮窗（默认不打开，点击手动打开）'
-                      }
-                      placement="right"
-                    >
-                      <Button
-                        type={miniSwitcher.open ? 'primary' : 'text'}
-                        danger={miniSwitcher.open}
-                        aria-label={miniSwitcher.open ? '关闭浏览器悬浮工具' : '打开浏览器悬浮工具'}
-                        onClick={() => miniSwitcher.toggleMini().catch(console.error)}
-                        style={{ margin: '2px 8px 0', width: collapsed ? 34 : 180 }}
-                      >
-                        {collapsed
-                          ? miniSwitcher.open
-                            ? '✕'
-                            : '🌐'
-                          : miniSwitcher.open
-                            ? '✕ 关闭 Mini 悬浮窗'
-                            : '🌐 打开 Mini 悬浮窗'}
-                      </Button>
-                    </Tooltip>
+        <span className="theme-picker-swatch" aria-hidden="true">
+          <span style={{ background: item.swatchSecondary }} />
+          <span style={{ background: item.swatch }} />
+        </span>
+        <span className="theme-picker-meta">
+          <span className="theme-picker-name">{item.name}</span>
+          <span className="theme-picker-desc">{item.desc}</span>
+        </span>
+      </button>
+    );
+  };
+
+  const themePickerContent = (
+    <div className="theme-picker-panel">
+      <div className="theme-picker-title">
+        <span>主题配色</span>
+        <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-subtle)' }}>浅色 6 + 暗色 2</span>
+      </div>
+      <div className="theme-picker-group-label">浅色系</div>
+      <div className="theme-picker-grid">{lightPresets.map(renderPresetBtn)}</div>
+      <div className="theme-picker-group-label">全暗色</div>
+      <div className="theme-picker-grid">{darkPresets.map(renderPresetBtn)}</div>
+    </div>
+  );
+
+  return (
+    <ConfigProvider theme={antdTheme} locale={ZhCn}>
+      <AntdApp>
+        <IfNeedInstallVpnExt />
+        <InjectGlobalAntdApp />
+        <Layout hasSider style={{ height: '100vh', maxHeight: '100vh', overflow: 'hidden' }}>
+          <Sider
+            className={useDarkRail ? 'app-sider app-sider--dark-rail' : 'app-sider'}
+            collapsible={false}
+            collapsed={collapsed}
+            width={192}
+            collapsedWidth={56}
+            style={{ zIndex: 10 }}
+          >
+            <div className="flex flex-col justify-between h-full">
+              <div style={{ paddingTop: 6 }}>
+                <Menu
+                  selectedKeys={selectedKeys}
+                  theme={useDarkRail ? 'dark' : 'light'}
+                  mode="inline"
+                  multiple={false}
+                  items={MenuItems}
+                  onClick={handleRouterChange}
+                  inlineIndent={14}
+                  onOpenChange={(keys) => setOpenKeys(keys)}
+                  openKeys={collapsed ? [] : openKeys}
+                  inlineCollapsed={collapsed}
+                />
+              </div>
+
+              <div className="app-rail-footer">
+                {secondarySeq && (
+                  <div
+                    className="app-rail-secondary-tag"
+                    title={`当前为独立副窗口 #${secondarySeq}（与主窗口共享数据，页面互不干扰）`}
+                  >
+                    {collapsed ? `副#${secondarySeq}` : `独立副窗口 #${secondarySeq}`}
                   </div>
-                </div>
-              </Sider>
-              <Content
-                className={'p-2'}
-                style={{
-                  maxHeight: '100vh',
-                  overflow: 'auto',
-                  background: customTheme.token.colorBgContainer,
-                  margin: '0 auto',
-                  width: '100%',
-                }}
-              >
-                <StyleCenter />
-                <RouterProvider router={Router} />
-              </Content>
-            </Layout>
-          </Layout>
-        </AntdApp>
-      </ConfigProvider>
-    </>
+                )}
+
+                <Tooltip
+                  title="新建独立副窗口（双开视图：一个窗口挂自动轮巡，另一个窗口独立干别的；快捷键 Shift+Cmd/Ctrl+N）"
+                  placement="right"
+                >
+                  <button
+                    type="button"
+                    disabled={openingSecondary}
+                    aria-label="新建独立副窗口"
+                    className={`app-rail-util-btn ${collapsed ? 'is-collapsed' : ''}`}
+                    onClick={handleOpenSecondaryWindow}
+                  >
+                    <Icon
+                      icon={openingSecondary ? 'mdi:loading' : 'mdi:dock-window'}
+                      width={18}
+                      className={openingSecondary ? 'spin' : undefined}
+                    />
+                    {!collapsed && <span>新建副窗口(双开)</span>}
+                  </button>
+                </Tooltip>
+
+                <Tooltip
+                  title={
+                    petOpen
+                      ? '桌面提醒小宠当前已开启（点击隐藏）'
+                      : '桌面提醒小宠（展示 17表进度 + 24表待授权精准提醒）'
+                  }
+                  placement="right"
+                >
+                  <button
+                    type="button"
+                    aria-label={petOpen ? '关闭桌面宠物' : '打开桌面宠物'}
+                    className={`app-rail-util-btn ${collapsed ? 'is-collapsed' : ''} ${petOpen ? 'is-active' : ''}`}
+                    onClick={() => desktopPet.togglePet().catch(console.error)}
+                  >
+                    <Icon icon={petOpen ? 'mdi:paw' : 'mdi:paw-outline'} width={18} />
+                    {!collapsed && <span>{petOpen ? '隐藏桌面小宠' : '打开桌面小宠'}</span>}
+                    {petBadgeCount > 0 ? (
+                      collapsed ? (
+                        <span className="app-rail-util-dot" style={{ background: 'var(--color-danger)' }} />
+                      ) : (
+                        <span className="app-rail-util-badge">{petBadgeCount}</span>
+                      )
+                    ) : (
+                      petOpen && collapsed && <span className="app-rail-util-dot" />
+                    )}
+                  </button>
+                </Tooltip>
+
+                <Tooltip
+                  title={
+                    miniSwitcher.open
+                      ? 'Mini 浏览器悬浮窗当前已打开（点击手动关闭）'
+                      : 'Mini 浏览器悬浮窗（默认不打开，点击手动打开）'
+                  }
+                  placement="right"
+                >
+                  <button
+                    type="button"
+                    aria-label={miniSwitcher.open ? '关闭浏览器悬浮工具' : '打开浏览器悬浮工具'}
+                    className={`app-rail-util-btn ${collapsed ? 'is-collapsed' : ''} ${miniSwitcher.open ? 'is-danger-active' : ''}`}
+                    onClick={() => miniSwitcher.toggleMini().catch(console.error)}
+                  >
+                    <Icon
+                      icon={
+                        miniSwitcher.open
+                          ? 'mdi:close-circle-outline'
+                          : 'mdi:picture-in-picture-bottom-right-outline'
+                      }
+                      width={18}
+                    />
+                    {!collapsed && (
+                      <span>{miniSwitcher.open ? '关闭 Mini 悬浮窗' : '打开 Mini 悬浮窗'}</span>
+                    )}
+                  </button>
+                </Tooltip>
+
+                <Popover
+                  content={themePickerContent}
+                  trigger="click"
+                  placement="rightBottom"
+                  open={themePickerOpen}
+                  onOpenChange={setThemePickerOpen}
+                >
+                  <Tooltip title={`主题配色：${activePreset.name}`} placement="right">
+                    <button
+                      type="button"
+                      aria-label="切换主题配色"
+                      className={`app-rail-util-btn ${collapsed ? 'is-collapsed' : ''}`}
+                    >
+                      <Icon icon="mdi:palette-outline" width={18} />
+                      {!collapsed && <span>{activePreset.name}</span>}
+                      {!collapsed && (
+                        <span
+                          className="app-rail-theme-dot"
+                          style={{ background: activePreset.swatch }}
+                        />
+                      )}
+                    </button>
+                  </Tooltip>
+                </Popover>
+
+                <Tooltip title={collapsed ? '展开侧栏' : '收起侧栏'} placement="right">
+                  <button
+                    type="button"
+                    aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
+                    className={`app-rail-util-btn ${collapsed ? 'is-collapsed' : ''}`}
+                    onClick={() => setCollapsed((v) => !v)}
+                  >
+                    <Icon
+                      icon={collapsed ? 'mdi:chevron-double-right' : 'mdi:chevron-double-left'}
+                      width={18}
+                    />
+                    {!collapsed && <span>收起侧栏</span>}
+                  </button>
+                </Tooltip>
+              </div>
+            </div>
+          </Sider>
+          <Content
+            className="app-main-content"
+            style={{
+              display: 'block',
+              flex: 1,
+              minWidth: 0,
+              height: '100vh',
+              maxHeight: '100vh',
+              overflow: 'auto',
+              padding: 0,
+            }}
+          >
+            <RouterProvider router={Router} />
+          </Content>
+        </Layout>
+      </AntdApp>
+    </ConfigProvider>
   );
 }

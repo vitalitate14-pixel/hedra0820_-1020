@@ -69,6 +69,9 @@ export class FirefoxPoolStore {
             museSyncedAt: v.museSyncedAt ? Number(v.museSyncedAt) : undefined,
             museLoginStatus: ['logged_in', 'login_required', 'unknown'].includes(v.museLoginStatus) ? v.museLoginStatus : undefined,
             museLoginCheckedAt: v.museLoginCheckedAt ? Number(v.museLoginCheckedAt) : undefined,
+            googleLoggedInAt: v.googleLoggedInAt ? Number(v.googleLoggedInAt) : undefined,
+            googleLoginStatus: ['logged_in', 'login_required', 'unknown'].includes(v.googleLoginStatus) ? v.googleLoginStatus : undefined,
+            googleLoginCheckedAt: v.googleLoginCheckedAt ? Number(v.googleLoginCheckedAt) : undefined,
           };
         }
       }

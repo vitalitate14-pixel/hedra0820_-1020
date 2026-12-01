@@ -43,6 +43,13 @@ import { ORD_PREFIX, isHiddenOrdTag, stripOrdTags, getOrderFromMeta, ensureOrdTa
 import { AccountMeta } from '@main/helpers/metaStore';
 import NativeNoteEditor from './components/NativeNoteEditor';
 import CombinedStatusTag from './components/CombinedStatusTag';
+import {
+  AI_EXTRA_RUN_CONFIG,
+  GOOGLE_AUTH_RUN_TYPES,
+  findPlatformByRunType,
+  getEmailKind,
+} from './config/aiPlatforms';
+import { AiPlatformRunBar, buildGroupedRunMenuItems } from './components/AiPlatformRunBar';
 import { getAccountStatusLabel } from './utils/statusDisplay';
 import { AccountExtensionIcons, AccountHistoryBadge } from './components/AccountExtensionIcons';
 import { BrowserHistoryModal } from './components/BrowserHistoryModal';
@@ -97,6 +104,7 @@ type ColumnVisibility = {
   gmailLoginStatus: boolean;
   employeeNumber: boolean;
   firefoxInstance: boolean;
+  firefoxGoogleLogin: boolean;
   museSync: boolean;
   museQuota: boolean;
   museCloudLink: boolean;
@@ -126,6 +134,7 @@ const DEFAULT_COLUMN_VISIBILITY: ColumnVisibility = {
   gmailLoginStatus: true,
   employeeNumber: true,
   firefoxInstance: true,
+  firefoxGoogleLogin: true,
   museSync: true,
   museQuota: true,
   museCloudLink: true,
@@ -159,8 +168,14 @@ const RUN_CONFIG = {
   gmail: {
     label: 'Gmail - 登录 Google 账号',
     shortLabel: 'Gmail登录',
-    tooltip: '仅登录 Google 账号中心并核对邮箱，无需进入 Gmail',
+    tooltip: '仅登录 Google 账号中心并核对邮箱，无需进入 Gmail（使用 Chrome）',
     icon: { type: 'image', src: 'https://cdn.simpleicons.org/gmail/EA4335', alt: 'Gmail' } as RunIconSource,
+  },
+  firefox_gmail: {
+    label: '火狐 - 批量登录 Google 邮箱',
+    shortLabel: '火狐登录谷歌',
+    tooltip: '使用 Firefox 多容器批量自动登录 Google 邮箱（未分配火狐容器的账号会自动分配；自动填邮箱/密码/2FA，独立记录在「火狐邮箱登录」列）',
+    icon: { type: 'iconify', name: 'mdi:firefox', color: '#f97316' } as RunIconSource,
   },
   outlook: {
     label: 'Outlook - Chrome 自动登录邮箱',
@@ -300,6 +315,7 @@ const RUN_CONFIG = {
       alt: 'Change Password',
     } as RunIconSource,
   },
+  ...AI_EXTRA_RUN_CONFIG,
 } as const;
 type RunType = keyof typeof RUN_CONFIG;
 const ROW_RUN_ORDER: RunType[] = [
@@ -312,17 +328,40 @@ const ROW_RUN_ORDER: RunType[] = [
   'muse_reset',
   'google_2fa',
   'google_pwd',
-  'heygen',
-  'flow',
   'gmail',
+  'firefox_gmail',
   'outlook',
+  'flow',
+  'runninghub_G',
+  'runninghub',
+  'dola_G',
+  'chatgpt_G',
+  'chatgpt',
+  'dreamina_G',
+  'dreamina',
   'google',
   'email',
-  'dreamina',
-  'dreamina_G',
+  'heygen',
+  'heygen_email',
   'hailuo_G',
-  'dola_G',
-  'runninghub_G',
+  'grok_G',
+  'grok',
+  'kling_G',
+  'minimax_audio_G',
+  'elevenlabs_G',
+  'elevenlabs',
+  'vidu_G',
+  'vidu',
+  'pixverse_G',
+  'pixverse',
+  'byteplus_G',
+  'byteplus',
+  'runway_G',
+  'runway',
+  'colossyan_G',
+  'colossyan',
+  'leonardo_G',
+  'leonardo',
 ];
 const renderRunIcon = (icon: RunIconSource, size: number) => {
   if (icon.type === 'iconify') {
@@ -840,9 +879,17 @@ export default function Accounts() {
       localStorage.setItem('__ROW_HEIGHT__', String(val));
     } catch {}
   }, []);
-  const [layoutMode, setLayoutMode] = useState<'classic' | 'table' | 'detail'>(() => {
-    try { return (localStorage.getItem('__LAYOUT_MODE__') as any) || 'table'; } catch { return 'table'; }
+  const [layoutMode, setLayoutMode] = useState<'table' | 'detail'>(() => {
+    try {
+      const saved = localStorage.getItem('__LAYOUT_MODE__');
+      return saved === 'detail' ? 'detail' : 'table';
+    } catch {
+      return 'table';
+    }
   });
+  const handleLayoutModeChange = useCallback((mode: string) => {
+    setLayoutMode(mode === 'detail' ? 'detail' : 'table');
+  }, []);
   const [classicListPage, setClassicListPage] = useState(1);
   useEffect(() => { try { localStorage.setItem('__LAYOUT_MODE__', layoutMode); } catch { } }, [layoutMode]);
 
@@ -899,18 +946,6 @@ export default function Accounts() {
       }
     } catch {}
   }, [colSortField, colSortOrder]);
-
-  // 当切换到经典视图时清空表头排序以允许拖拽
-  useEffect(() => {
-    if (layoutMode === 'classic') {
-      setColSortField(null);
-      setColSortOrder(null);
-      try {
-        localStorage.removeItem('__COL_SORT_FIELD__');
-        localStorage.removeItem('__COL_SORT_ORDER__');
-      } catch {}
-    }
-  }, [layoutMode]);
 
   // 初始化排序状态（只在组件首次加载时执行一次）
   const [isSortInitialized, setIsSortInitialized] = useState(false);
@@ -1904,12 +1939,6 @@ export default function Accounts() {
     const lastPage = Math.max(1, Math.ceil(sortedData.length / CLASSIC_LIST_PAGE_SIZE));
     if (classicListPage > lastPage) setClassicListPage(lastPage);
   }, [classicListPage, sortedData.length]);
-  useEffect(() => {
-    if (layoutMode === 'classic' && viewMode === 'list' && userType === 'auto') {
-      loadVisibleAccountData(classicListPageData);
-    }
-  }, [classicListPageData, layoutMode, loadVisibleAccountData, userType, viewMode]);
-
   // 系统账号映射到新视图统一数据结构
   const systemAllData = useMemo(() => {
     return (sysProfilesView || []).map((p) => {
@@ -2055,7 +2084,7 @@ export default function Accounts() {
     return Array.from(set).sort();
   }, [metaMap]);
 
-  const shouldBuildGroupedRows = layoutMode === 'classic' && viewMode === 'group';
+  const shouldBuildGroupedRows = false;
 
   // —— 分组索引与渲染（仅经典分组模式启用）——
   const groupedIndex = useMemo(() => {
@@ -3766,22 +3795,14 @@ export default function Accounts() {
   }, [selectedRowKeys, metaMap]);
 
   const getCurrentCopyGroupName = useCallback(() => {
-    if (layoutMode !== 'classic') {
-      try {
-        const raw = String(localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部').trim();
-        if (!raw) return '全部';
-        return raw.startsWith('group:') ? raw.slice('group:'.length).trim() || '全部' : raw;
-      } catch {
-        return '全部';
-      }
+    try {
+      const raw = String(localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部').trim();
+      if (!raw) return '全部';
+      return raw.startsWith('group:') ? raw.slice('group:'.length).trim() || '全部' : raw;
+    } catch {
+      return '全部';
     }
-
-    if (viewMode === 'group') {
-      return getSelectedGroup();
-    }
-
-    return '全部';
-  }, [layoutMode, viewMode, getSelectedGroup]);
+  }, []);
 
   // 复制选中 TSV
   function copySelectedTSV() {
@@ -4541,31 +4562,23 @@ export default function Accounts() {
 
     let activeGroupName: string | undefined;
     let activeGroupAccountIds: number[] = [];
-    if (layoutMode !== 'classic') {
-      let sg = '全部';
-      try {
-        sg = localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部';
-      } catch {
-        sg = '全部';
-      }
-      if (sg.startsWith('group:')) {
-        const gName = sg.slice(6);
-        activeGroupName = gName;
-        activeGroupAccountIds = idsByGroup.get(gName) || [];
-      } else if (sg === 'ungrouped') {
-        activeGroupName = '未分组';
-        activeGroupAccountIds = ungroupedIds;
-      }
-    } else {
-      const cg = getSelectedGroup();
-      if (cg && cg !== '全部') {
-        activeGroupName = cg;
-        activeGroupAccountIds = cg === '未分组' ? ungroupedIds : idsByGroup.get(cg) || [];
-      }
+    let sg = '全部';
+    try {
+      sg = localStorage.getItem('__NV_SIDEBAR_GROUP__') || '全部';
+    } catch {
+      sg = '全部';
+    }
+    if (sg.startsWith('group:')) {
+      const gName = sg.slice(6);
+      activeGroupName = gName;
+      activeGroupAccountIds = idsByGroup.get(gName) || [];
+    } else if (sg === 'ungrouped') {
+      activeGroupName = '未分组';
+      activeGroupAccountIds = ungroupedIds;
     }
 
     return { accountGroups, activeGroupName, activeGroupAccountIds };
-  }, [firefoxModalOpen, data, groupList, groupSet, layoutMode, getAccountTags]);
+  }, [firefoxModalOpen, data, groupList, groupSet, getAccountTags]);
 
   // 实际下发运行任务
   async function dispatchRunAccounts(
@@ -4603,6 +4616,7 @@ export default function Accounts() {
       // Gmail / Outlook 仅登录对应邮箱账号；Muse 注册/邀请码/关联连接器/收集邀约码/数据控制固定操作 muse.ai，不跳转分组自定义网址
       if (
         type === 'gmail' ||
+        type === 'firefox_gmail' ||
         type === 'outlook' ||
         type === 'google_2fa' ||
         type === 'google_pwd' ||
@@ -4731,6 +4745,83 @@ export default function Accounts() {
       return;
     }
 
+    // 防误触：点击 Google 授权登录类任务时，如目标账号中包含非 @gmail.com 邮箱，二次确认并支持一键切到邮箱模式
+    if (GOOGLE_AUTH_RUN_TYPES.has(type)) {
+      const targetAccs = (data || []).filter((a: AccountData) => accountIDs.includes(Number(a.id)));
+      const nonGmails = targetAccs.filter((a) => getEmailKind(a.email) !== 'gmail');
+      if (nonGmails.length > 0) {
+        const gmailIds = targetAccs.filter((a) => getEmailKind(a.email) === 'gmail').map((a) => Number(a.id));
+        const platform = findPlatformByRunType(type);
+        const altEmailType = platform?.emailRunType as RunType | undefined;
+        const confirmRef = modal.confirm({
+          title: '检测到非 Gmail 邮箱，确认使用「谷歌登录」？',
+          width: 480,
+          content: (
+            <div style={{ fontSize: 13, lineHeight: 1.65 }}>
+              <div>
+                当前操作为 <strong style={{ color: '#2563eb' }}>{platform?.name || type} · 谷歌登录</strong>，
+                选中的 {targetAccs.length} 个账号中有 <strong>{nonGmails.length} 个</strong> 不是 <code>@gmail.com</code>：
+              </div>
+              <div
+                style={{
+                  marginTop: 8,
+                  maxHeight: 110,
+                  overflowY: 'auto',
+                  padding: '6px 10px',
+                  borderRadius: 6,
+                  background: '#f8fafc',
+                  border: '1px solid #e2e8f0',
+                  fontFamily: 'monospace',
+                  fontSize: 12,
+                }}
+              >
+                {nonGmails.slice(0, 12).map((a) => (
+                  <div key={a.id}>{a.email}</div>
+                ))}
+                {nonGmails.length > 12 && <div>… 等共 {nonGmails.length} 个</div>}
+              </div>
+            </div>
+          ),
+          footer: () => (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8, marginTop: 14 }}>
+              <Button onClick={() => confirmRef.destroy()}>取消</Button>
+              {altEmailType && (
+                <Button
+                  style={{ borderColor: '#fdba74', color: '#ea580c', background: '#fff7ed' }}
+                  onClick={() => {
+                    confirmRef.destroy();
+                    void dispatchRunAccounts(altEmailType, accountIDs);
+                  }}
+                >
+                  改走 {platform?.shortName} 邮箱注册
+                </Button>
+              )}
+              <Button
+                onClick={() => {
+                  confirmRef.destroy();
+                  void dispatchRunAccounts(type, accountIDs);
+                }}
+              >
+                全部照常执行
+              </Button>
+              {gmailIds.length > 0 && (
+                <Button
+                  type="primary"
+                  onClick={() => {
+                    confirmRef.destroy();
+                    void dispatchRunAccounts(type, gmailIds);
+                  }}
+                >
+                  仅对 {gmailIds.length} 个 Gmail 执行
+                </Button>
+              )}
+            </div>
+          ),
+        });
+        return;
+      }
+    }
+
     await dispatchRunAccounts(type, accountIDs);
   }
   const handleRunClick = useCallback(async (runType: RunType, idsOverride?: number[]) => {
@@ -4841,11 +4932,34 @@ export default function Accounts() {
           </Tooltip>
         )}
         {ffStatusBindings[String(rec.id)] && (
-          <Tooltip title={`Firefox 容器：${ffStatusBindings[String(rec.id)].ffInstanceId} / ${ffStatusBindings[String(rec.id)].containerName}；Muse ${ffStatusBindings[String(rec.id)].museSyncedAt ? '已记录同步登录' : '尚无同步登录记录'}`}>
-            <Tag color={ffStatusBindings[String(rec.id)].museSyncedAt ? 'green' : 'orange'} style={{ ...uniformTagStyle, fontSize: 10.5, paddingInline: 4 }}>
-              🦊 {ffStatusBindings[String(rec.id)].ffInstanceId} · Muse{ffStatusBindings[String(rec.id)].museSyncedAt ? '已同步' : '未确认'}
-            </Tag>
-          </Tooltip>
+          <>
+            <Tooltip title={`Firefox 容器：${ffStatusBindings[String(rec.id)].ffInstanceId} / ${ffStatusBindings[String(rec.id)].containerName}；Google 邮箱 ${ffStatusBindings[String(rec.id)].googleLoginStatus === 'logged_in' || (!ffStatusBindings[String(rec.id)].googleLoginStatus && ffStatusBindings[String(rec.id)].googleLoggedInAt) ? '已登录' : ffStatusBindings[String(rec.id)].googleLoginStatus === 'login_required' ? '未登录' : '未确认'}`}>
+              <Tag
+                color={
+                  ffStatusBindings[String(rec.id)].googleLoginStatus === 'logged_in' ||
+                  (!ffStatusBindings[String(rec.id)].googleLoginStatus && ffStatusBindings[String(rec.id)].googleLoggedInAt)
+                    ? 'cyan'
+                    : ffStatusBindings[String(rec.id)].googleLoginStatus === 'login_required'
+                      ? 'red'
+                      : 'default'
+                }
+                style={{ ...uniformTagStyle, fontSize: 10.5, paddingInline: 4 }}
+              >
+                🦊 邮箱
+                {ffStatusBindings[String(rec.id)].googleLoginStatus === 'logged_in' ||
+                (!ffStatusBindings[String(rec.id)].googleLoginStatus && ffStatusBindings[String(rec.id)].googleLoggedInAt)
+                  ? '已登录'
+                  : ffStatusBindings[String(rec.id)].googleLoginStatus === 'login_required'
+                    ? '未登录'
+                    : '未确认'}
+              </Tag>
+            </Tooltip>
+            <Tooltip title={`Firefox 容器：${ffStatusBindings[String(rec.id)].ffInstanceId} / ${ffStatusBindings[String(rec.id)].containerName}；Muse ${ffStatusBindings[String(rec.id)].museSyncedAt ? '已记录同步登录' : '尚无同步登录记录'}`}>
+              <Tag color={ffStatusBindings[String(rec.id)].museSyncedAt ? 'green' : 'orange'} style={{ ...uniformTagStyle, fontSize: 10.5, paddingInline: 4 }}>
+                🦊 {ffStatusBindings[String(rec.id)].ffInstanceId} · Muse{ffStatusBindings[String(rec.id)].museSyncedAt ? '已同步' : '未确认'}
+              </Tag>
+            </Tooltip>
+          </>
         )}
         {(() => {
           const qd = formatQuotaDisplay(museWorkerByAccount[String(rec.id)]?.quota);
@@ -5226,30 +5340,33 @@ export default function Accounts() {
   }, [viewMode]);
 
   const RowActions = React.memo(function RowActions({ id }: { id: number }) {
+    const rec = (data || []).find((a: AccountData) => a.id === id);
     return (
-      <Space size={2}>
-        {ROW_RUN_ORDER.map((type) => {
-          const config = effectiveRunConfig[type];
-          return (
-            <Tooltip key={type} title={config.tooltip}>
-              <Button
-                size="small"
-                type="text"
-                className="btn-plain btn-char btn-compact"
-                style={{ minWidth: 24, padding: '0 2px', fontSize: 12, fontWeight: 500 }}
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  await runAccountsByIDs(type, [id]);
-                  await silentRefreshOpenStates();
-                  setTimeout(silentRefreshOpenStates, 1200);
-                }}
-              >
-                {config.shortLabel}
-              </Button>
-            </Tooltip>
-          );
-        })}
-      </Space>
+      <Dropdown
+        trigger={['click']}
+        menu={{
+          items: buildGroupedRunMenuItems({
+            email: rec?.email,
+            runConfig: effectiveRunConfig,
+            runFlag: Boolean(settings?.runFlag),
+            onRun: async (type) => {
+              await runAccountsByIDs(type as RunType, [id]);
+              await silentRefreshOpenStates();
+              setTimeout(silentRefreshOpenStates, 1200);
+            },
+          }),
+        }}
+      >
+        <Button
+          size="small"
+          type="text"
+          className="btn-plain btn-char btn-compact"
+          style={{ minWidth: 52, padding: '0 6px', fontSize: 12, fontWeight: 500 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          运行 ▾
+        </Button>
+      </Dropdown>
     );
   });
 
@@ -5455,21 +5572,15 @@ export default function Accounts() {
   };
 
   const getOpenGroupByCurrentLayout = useCallback((): string => {
-    // 新视图（table/detail）使用侧边栏分组；仅当选中的是 group:xxx 时才参与默认链接策略
-    if (layoutMode !== 'classic') {
-      try {
-        const raw = String(localStorage.getItem('__NV_SIDEBAR_GROUP__') || '').trim();
-        if (!raw.startsWith('group:')) return '';
-        const g = raw.slice('group:'.length).trim();
-        return g && g !== '全部' && g !== '未分组' && g !== '系统用户' ? g : '';
-      } catch {
-        return '';
-      }
+    try {
+      const raw = String(localStorage.getItem('__NV_SIDEBAR_GROUP__') || '').trim();
+      if (!raw.startsWith('group:')) return '';
+      const g = raw.slice('group:'.length).trim();
+      return g && g !== '全部' && g !== '未分组' && g !== '系统用户' ? g : '';
+    } catch {
+      return '';
     }
-
-    // 经典视图沿用原有分组选择
-    return viewMode === 'group' ? getSelectedGroup() : '';
-  }, [layoutMode, viewMode]);
+  }, []);
 
   // NOTE: 不能在此处 early return，因为后续还有 useCallback hooks（React 规则：hooks 数量不能在渲染间变化）
   // isLoading 的处理移至 JSX return 中条件渲染
@@ -6240,8 +6351,12 @@ export default function Accounts() {
       style={{
         display: 'flex',
         flexDirection: 'column',
-        height: '100%',
-        padding: '6px',
+        height: '100vh',
+        maxHeight: '100vh',
+        minHeight: 0,
+        overflow: 'hidden',
+        padding: 0,
+        boxSizing: 'border-box',
         ['--row-height-compact' as any]: `${rowHeight}px`,
         ['--row-height-regular' as any]: `${rowHeight}px`,
         ['--thumb-size' as any]: `${thumbSize}px`,
@@ -6251,7 +6366,16 @@ export default function Accounts() {
       {isLoading && (
         <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 400 }}><Spin size="large" /></div>
       )}
-      <div style={{ display: isLoading ? 'none' : 'contents' }}>
+      <div
+        style={{
+          display: isLoading ? 'none' : 'flex',
+          flexDirection: 'column',
+          flex: 1,
+          minHeight: 0,
+          height: '100%',
+          overflow: 'hidden',
+        }}
+      >
       {msgHolder}
       {modalHolder}
       <CopyExtensionsModal
@@ -6645,17 +6769,15 @@ export default function Accounts() {
       {/* 系统用户：批量编辑标签（已移至 GroupSplitLayoutInner 内部以使用其作用域变量） */}
 
       {/* ===== 顶级分组管理 Modal（table / detail 模式使用） ===== */}
-      {layoutMode !== 'classic' && (
-        <TopLevelGroupModal
-          open={quickGroupModalOpen}
-          onClose={() => setQuickGroupModalOpen(false)}
-          groupList={groupList}
-          writeGroups={writeGroups}
-          readGroups={readGroups}
-          onUpdateGroup={handleUpdateSidebarGroup}
-          appMessage={appMessage}
-        />
-      )}
+      <TopLevelGroupModal
+        open={quickGroupModalOpen}
+        onClose={() => setQuickGroupModalOpen(false)}
+        groupList={groupList}
+        writeGroups={writeGroups}
+        readGroups={readGroups}
+        onUpdateGroup={handleUpdateSidebarGroup}
+        appMessage={appMessage}
+      />
 
       {/* ===== 新UI视图（完整替换） ===== */}
       {layoutMode === 'table' && (
@@ -6718,7 +6840,7 @@ export default function Accounts() {
           onSearchTextChange={setSearchText}
           onSearch={handleSearch}
           layoutMode={layoutMode}
-          onLayoutModeChange={(m) => setLayoutMode(m as any)}
+          onLayoutModeChange={handleLayoutModeChange}
           accountType={userType}
           onAccountTypeChange={setUserType}
           addAccountModal={<AddAccountsModal />}
@@ -6900,7 +7022,7 @@ export default function Accounts() {
           onSearchTextChange={setSearchText}
           onSearch={handleSearch}
           layoutMode={layoutMode}
-          onLayoutModeChange={(m) => setLayoutMode(m as any)}
+          onLayoutModeChange={handleLayoutModeChange}
           accountType={userType}
           onAccountTypeChange={setUserType}
           addAccountModal={<AddAccountsModal />}
@@ -6990,618 +7112,6 @@ export default function Accounts() {
         />
       )}
 
-      {/* ===== 经典 UI（原有工具栏+内容） ===== */}
-      {layoutMode === 'classic' && (<>
-        {/* 顶部工具栏 */}
-        <div style={{ marginBottom: 8 }}>
-          <div style={{ display: 'flex', justifyContent: 'flex-start', marginBottom: 0, height: 20, marginLeft: -18, marginTop: -18 }}>
-            <Button
-              type="text"
-              size="small"
-              className="text-subtle btn-transparent-force"
-              icon={<Icon icon={isToolbarCollapsed ? "mdi:chevron-up" : "mdi:chevron-down"} width={22} />}
-              onClick={() => setIsToolbarCollapsed(!isToolbarCollapsed)}
-              title={isToolbarCollapsed ? '展开功能区' : '收起功能区'}
-              style={{ minWidth: 10, height: 10, padding: 0 }}
-            />
-          </div>
-          <div style={{ display: isToolbarCollapsed ? 'none' : 'block' }}>
-            <Flex justify="space-between" align="center">
-              <div style={{ width: '100%' }}>
-                <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                  {/* 第1行 */}
-                  <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
-                    <Space wrap>
-                      {/* 按钮类 */}
-                      <AddAccountsModal />
-
-                      <Popover
-                        trigger="click"
-                        content={
-                          <div style={{ maxHeight: 320, overflow: 'auto', padding: 6 }}>
-                            <Checkbox.Group
-                              value={tagFilter}
-                              onChange={(vals) => setTagFilter(vals as string[])}
-                              style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                            >
-                              {allTags.map(t => <Checkbox key={t} value={t}>{t}</Checkbox>)}
-                            </Checkbox.Group>
-                            <Divider />
-                            <Space wrap>
-                              <span className={"text-muted"}>匹配方式：</span>
-                              <Switch checked={tagMode === 'all'} onChange={(v) => setTagMode(v ? 'all' : 'any')} />
-                              <span>{tagMode === 'all' ? '全部匹配' : '任意匹配'}</span>
-                              <Button size="small" onClick={() => setTagFilter([])}>清空</Button>
-                              <Button size="small" onClick={() => setTagFilter(allTags.slice(0, 400))}>全选</Button>
-                            </Space>
-                          </div>
-                        }
-                      >
-                        <Button icon={<Icon icon="mdi:filter" />}>筛选{tagFilter.length ? `（${tagFilter.length}）` : ''}</Button>
-                      </Popover>
-                      <Button type="link" icon={<Icon icon="mdi:filter-off" />} onClick={() => setTagFilter([])}>清空筛选</Button>
-                      <Divider type="vertical" />
-                      <Dropdown
-                        menu={{
-                          items: [
-                            { key: 'export', label: '导出配置', icon: <Icon icon="mdi:export" />, onClick: exportAllConfig },
-                            { key: 'import', label: '导入配置', icon: <Icon icon="mdi:import" />, onClick: handleImportFile },
-                          ]
-                        }}
-                      >
-                        <Button size="small" icon={<Icon icon="mdi:cog-outline" />}>
-                          配置 <Icon icon="mdi:chevron-down" />
-                        </Button>
-                      </Dropdown>
-                      <Tooltip title="查看使用历史与统计">
-                        <Button
-                          size="small"
-                          icon={<Icon icon="mdi:chart-line" />}
-                          onClick={() => setUsageHistoryOpen(true)}
-                        >
-                          统计
-                        </Button>
-                      </Tooltip>
-                      <Tooltip title={extensionsCollapsed ? "展开插件图标" : "折叠插件图标"}>
-                        <Button
-                          size="small"
-                          type={extensionsCollapsed ? "default" : "primary"}
-                          icon={<Icon icon={extensionsCollapsed ? "mdi:puzzle-outline" : "mdi:puzzle"} />}
-                          onClick={() => {
-                            const newVal = !extensionsCollapsed;
-                            setExtensionsCollapsed(newVal);
-                            localStorage.setItem('__EXTENSIONS_COLLAPSED__', String(newVal));
-                          }}
-                        >
-                          {extensionsCollapsed ? '展开' : '插件'}
-                        </Button>
-                      </Tooltip>
-                      <Popover
-                        trigger="click"
-                        placement="bottomLeft"
-                        content={
-                          <div style={{ width: 240, padding: '8px 4px' }}>
-                            <div style={{ fontWeight: 600, marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span>行高调整</span>
-                              <span style={{ fontSize: 12, color: 'var(--text-subtle)', fontWeight: 'normal' }}>{rowHeight}px</span>
-                            </div>
-                            
-                            <div style={{ marginBottom: 12 }}>
-                              <div style={{ fontSize: 12, color: 'var(--text-subtle)', marginBottom: 6 }}>预设档位</div>
-                              <div style={{ display: 'flex', gap: 4 }}>
-                                {[
-                                  { label: '紧凑', value: 34 },
-                                  { label: '标准', value: 44 },
-                                  { label: '宽松', value: 60 },
-                                  { label: '超宽', value: 80 }
-                                ].map(preset => (
-                                  <Button
-                                    key={preset.value}
-                                    size="small"
-                                    type={rowHeight === preset.value ? 'primary' : 'default'}
-                                    onClick={() => handleRowHeightChange(preset.value)}
-                                    style={{ flex: 1, padding: 0 }}
-                                  >
-                                    {preset.label}
-                                  </Button>
-                                ))}
-                              </div>
-                            </div>
-
-                            <div>
-                              <div style={{ fontSize: 12, color: 'var(--text-subtle)', marginBottom: 4 }}>自定义滑杆</div>
-                              <Slider
-                                min={30}
-                                max={230}
-                                value={rowHeight}
-                                onChange={handleRowHeightChange}
-                                tooltip={{ formatter: (val) => `${val}px` }}
-                              />
-                            </div>
-                          </div>
-                        }
-                      >
-                        <Button
-                          size="small"
-                          icon={<Icon icon="mdi:format-line-spacing" />}
-                        >
-                          行高 ({rowHeight}px)
-                        </Button>
-                      </Popover>
-                    </Space >
-                    <Space wrap align="center">
-                      {/* 布局模式切换 */}
-                      <div className="layout-mode-switch">
-                        <Tooltip title="经典视图">
-                          <button
-                            className="layout-mode-btn layout-mode-btn--active"
-                            onClick={() => setLayoutMode('classic')}
-                          >
-                            <Icon icon="mdi:view-list" width={16} />
-                          </button>
-                        </Tooltip>
-                        <Tooltip title="全宽表格">
-                          <button
-                            className="layout-mode-btn"
-                            onClick={() => setLayoutMode('table')}
-                          >
-                            <Icon icon="mdi:table" width={16} />
-                          </button>
-                        </Tooltip>
-                        <Tooltip title="三栏详情">
-                          <button
-                            className="layout-mode-btn"
-                            onClick={() => setLayoutMode('detail')}
-                          >
-                            <Icon icon="mdi:view-column" width={16} />
-                          </button>
-                        </Tooltip>
-                      </div>
-                      <Space>
-                        <span>运行开关：</span>
-                        <Switch checked={settings?.runFlag} onChange={(checked) => { window.db.Settings.updateRunFlag(checked).then(() => mutateSettings()); }} />
-                      </Space>
-                      <Space.Compact style={{ width: 200 }}>
-                        <Input
-                          placeholder="搜索邮箱/状态/信息/标签/备注"
-                          allowClear
-                          prefix={<SearchOutlined />}
-                          value={searchText}
-                          onChange={(e) => setSearchText(e.target.value)}
-                          onPressEnter={(e) => handleSearch(e.currentTarget.value)}
-                        />
-                        <Button type="primary" onClick={() => handleSearch(searchText)}>
-                          搜索
-                        </Button>
-                      </Space.Compact>
-                    </Space>
-                  </Space >
-
-                  {/* 第2行 */}
-                  <Space wrap size="small" align="center" >
-                    <Space size="small">
-                      <Dropdown
-                        menu={{
-                          items: [
-                            { key: 'all', label: '全选', onClick: onSelectAll },
-                            { key: 'invert', label: '反选', onClick: onInvert },
-                            { key: 'clear', label: '清空选择', onClick: onClear },
-                          ]
-                        }}
-                      >
-                        <Button icon={<Icon icon="mdi:checkbox-multiple-marked-outline" />}>
-                          全局选择 <Icon icon="mdi:chevron-down" />
-                        </Button>
-                      </Dropdown>
-
-                      <div className="nv-preset-links-wrap">
-                        <Select
-                          mode="multiple"
-                          allowClear
-                          showSearch
-                          optionFilterProp="label"
-                          maxTagCount="responsive"
-                          placeholder="🔗 跟随分组（默认）"
-                          style={{ minWidth: 165, maxWidth: 260 }}
-                          value={parseActivePresetLinkIds(activePresetId).filter((id) => presetLinks.some((p) => p.id === id))}
-                          onChange={(vals) => {
-                            const next = serializeActivePresetLinkIds(Array.isArray(vals) ? vals : []);
-                            setActivePresetId(next);
-                            setActivePresetLinkId(next);
-                          }}
-                          variant="borderless"
-                          popupMatchSelectWidth={false}
-                          options={presetLinks.map(p => ({ label: p.name, value: p.id }))}
-                        />
-                        <Tooltip title="配置预设链接">
-                          <button
-                            onClick={() => setPresetModalOpen(true)}
-                          >
-                            <Icon icon="mdi:link-plus" width={14} />
-                          </button>
-                        </Tooltip>
-                      </div>
-                      <Button
-                        icon={<Icon icon="mdi:window-open" />}
-                        disabled={!hasSelection}
-                        onClick={async () => {
-                          const ids = selectedRowKeys.map(Number);
-                          if (!ids.length) return msg.warning('请先勾选账号');
-                          const map = getGroupUrlMap();
-                          const currentGroup = viewMode === 'group' ? getSelectedGroup() : '';
-                          const urlMap = resolveOpeningUrls(ids, currentGroup, map);
-
-                          const notRegistered = await IPC.send('openBrowsersByIds', ids, urlMap);
-                          if (notRegistered.length) msg.warning(`有 ${notRegistered.length} 个账号已阻止打开`);
-                          await silentRefreshOpenStates();
-                          setTimeout(() => { silentRefreshOpenStates(); }, 800);
-                        }}
-                      >
-                        打开选中
-                      </Button>
-                      {userType === 'auto' && (
-                        <Button
-                          icon={<Icon icon="mdi:close-circle-outline" />}
-                          danger
-                          disabled={!hasSelection}
-                          onClick={async () => {
-                            const ids = selectedRowKeys.map(Number);
-                            if (!ids.length) return msg.warning('请先勾选账号');
-                            await IPC.send('closeBrowsersByIds', ids);
-                            await silentRefreshOpenStates();
-                            setTimeout(() => { silentRefreshOpenStates(); }, 700);
-                          }}
-                        >
-                          关闭选中
-                        </Button>
-                      )}
-                      <Button
-                        danger={miniSwitcher.open}
-                        icon={<Icon icon={miniSwitcher.open ? 'mdi:close-circle-outline' : 'mdi:dock-window'} />}
-                        onClick={() => miniSwitcher.toggleMini().catch(error => msg.error(String(error)))}
-                      >
-                        {miniSwitcher.open ? '关闭 Mini 悬浮窗' : '打开 Mini 悬浮窗'}
-                      </Button>
-                      <Tooltip title="管理 Muse 的 Firefox 多容器；账号列表普通打开使用 Chrome">
-                        <Button
-                          style={{ borderColor: '#fa8c16', color: '#d46b08' }}
-                          onClick={() => openFirefoxPoolModal('instances', 'tempmail')}
-                        >
-                          🦊 火狐容器{Object.keys(ffBindings).length > 0 ? ` (${Object.keys(ffBindings).length})` : ''}
-                        </Button>
-                      </Tooltip>
-                      <Tooltip title="火狐多容器 Outlook 账密+2FA 批量注册 Muse（先登 Outlook 再注 Muse 并自动收码入库）">
-                        <Button
-                          style={{ borderColor: '#0284c7', color: '#0369a1' }}
-                          onClick={() => openFirefoxPoolModal('batch_signup', 'outlook')}
-                        >
-                          📧 Outlook 注册
-                        </Button>
-                      </Tooltip>
-                      <Tooltip title="批量查询 Muse 使用额度并显示在列表中：勾选账号会自动分批打开未开窗口、查完自动关闭（已开着的保留）；未勾选则查全部在线账号（单次最多 30 个）">
-                        <Button
-                          loading={checkingMuseQuota}
-                          onClick={() => void handleCheckMuseQuota()}
-                        >
-                          📊 查Muse额度
-                        </Button>
-                      </Tooltip>
-                      <Button danger type="text" icon={<Icon icon="mdi:delete" />} onClick={handleDeleteSelected}>删除所选</Button>
-                      <Button
-                        icon={<Icon icon="mdi:tag-multiple-outline" />}
-                        disabled={!hasSelection}
-                        onClick={async () => {
-                          const ids = selectedRowKeys.map(Number);
-                          if (!ids.length) return msg.warning('请先勾选账号');
-                          await loadCandidateTags();
-                          setBatchOpen(true);
-                        }}
-                      >
-                        批量编辑标签
-                      </Button>
-                      <Button
-                        icon={<Icon icon="mdi:puzzle-plus-outline" style={{ color: '#7c3aed' }} />}
-                        disabled={!hasSelection}
-                        onClick={handleOpenBatchInstallExt}
-                      >
-                        批量装插件
-                      </Button>
-                      <Dropdown
-                        menu={{
-                          items: [
-                            {
-                              key: 'checkLogin',
-                              label: '检测会话有效性(离线)',
-                              onClick: () => handleCheckLoginStatusByUserType()
-                            },
-                            { type: 'divider' },
-                            {
-                              key: 'batchExt',
-                              label: '批量安装插件',
-                              onClick: handleOpenBatchInstallExt
-                            },
-                            {
-                              key: 'enableDevMode',
-                              label: '开启扩展开发者模式',
-                              onClick: () => { void handleEnableChromeDevMode(); }
-                            },
-                            {
-                              key: 'copyExt',
-                              label: '批量复制插件',
-                              onClick: () => {
-                                if (!selectedRowKeys.length) return msg.warning('请先勾选账号');
-                                setCopyExtensionsOpen(true);
-                              }
-                            },
-                            {
-                              key: 'usageHistory',
-                              label: '📊 使用历史与统计',
-                              onClick: () => {
-                                setUsageHistoryOpen(true);
-                              }
-                            },
-                            {
-                              key: 'selected',
-                              label: '复制选中邮箱数据',
-                              onClick: copySelectedTSV
-                            },
-                            { type: 'divider' },
-                            {
-                              key: 'clearAllNotes',
-                              label: '🗑️ 清空所有备注',
-                              danger: true,
-                              onClick: async () => {
-                                Modal.confirm({
-                                  title: '确认清空所有备注？',
-                                  content: '此操作将清空所有账号的备注信息，不可恢复！',
-                                  okText: '确认清空',
-                                  okType: 'danger',
-                                  cancelText: '取消',
-                                  onOk: async () => {
-                                    try {
-                                      const allIds = Object.keys(metaMap).map(Number);
-                                      for (const id of allIds) {
-                                        const meta = metaMap[id];
-                                        if (meta?.note) {
-                                          await IPC.send('setAccountMeta', { id, tags: meta.tags, note: '' });
-                                        }
-                                      }
-                                      setMetaMap(prev => {
-                                        const newMap = { ...prev };
-                                        for (const id of allIds) {
-                                          if (newMap[id]) {
-                                            newMap[id] = { ...newMap[id], note: '' };
-                                          }
-                                        }
-                                        return newMap;
-                                      });
-                                      msg.success('已清空所有备注');
-                                    } catch (e) {
-                                      msg.error('清空失败: ' + String(e));
-                                    }
-                                  }
-                                });
-                              }
-                            }
-                          ]
-                        }}
-                        disabled={!hasSelection}
-                      >
-                        <Button type="primary" icon={<Icon icon="mdi:content-copy" />}>
-                          复制数据 <Icon icon="mdi:chevron-down" />
-                        </Button>
-                      </Dropdown>
-                    </Space>
-                    <Divider type="vertical" style={{ height: 32 }} />
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 12,
-                        padding: '6px 12px',
-                        borderRadius: 10,
-                        border: '1px solid rgba(64, 120, 255, 0.25)',
-                        background: 'rgba(64, 120, 255, 0.08)',
-                      }}
-                    >
-                      <Icon icon="mdi:play-circle-outline" width={26} height={26} style={{ color: 'var(--color-primary)' }} />
-                      <Tooltip title="选择账号后点击对应任务">
-                        <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>批量注册</span>
-                      </Tooltip>
-                      <Space size={8} wrap>
-                        {ROW_RUN_ORDER.map((type) => {
-                          const config = effectiveRunConfig[type];
-                          return (
-                            <Tooltip key={type} title={config.tooltip}>
-                              <Button
-                                size="middle"
-                                type="primary"
-                                ghost
-                                shape="round"
-                                icon={renderRunIcon(config.icon, 22)}
-                                disabled={!settings?.runFlag || !hasSelection}
-                                loading={isWaitToRun}
-                                onClick={() => handleRunClick(type)}
-                              >
-                                {config.shortLabel}
-                              </Button>
-                            </Tooltip>
-                          );
-                        })}
-                        <Tooltip title="随时查看、复制、导出已收集的 Muse 邀约码及管理待兑现邀请码池">
-                          <Button
-                            size="middle"
-                            shape="round"
-                            icon={<Icon icon="mdi:ticket-percent-outline" width={18} />}
-                            onClick={() =>
-                              setMuseInviteModalState({
-                                open: true,
-                                tab: 'collect',
-                                targetIds: selectedRowKeys.map(Number),
-                              })
-                            }
-                          >
-                            邀约码库
-                          </Button>
-                        </Tooltip>
-                        {renderMuseAutoClosePopover('middle', true)}
-                      </Space>
-                    </div>
-                  </Space >
-                </Space >
-              </div >
-            </Flex>
-          </div>
-        </div>
-        <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
-          {viewMode === 'group' ? (
-            <GroupSplitLayout
-              candidateBk={candidateBk}
-              candidateGrp={candidateGrp}
-              defaultPageSize={settings?.defaultPageSize}
-              columnVisibility={columnVisibility}
-              toggleColumnVisibility={toggleColumnVisibility}
-              onlyNotRunToday={onlyNotRunToday}
-              setOnlyNotRunToday={setOnlyNotRunToday}
-              setForceUpdateCounter={setForceUpdateCounter}
-              sortedData={sortedData}
-              groupedRows={groupedRows}
-              metaMap={metaMap}
-              setMetaMap={setMetaMap}
-              selectedRowKeys={selectedRowKeys}
-              setSelectedRowKeys={setSelectedRowKeys}
-              userType={userType}
-              setUserType={setUserType}
-              groupList={groupList}
-              writeGroups={writeGroups}
-              groupSet={groupSet}
-              getAccountTags={getAccountTags}
-              isAccountInNamedGroup={isAccountInNamedGroup}
-              getGroupMemberCount={getGroupMemberCount}
-              updateSelectionByGroup={updateSelectionByGroup}
-              saveCollapse={saveCollapse}
-              collapsed={collapsed}
-              RenderRowCard={RenderRowCard}
-              RenderRowCompact={RenderRowCompact}
-              isCompact={isCompact}
-              onVisibleAccountsChange={loadVisibleAccountData}
-            />
-          ) : (
-            // 列表模式：支持拖拽排序
-            <div>
-            <DragDropContext onDragEnd={handleDragEnd}>
-              <Droppable droppableId="accounts-list">
-                {(provided, snapshot) => (
-                  <div
-                    ref={provided.innerRef}
-                    {...provided.droppableProps}
-                    style={{
-                      backgroundColor: snapshot.isDraggingOver ? '#f0f8ff' : 'transparent',
-                      transition: 'background-color 0.2s ease',
-                      minHeight: '200px',
-                      padding: '0px'
-                    }}
-                  >
-                    {(() => {
-                      const renderData = classicListPageData;
-                      if (!renderData.length) {
-                        return (
-                          <div style={{ textAlign: 'center', padding: '40px' }} className={"text-subtle"}>
-                            {searchText ? '没有找到匹配的数据' : '暂无数据'}
-                          </div>
-                        );
-                      }
-
-                      return renderData.map((rec: any, index: number) => (
-                        <Draggable
-                          key={rec.id}
-                          draggableId={String(rec.id)}
-                          index={index}
-                          isDragDisabled={isDragDisabled}
-                        >
-                          {(provided, snapshot) => (
-                            <div
-                              ref={provided.innerRef}
-                              {...provided.draggableProps}
-                              style={{
-                                ...provided.draggableProps.style,
-                                backgroundColor: selectedRowKeys.includes(rec.id) ? '#c3f1ffff' : 'white',
-                                border: selectedRowKeys.includes(rec.id) ? '1px solid #dcffdcff' : '1px solid #f0f0f0',
-                                borderBottom: '1px solid #f0f0f0',
-                                marginBottom: '1px',
-                                padding: '2px 4px',
-                                transform: snapshot.isDragging
-                                  ? provided.draggableProps.style?.transform
-                                  : 'none',
-                                position: 'relative'
-                              }}
-                              data-debug-selected={selectedRowKeys.includes(rec.id)}
-                              data-debug-keys={JSON.stringify(selectedRowKeys)}
-                            >
-                              {/* 拖拽手柄 */}
-                              <div
-                                {...provided.dragHandleProps}
-                                style={{
-                                  position: 'absolute',
-                                  left: '2px',
-                                  top: '50%',
-                                  transform: 'translateY(-50%)',
-                                  cursor: 'grab',
-                                  color: 'var(--text-subtle)',
-                                  fontSize: '12px',
-                                  zIndex: 10,
-                                  padding: '0px'
-                                }}
-                                title="拖拽排序"
-                              >
-                                ⋮⋮
-                              </div>
-
-                              {/* 复选框 */}
-                              <div style={{ position: 'absolute', left: '20px', top: '50%', transform: 'translateY(-50%)', zIndex: 10 }}>
-                                <Checkbox
-                                  checked={selectedRowKeys.includes(rec.id)}
-                                  onChange={(e) => {
-                                    const checked = e.target.checked;
-                                    setSelectedRowKeys(prev =>
-                                      checked
-                                        ? [...prev, rec.id]
-                                        : prev.filter(key => key !== rec.id)
-                                    );
-                                  }}
-                                />
-                              </div>
-
-                              {/* 账号内容 */}
-                              <div style={{ paddingLeft: '44px' }}>
-                                {isCompact ? RenderRowCompact(rec, columnVisibility, getSelectedGroup()) : RenderRowCard(rec, columnVisibility, getSelectedGroup())}
-                              </div>
-                            </div>
-                          )}
-                        </Draggable>
-                      ));
-                    })()}
-                    {provided.placeholder}
-                  </div>
-                )}
-              </Droppable>
-            </DragDropContext>
-            {sortedData.length > CLASSIC_LIST_PAGE_SIZE && (
-              <div style={{ display: 'flex', justifyContent: 'center', padding: '10px 0' }}>
-                <Pagination
-                  size="small"
-                  current={classicListPage}
-                  pageSize={CLASSIC_LIST_PAGE_SIZE}
-                  total={sortedData.length}
-                  showSizeChanger={false}
-                  onChange={setClassicListPage}
-                />
-              </div>
-            )}
-            </div>
-          )}
-        </div>
-      </>)}
       </div>
     </div >
   );

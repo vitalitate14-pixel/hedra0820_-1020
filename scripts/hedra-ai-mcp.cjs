@@ -43,7 +43,7 @@ function callApi(name, body) {
           'Content-Length': data.length,
           Authorization: 'Bearer ' + cfg.token,
         },
-        timeout: 60000,
+        timeout: 90000,
       },
       (res) => {
         let raw = '';
@@ -363,8 +363,7 @@ const TOOLS = [
         templates: { type: 'array', items: { type: 'string' } },
         patch: {
           type: 'object',
-          description:
-            '修改配置对象。batch_send_config 可传字段：concurrency(并发窗口数1~20)、pipelineSend(false=严格好一个关一个)、maxOpenWindows(流水线总窗口上限)、keepAlreadyOpenWindows(false=发完把原本已开的窗口也关掉)、keepFailedOpenAfterFinalRetry(false=重试失败也关窗)、noWaitReply(true=发完就走)、closeDelaySec(关窗前复核秒数)、autoRetryRounds(自动重试轮数)',
+          description: 'update_settings 修改 Muse 群控设置（如背景开窗、自动连接、提醒阈值等）',
         },
         confirm: { type: 'boolean', description: '破坏性操作需先征得用户同意再传 true' },
       },
@@ -402,12 +401,11 @@ const TOOLS = [
         patch: {
           type: 'object',
           description:
-            '修改配置对象。batch_send_config 可传字段：concurrency(并发窗口数1~20)、pipelineSend(false=严格好一个关一个)、maxOpenWindows(流水线总窗口上限)、keepAlreadyOpenWindows(false=发完把原本已开的窗口也关掉)、keepFailedOpenAfterFinalRetry(false=重试失败也关窗)、noWaitReply(true=发完就走)、closeDelaySec(关窗前复核秒数)、autoRetryRounds(自动重试轮数)',
+            '修改配置对象。batch_send_config 可传：concurrency(并发窗口数1~20)、pipelineSend(false=严格好一个关一个)、maxOpenWindows(流水线总窗口上限)、keepAlreadyOpenWindows(false=发完把原本已开的窗口也关掉)、keepFailedOpenAfterFinalRetry(false=重试失败也关窗)、noWaitReply(true=发完就走)、closeDelaySec(关窗前复核秒数)、autoRetryRounds(自动重试轮数)；patrol_config / auto_assign_config 传对应配置字段',
         },
         config: {
           type: 'object',
-          description:
-            'batch_signup_start 配置对象：支持 mode("tempmail"|"outlook")、outlookAccounts([{email,password,twoFactorCode?}])、skipBoundOutlook(boolean)、totalCount、instanceCount、perInstanceConcurrency、autoRedeemInvite 等',
+          description: 'patrol_start / auto_assign_start 启动时的可选覆盖配置对象',
         },
         control: { type: 'string', enum: ['pause', 'resume', 'stop', 'next_wave_now'] },
         closeCurrentWave: { type: 'boolean' },
@@ -424,7 +422,7 @@ const TOOLS = [
   {
     name: 'hedra_firefox_pool',
     description:
-      '火狐多容器管理全部操作：查容器实例与绑定状态(state)、改容器设置(update_settings)、新建/改名/删除实例(create_instance / rename_instance / delete_instance)、启动/关闭/清理实例(launch_instance / close_instance / prune_instance)、分配/取消分配账号(assign_accounts / unassign_accounts)、开/关标签页(open_tab / close_tabs / open_login_helper)、检测登录态(check_login)、同步Muse登录(sync_muse_login / cancel_sync_muse_login)、导入外部火狐(import_external)、批量注册与兑换邀请码(batch_signup_state / batch_signup_start / batch_signup_stop / recover_signup_containers / redeem_unredeemed)。删除、取消分配、批量注册前先问用户确认并传 confirm:true。',
+      '火狐多容器管理全部操作：查容器实例与绑定状态(state，支持按 instanceId/search 精准筛选，含 Muse 与 Google 登录态)、改容器设置(update_settings)、新建/改名/删除实例(create_instance / rename_instance / delete_instance)、启动/关闭/清理实例(launch_instance / close_instance / prune_instance)、分配/取消分配账号(assign_accounts / unassign_accounts)、开/关标签页(open_tab / close_tabs / open_login_helper)、检测 Muse 登录态(check_login)、检测 Google 登录态(check_google_login)、自动登录 Google(login_google / cancel_login_google)、同步 Muse 登录(sync_muse_login / cancel_sync_muse_login)、导入外部火狐(import_external)、批量注册与兑换邀请码(batch_signup_state / batch_signup_start / batch_signup_stop / recover_signup_containers / redeem_unredeemed)。删除、取消分配、批量注册前先问用户确认并传 confirm:true。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -446,6 +444,9 @@ const TOOLS = [
             'open_login_helper',
             'close_tabs',
             'check_login',
+            'check_google_login',
+            'login_google',
+            'cancel_login_google',
             'sync_muse_login',
             'cancel_sync_muse_login',
             'batch_signup_state',
@@ -455,21 +456,28 @@ const TOOLS = [
             'redeem_unredeemed',
           ],
         },
-        instanceId: { type: 'string', description: '火狐实例 ID，如 ff-14' },
+        instanceId: { type: 'string', description: '火狐实例 ID 或名称关键词，如 ff-23（state 时可只查该实例）' },
+        search: { type: 'string', description: 'state 按邮箱/工号/容器名筛选绑定清单' },
         name: { type: 'string' },
         trashProfile: { type: 'boolean' },
         targetInstanceId: { type: 'string' },
         targetInstanceIds: { type: 'array', items: { type: 'string' } },
         employees: { type: 'string', description: EMP_DESC },
         group: { type: 'string' },
+        accountId: { type: 'number', description: '单个账号 ID' },
         accountIds: { type: 'array', items: { type: 'number' } },
+        email: { type: 'string', description: '单个账号邮箱' },
+        emails: { type: 'array', items: { type: 'string' }, description: '账号邮箱列表' },
         url: { type: 'string' },
         active: { type: 'boolean' },
         focusWindow: { type: 'boolean' },
+        closeTabAfterLogin: { type: 'boolean', description: 'login_google / sync_muse_login 登录完成后是否自动关标签页' },
+        timeoutSec: { type: 'number', description: 'login_google 单号超时秒数' },
+        otpTimeoutSec: { type: 'number', description: 'sync_muse_login 验证码超时秒数' },
         patch: {
           type: 'object',
           description:
-            '修改配置对象。batch_send_config 可传字段：concurrency(并发窗口数1~20)、pipelineSend(false=严格好一个关一个)、maxOpenWindows(流水线总窗口上限)、keepAlreadyOpenWindows(false=发完把原本已开的窗口也关掉)、keepFailedOpenAfterFinalRetry(false=重试失败也关窗)、noWaitReply(true=发完就走)、closeDelaySec(关窗前复核秒数)、autoRetryRounds(自动重试轮数)',
+            'update_settings 修改 FirefoxPoolSettings：enabled(总开关)、firefoxExecutablePath(火狐可执行文件路径)、maxAccountsPerBrowser(单实例容器上限 5~120)',
         },
         config: {
           type: 'object',
@@ -485,13 +493,13 @@ const TOOLS = [
   {
     name: 'hedra_flow_overview',
     description:
-      'Flow 批量视频工作台只读查询：查运行总览(summary：运行状态/标签页/各状态任务数/双图与帧模式计数/运行中槽位/警报/核心配置/近期日志)、筛选任务行列表(list_rows，返回含第2张图 endImageName/endImagePath 与单行模式 mode/effectiveMode)、查单行详情含描述词历史版本(get_row)、查账号轮换池状态与积分/异常/冷却(list_accounts)、查完整设置(get_settings)、查运行日志(logs)。',
+      '多模式批量创作工作台只读查询（覆盖 Flow生视频 / Flow生图 / GPT生图 / Dola生视频 / RH生视频 · Chrome/火狐双引擎）：查运行总览(summary：运行状态/当前模式 workbenchKind/火狐桥接状态 firefoxFlow/标签页/各状态任务数/运行中槽位/警报/全模式核心配置/近期日志)、筛选任务行列表(list_rows，含多参考图与音频字段)、查单行详情含描述词历史版本(get_row)、查账号轮换池状态与邮箱/标签/火狐绑定/生图与视频产出/异常与强制放行/各平台额度(list_accounts)、查火狐多容器 Flow 桥接状态(firefox_status)、查完整设置(get_settings)、查运行日志(logs)。',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['summary', 'list_rows', 'get_row', 'list_accounts', 'get_settings', 'logs'],
+          enum: ['summary', 'list_rows', 'get_row', 'list_accounts', 'firefox_status', 'get_settings', 'logs'],
           description: '默认 summary',
         },
         rowId: { type: 'string', description: 'get_row 时指定任务行 ID' },
@@ -504,12 +512,15 @@ const TOOLS = [
         forceRegenerate: { type: 'boolean', description: 'list_rows 只看已标重跑行' },
         reviewStatus: { type: 'string', description: 'list_rows 按审核状态过滤：pass/usable/reject/none' },
         vkReturnState: { type: 'string', description: 'list_rows 按 VK 打回状态过滤：pending_regen/running_regen/synced_back' },
-        search: { type: 'string', description: '关键词搜索（组名/图1名/图2名/描述词/口播/报错，或账号邮箱/ID）' },
+        search: { type: 'string', description: '关键词搜索（组名/图1名/图2名/描述词/口播/报错，或账号邮箱/标签/ID）' },
         includePromptVersions: { type: 'boolean', description: 'list_rows 是否附带完整 V1/V2/V3 描述词历史版本' },
         onlySelected: { type: 'boolean', description: 'list_accounts 只看已勾选参与轮换池的账号' },
         state: { type: 'string', description: 'list_accounts 按状态过滤：queued/active/finished/exhausted/error/skipped/cooldown' },
+        group: { type: 'string', description: 'list_accounts 按账号分组标签筛选' },
         onlyAbnormal: { type: 'boolean', description: 'list_accounts 只看异常账号' },
-        onlyCooldown: { type: 'boolean', description: 'list_accounts 只看冷却/积分耗尽账号' },
+        onlyCooldown: { type: 'boolean', description: 'list_accounts 只看冷却/积分或生图额度耗尽账号' },
+        onlyForceBypass: { type: 'boolean', description: 'list_accounts 只看今日已开启单号强制放行的账号' },
+        onlyImageExhausted: { type: 'boolean', description: 'list_accounts 只看生图额度耗尽的账号' },
         level: { type: 'string', description: 'logs 按日志级别过滤：info/warn/error/success' },
         logLimit: { type: 'number', description: 'summary 返回的最近日志条数，默认 25' },
         offset: { type: 'number' },
@@ -521,7 +532,7 @@ const TOOLS = [
   {
     name: 'hedra_flow_tabs',
     description:
-      'Flow 任务标签页、目录绑定、媒体整理与全部设置修改：列标签(list)、切换标签(switch)、新建标签(add)、重命名标签(rename)、删除标签(delete，需 confirm:true)、绑定固定保存目录(bind_output_dir)、新建批次子目录(new_batch_folder)、把当前批成片归档到子目录(organize_output_dir)、整理归位任务媒体(organize_task_media，默认 execute:false 预览，实际执行需 execute:true 且 confirm:true)、修改 FlowPoolSettings 任意设置(update_settings)。',
+      '多模式工作台切换、任务标签页、目录绑定、媒体整理与全部设置修改：列标签(list)、切换标签(switch)、切换工作台模式(switch_workbench：video/image/gpt_image/dola_video/rh_video，同时切换对应独立账号池)、新建标签(add，可传 kind 指定模式)、重命名标签(rename)、左右移动标签顺序(move)、删除标签(delete，需 confirm:true)、绑定固定保存目录(bind_output_dir)、新建批次子目录(new_batch_folder)、把当前批成片归档到子目录(organize_output_dir)、整理归位任务媒体(organize_task_media，默认 execute:false 预览，实际执行需 execute:true 且 confirm:true)、修改 FlowPoolSettings 任意设置(update_settings)。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -530,8 +541,10 @@ const TOOLS = [
           enum: [
             'list',
             'switch',
+            'switch_workbench',
             'add',
             'rename',
+            'move',
             'delete',
             'bind_output_dir',
             'new_batch_folder',
@@ -540,8 +553,14 @@ const TOOLS = [
             'update_settings',
           ],
         },
+        kind: {
+          type: 'string',
+          enum: ['video', 'image', 'gpt_image', 'dola_video', 'rh_video'],
+          description: 'switch_workbench / add 指定的工具模式：video=Flow生视频 / image=Flow生图 / gpt_image=GPT生图 / dola_video=Dola生视频 / rh_video=RH生视频',
+        },
         tabId: { type: 'string', description: '任务标签 ID' },
         name: { type: 'string', description: '标签名称' },
+        direction: { type: 'number', description: 'move 移动方向：-1 左移 / 1 右移' },
         folder: { type: 'string', description: 'bind_output_dir 的目录绝对路径' },
         targetSubdir: { type: 'string', description: 'organize_output_dir 的目标子目录名（可选）' },
         execute: { type: 'boolean', description: 'organize_task_media 是否实际执行（默认 false 只预览）' },
@@ -550,7 +569,7 @@ const TOOLS = [
         patch: {
           type: 'object',
           description:
-            'update_settings 的设置补丁（支持 FlowPoolSettings 全部字段：materialDir/outputDir/outputBatchMode/model/aspectRatio/duration/mode/resolution/interval/costPerTask/maxPerAccount/maxPerChunk/fallbackChunk/batchSize/maxConcurrent/batchIntervalSec/maxRetries/enterFlowTimeoutSec/autoCloseInvalidAccount/stuckMinutes/alertThreshold/exhaustedCooldownHours/newProjectEvery/clearBeforeBatch/autoFlipOnReject/autoCreateFirstProject/autoDismissPopups/backgroundLaunch/enabledGroups/excludedGroups/accountBatches/activeBatchId/startOrderMode/generateRounds/multiRoundMode/accountIds 等）',
+            'update_settings 设置补丁（支持 FlowPoolSettings 全字段：通用 materialDir/outputDir/outputBatchMode/clearBeforeBatch/backgroundLaunch/forceUseAccounts/enabledGroups/excludedGroups/accountBatches/activeBatchId/startOrderMode/generateRounds/multiRoundMode/accountIds/maxRetries/exhaustedCooldownHours/newProjectEvery/autoFlipOnReject/autoCreateFirstProject/autoDismissPopups；视频并发与参数 model/aspectRatio/duration/mode/resolution/interval/costPerTask/maxPerAccount/maxPerChunk/fallbackChunk/batchSize/maxConcurrent/batchIntervalSec；Flow生图独立参数 imageBrowserEngine("chrome"|"firefox")/imageModel("nano_banana_2_1"|"nano_banana_pro"|"nano_banana_2_lite")/imageThinkingLevel("low"|"medium"|"high")/imageAspectRatio/imageCount(1~4)/imageDownloadRes("1K"|"2K"|"4K")/imageFallback1k/imageUploadCompressMode("original"|"auto_on_slow"|"always_jpg")/imagePerAccountConcurrency(1~6)/imageSubmitDelaySec/imageMaxConcurrent(Chrome1~10,火狐1~20)/imageBatchSize/imageRoundBatchSize/imageMaxPerAccount；GPT生图 gptPerChat/gptAspectRatio/gptCollageMode/gptWebSearch/gptSearchHint/gptMaxPerAccount；Dola视频 dolaModel/dolaDuration/dolaAspectRatio/dolaMaxPerAccount；RH视频 rhModule/rhDuration/rhResolutionMp/rhAspectRatio/rhPlus/rhMaxPerAccount/rhDefaultAudioPath）',
         },
         confirm: { type: 'boolean', description: '危险/改动文件操作二次确认' },
       },
@@ -561,7 +580,7 @@ const TOOLS = [
   {
     name: 'hedra_flow_rows',
     description:
-      'Flow 任务行、双图/首尾帧、单行模式与描述词版本全部操作：导入/追加任务表(set_rows，支持每行传 endImageName 与可选 mode，默认不自动切帧模式；覆盖非空表需 confirm:true)、删除行(delete_rows，需 confirm:true)、查找素材图片(find_assets，同时匹配图1与图2)、刷新图片存在性(refresh_images)、检测已生成成片(check_generated)、修改单行描述词/图1/图2/单行模式/组名并可选标记或立即重跑(update_row)、按路径换图1或图2(set_row_image，传 slot:"primary"|"end")、按文件名设置图2并自动查找(set_end_image_by_name)、清空图2退回单图(clear_end_image)、互换图1与图2顺序(swap_row_images)、批量切换单行生成模式(set_rows_mode：VIDEO_FRAMES/VIDEO_REFERENCES/global)、列同套候选图(list_sibling_images)、切换描述词历史版本 V1/V2/V3(switch_prompt_version)、拆分复制子任务行(split_row)、水平翻转图1/图2/两张并可选重跑(flip_rows，传 target:"primary"|"end"|"both")、设置是否替换旧视频(set_replace_old)、重置行状态(reset_rows)、取消重跑标记(cancel_regenerate)、批量匹配标记问题行并可选改词重跑(mark_problem_rows)。',
+      '工作台任务行、多参考图/首尾帧、音频绑定、单行模式与描述词版本全部操作：导入/追加任务表(set_rows，支持 endImageName、extraImageNames 多参考图与可选 mode；覆盖非空表需 confirm:true)、删除行(delete_rows，需 confirm:true)、查找素材图片(find_assets)、刷新图片存在性(refresh_images)、检测已生成成片(check_generated)、修改单行描述词/图1/图2/单行模式/组名并可选重跑(update_row)、按路径换图1或图2(set_row_image)、按文件名设置图2(set_end_image_by_name)、清空图2(clear_end_image)、互换图1与图2(swap_row_images)、批量切换单行生成模式(set_rows_mode)、为 RH 数字人行绑定音频(set_row_audio)、列同套候选图(list_sibling_images)、切换描述词历史版本(switch_prompt_version)、拆分复制子任务行(split_row)、水平翻转图1/图2/两张并可选重跑(flip_rows)、设置是否替换旧成片(set_replace_old)、重置行状态(reset_rows)、取消重跑标记(cancel_regenerate)、批量匹配标记问题行(mark_problem_rows)。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -579,6 +598,7 @@ const TOOLS = [
             'clear_end_image',
             'swap_row_images',
             'set_rows_mode',
+            'set_row_audio',
             'list_sibling_images',
             'switch_prompt_version',
             'split_row',
@@ -592,7 +612,7 @@ const TOOLS = [
         rows: {
           type: 'array',
           items: { type: 'object' },
-          description: 'set_rows / mark_problem_rows 的任务行数组（每项含 imageName, groupName, prompt, 可选 endImageName, mode("VIDEO_FRAMES"|"VIDEO_REFERENCES"), spokenScript）',
+          description: 'set_rows / mark_problem_rows 的任务行数组（每项含 imageName, groupName, prompt, 可选 endImageName, extraImageNames, mode("VIDEO_FRAMES"|"VIDEO_REFERENCES"), spokenScript）',
         },
         mode: { type: 'string', enum: ['replace', 'append'], description: 'set_rows 模式：replace 覆盖 / append 追加' },
         opts: { type: 'object', description: 'set_rows / mark_problem_rows 的附加选项（如 keepOldVideo, preserveSpokenScript, promptNote, appendUnmatched, autoStart, onlyChangedPrompts）' },
@@ -609,6 +629,7 @@ const TOOLS = [
         imagePath: { type: 'string', description: '图片绝对路径（set_row_image 配合 slot 可用于图1或图2）' },
         endImageName: { type: 'string', description: 'update_row / set_end_image_by_name：第 2 张图（尾帧/参考图2）文件名，传空字符串可清空' },
         endImagePath: { type: 'string', description: 'update_row：第 2 张图本地绝对路径' },
+        audioPath: { type: 'string', description: 'set_row_audio：音频文件绝对路径（RH 数字人用）' },
         clearEndImage: { type: 'boolean', description: 'update_row：true 时移除第 2 张图退回单图' },
         slot: { type: 'string', enum: ['primary', 'end'], description: 'set_row_image：primary=主图/首帧（默认），end=第 2 张图/尾帧' },
         rowMode: { type: 'string', enum: ['VIDEO_FRAMES', 'VIDEO_REFERENCES', 'global'], description: 'update_row / set_rows_mode：单行生成模式（VIDEO_FRAMES=帧模式首尾帧，VIDEO_REFERENCES=素材模式参考图，global=恢复跟随全局）' },
@@ -634,7 +655,7 @@ const TOOLS = [
   {
     name: 'hedra_flow_run',
     description:
-      'Flow 批量生成运行控制与轮换池账号控制：开始生成(start)、仅运行选中行补跑/重跑(start_selected)、暂停(pause)、继续(resume)、停止本标签或全部标签(stop)、清除警报横幅(ack_alert)、仅手动打开账号浏览器不入池(open_account_manual)、跳过当前运行账号(skip_account)、跳过并标记异常/移出池(skip_and_mark)、清空账号已保存 Flow 项目链接(clear_project)、清除积分耗尽冷却(clear_cooldown)、增加或清除异常标记(mark_abnormal)。',
+      '多模式工作台运行控制、账号池控制（支持按 accountId/accountIds 或 email/emails 操作）与火狐多容器 Flow 引擎控制：开始生成(start)、仅运行选中行补跑/重跑(start_selected)、暂停(pause)、继续(resume)、停止本标签或全部标签(stop)、清除警报横幅(ack_alert)、仅手动打开账号浏览器不入池(open_account_manual)、跳过当前运行账号(skip_account)、跳过并标记异常/移出池(skip_and_mark)、清空账号已保存项目链接(clear_project)、清除额度/积分冷却(clear_cooldown)、强制使用账号/开关全局强制使用(force_use_accounts：当日放行今日异常与冷却，传 global:true/false 可开关全局强制使用)、增加或清除异常标记(mark_abnormal)、火狐 Flow 多容器控制(firefox_status / firefox_launch / firefox_close / firefox_open_account)。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -652,7 +673,12 @@ const TOOLS = [
             'skip_and_mark',
             'clear_project',
             'clear_cooldown',
+            'force_use_accounts',
             'mark_abnormal',
+            'firefox_status',
+            'firefox_launch',
+            'firefox_close',
+            'firefox_open_account',
           ],
         },
         fromStart: { type: 'boolean', description: 'true=从第1个号开始，false=接着上次进度继续' },
@@ -662,7 +688,10 @@ const TOOLS = [
         stopAll: { type: 'boolean', description: 'stop 时 true=停止所有正在运行的任务标签' },
         accountId: { type: 'number', description: '目标账号 ID' },
         accountIds: { type: 'array', items: { type: 'number' }, description: '批量账号 ID 列表' },
-        email: { type: 'string', description: 'open_account_manual / skip_and_mark 可用邮箱匹配' },
+        email: { type: 'string', description: '目标账号邮箱（所有单号/批量账号操作均可直接传邮箱）' },
+        emails: { type: 'array', items: { type: 'string' }, description: '批量账号邮箱列表' },
+        global: { type: 'boolean', description: 'force_use_accounts 时可选传 true/false 同步开启或关闭全局「⚡ 强制使用」开关' },
+        focus: { type: 'boolean', description: 'firefox_launch 启动火狐窗口时是否置顶聚焦（默认 true）' },
         pid: { type: 'number', description: 'skip_and_mark 可用浏览器 PID 匹配' },
         markAbnormal: { type: 'boolean', description: 'skip_and_mark 是否标记异常账号（默认 true）' },
         uncheckFromPool: { type: 'boolean', description: 'skip_and_mark 是否顺带移出轮换池' },
@@ -727,13 +756,13 @@ const TOOLS = [
   {
     name: 'hedra_accounts',
     description:
-      '账号库全套管理：总览统计(summary)、多条件筛选列表(list：支持关键词/状态/排除今日可用/标签包含与排除/Muse与Google云端状态/火狐绑定/已打开状态)、查看指定账号详情(get)、批量添加或导入账号(add)、批量打标签/移除标签/写备注(update_meta)、全局分组管理(list_groups/add_group/delete_group)、删除账号(delete，需 confirm:true)。默认脱敏不返回明文密码和 2FA。',
+      '账号库全套管理：总览统计(summary)、多条件筛选列表(list：支持关键词/状态/排除今日可用/标签包含与排除/Muse与Google云端状态/火狐绑定/已打开状态)、查看指定账号详情(get)、批量添加或导入账号(add)、批量打标签/移除标签/写备注(update_meta)、全局分组管理(list_groups / add_group / rename_group / delete_group)、删除账号(delete，需 confirm:true)。默认脱敏不返回明文密码和 2FA。',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['summary', 'list', 'get', 'add', 'update_meta', 'list_groups', 'add_group', 'delete_group', 'delete'],
+          enum: ['summary', 'list', 'get', 'add', 'update_meta', 'list_groups', 'add_group', 'rename_group', 'delete_group', 'delete'],
         },
         accountIds: { type: 'array', items: { type: 'number' }, description: '目标账号 ID 列表' },
         emails: { type: 'array', items: { type: 'string' }, description: '目标账号邮箱列表（也可直接传邮箱）' },
@@ -763,6 +792,8 @@ const TOOLS = [
         note: { type: 'string', description: 'update_meta 覆盖备注' },
         appendNote: { type: 'string', description: 'update_meta 追加备注' },
         group: { type: 'string', description: 'add_group / delete_group 分组名' },
+        oldName: { type: 'string', description: 'rename_group 原分组名' },
+        newName: { type: 'string', description: 'rename_group 新分组名（同步迁移所有账号标签）' },
         confirm: { type: 'boolean', description: 'delete / delete_group 必须先向用户确认并传 true' },
       },
       required: ['action'],
@@ -772,7 +803,7 @@ const TOOLS = [
   {
     name: 'hedra_account_tasks',
     description:
-      '账号批量任务与浏览器控制：启动任意账号任务(run：gmail/outlook/google/email/flow/heygen/dreamina/dreamina_G/hailuo_G/muse/muse_invite/muse_connect/muse_disconnect/muse_collect/muse_privacy/muse_reset/google_2fa/google_pwd)、停止运行中任务(stop)、重置状态(reset_status)、打开 Chrome 或火狐容器并支持一次打开多链接(open_browsers)、关闭 Chrome/火狐/全部(close_browsers)、批量开启 Chrome 开发者模式(enable_dev_mode)、账号情况检测(fb_ban_check_start/stop/status/history，支持自由勾选 FB封号/邮箱登录/Muse额度)。google_2fa / google_pwd / muse_disconnect / muse_reset 需先问用户确认并传 confirm:true。',
+      '账号批量任务与浏览器控制：启动任意账号任务(run：支持全部 43 种平台登录/建号/维护任务，包括 google/gmail/firefox_gmail/outlook/flow/chatgpt/chatgpt_G/dola_G/runninghub/runninghub_G/grok/grok_G/kling_G/minimax_audio_G/elevenlabs/elevenlabs_G/vidu/vidu_G/pixverse/pixverse_G/byteplus/byteplus_G/runway/runway_G/colossyan/colossyan_G/leonardo/leonardo_G/heygen/heygen_email/dreamina/dreamina_G/hailuo_G/muse/muse_invite/muse_connect/muse_disconnect/muse_collect/muse_privacy/muse_reset/google_2fa/google_pwd)、停止运行中任务(stop)、重置状态(reset_status)、打开 Chrome 或火狐容器并支持一次打开多链接(open_browsers)、关闭 Chrome/火狐/全部(close_browsers)、查询实时打开状态(browser_states：按 Chrome/火狐分引擎返回)、批量开启 Chrome 开发者模式(enable_dev_mode)、账号情况检测(fb_ban_check_start/stop/status/history)。google_2fa / google_pwd / muse_disconnect / muse_reset 需先问用户确认并传 confirm:true。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -784,6 +815,7 @@ const TOOLS = [
             'reset_status',
             'open_browsers',
             'close_browsers',
+            'browser_states',
             'enable_dev_mode',
             'fb_ban_check_start',
             'fb_ban_check_stop',
@@ -799,12 +831,37 @@ const TOOLS = [
             'google_pwd',
             'email',
             'gmail',
+            'firefox_gmail',
             'outlook',
             'flow',
             'heygen',
+            'heygen_email',
             'dreamina',
             'dreamina_G',
             'hailuo_G',
+            'dola_G',
+            'runninghub',
+            'runninghub_G',
+            'grok',
+            'grok_G',
+            'kling_G',
+            'minimax_audio_G',
+            'elevenlabs',
+            'elevenlabs_G',
+            'vidu',
+            'vidu_G',
+            'pixverse',
+            'pixverse_G',
+            'byteplus',
+            'byteplus_G',
+            'runway',
+            'runway_G',
+            'colossyan',
+            'colossyan_G',
+            'chatgpt',
+            'chatgpt_G',
+            'leonardo',
+            'leonardo_G',
             'muse',
             'muse_invite',
             'muse_connect',
@@ -813,7 +870,7 @@ const TOOLS = [
             'muse_privacy',
             'muse_reset',
           ],
-          description: 'run 的任务类型',
+          description: 'run 的任务类型（完整 43 种）',
         },
         accountIds: { type: 'array', items: { type: 'number' }, description: '目标账号 ID 列表' },
         emails: { type: 'array', items: { type: 'string' }, description: '目标账号邮箱列表' },
@@ -862,17 +919,27 @@ const TOOLS = [
   {
     name: 'hedra_muse_invites',
     description:
-      'Muse 邀约码库管理：查看码池与已收集邀约码(state)、添加待兑现邀约码(add_codes)、修改最大使用次数(update_max_uses)、将已收集码转入待兑现池(transfer_collected_to_pool)、删除指定码(remove_code，需 confirm:true)、清理已用尽码(clear_exhausted，需 confirm:true)、重置账号兑现记录(reset_redemptions，需 confirm:true)。',
+      'Muse 邀约码库管理：查看码池与已收集邀约码(state)、添加待兑现邀约码(add_codes)、修改最大使用次数(update_max_uses)、将已收集码转入待兑现池(transfer_collected_to_pool)、删除指定待兑现码(remove_code，需 confirm:true)、清理已用尽码(clear_exhausted，需 confirm:true)、重置账号兑现记录(reset_redemptions，需 confirm:true)、删除单个已收集码(remove_collected，需 confirm:true)、清空全部已收集码(clear_collected，需 confirm:true)。',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['state', 'add_codes', 'remove_code', 'update_max_uses', 'clear_exhausted', 'transfer_collected_to_pool', 'reset_redemptions'],
+          enum: [
+            'state',
+            'add_codes',
+            'remove_code',
+            'update_max_uses',
+            'clear_exhausted',
+            'transfer_collected_to_pool',
+            'reset_redemptions',
+            'remove_collected',
+            'clear_collected',
+          ],
         },
         codes: { type: 'array', items: { type: 'string' }, description: '邀约码列表' },
         rawText: { type: 'string', description: 'add_codes 原始文本（支持换行/逗号/链接提取）' },
-        code: { type: 'string', description: 'remove_code / update_max_uses 指定单个邀约码' },
+        code: { type: 'string', description: 'remove_code / remove_collected / update_max_uses 指定单个邀约码' },
         maxUses: { type: 'number', description: '最大使用次数' },
         emails: { type: 'array', items: { type: 'string' }, description: 'reset_redemptions 目标邮箱列表' },
         confirm: { type: 'boolean', description: '删除/清理/重置操作需传 true' },
@@ -884,15 +951,16 @@ const TOOLS = [
   {
     name: 'hedra_settings',
     description:
-      '读取或修改 Hedra 应用全局设置（并发数 maxConcurrentTasks 1~20、运行开关 runFlag、完成后自动关窗 autoCloseBrowserOnSuccess、关窗延迟、是否允许人工人机验证 allowManualGoogleRecaptcha、浏览器路径等）。',
+      '读取或修改 Hedra 应用全局设置（并发数 maxConcurrentTasks 1~20、运行开关 runFlag、完成后自动关窗 autoCloseBrowserOnSuccess、关窗延迟、是否允许人工人机验证 allowManualGoogleRecaptcha、浏览器路径等），以及查询或临时暂停防抢焦点守卫(focus_guard_status / focus_guard_pause)。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['get', 'update'] },
+        action: { type: 'string', enum: ['get', 'update', 'focus_guard_status', 'focus_guard_pause'] },
         patch: {
           type: 'object',
           description: 'update 要修改的设置字段，如 { maxConcurrentTasks: 3, autoCloseBrowserOnSuccess: true, runFlag: true }',
         },
+        minutes: { type: 'number', description: 'focus_guard_pause 临时暂停分钟数（传 0 恢复守护）' },
       },
       required: ['action'],
     },
@@ -900,16 +968,16 @@ const TOOLS = [
   },
 ];
 
-const INSTRUCTIONS = `你可以通过这些工具操控用户的「Hedra 群控软件」，涵盖全部三大核心工作台（共 34 个工具）：
-1. **账号库、批量维护与全局设置**（hedra_accounts / hedra_account_tasks / hedra_passwords / hedra_muse_invites / hedra_settings）：筛选/增删改账号与标签备注分组、触发任意批量登录/建号/解绑/换2FA/换密码任务、开启 Chrome 开发者模式、检测 FB 封号、开关 Chrome/火狐多链接、本地改密与老密码回滚、管理邀约码库、调整并发与全局设置。
-2. **Muse AI 群控 & 火狐多容器**（hedra_overview / hedra_list_workers / hedra_prepare_send / hedra_confirm_send / hedra_check_quota / hedra_automation / hedra_firefox_pool 等）：管理 Muse 员工账号与火狐容器。
-3. **Flow 批量视频工作台**（hedra_flow_overview / hedra_flow_tabs / hedra_flow_rows / hedra_flow_run / hedra_flow_review / hedra_flow_vk）：管理 Flow 浏览器轮换池、多任务标签、任务行与描述词版本、素材匹配、生成启停、素材快速审核与推送 VideoKit。
+const INSTRUCTIONS = `你可以通过这些工具操控用户的「Hedra 群控软件」，涵盖全部三大核心工作台（共 34 个工具，v1.4.0）：
+1. **账号库、批量维护与全局设置**（hedra_accounts / hedra_account_tasks / hedra_passwords / hedra_muse_invites / hedra_settings）：筛选/增删改账号与标签备注分组（含原子改分组名）、触发全部 43 种批量登录/建号/解绑/换2FA/换密码任务、查 Chrome/火狐实时开窗状态、开启 Chrome 开发者模式、检测 FB 封号、开关 Chrome/火狐多链接、本地改密与老密码回滚、管理邀约码库、调整并发与防抢焦点守卫。
+2. **Muse AI 群控 & 火狐多容器**（hedra_overview / hedra_list_workers / hedra_prepare_send / hedra_confirm_send / hedra_check_quota / hedra_automation / hedra_firefox_pool 等）：管理 Muse 员工账号与火狐容器，支持检测与自动登录火狐容器 Google/Muse 登录态（check_google_login / login_google）。
+3. **多模式批量创作工作台**（hedra_flow_overview / hedra_flow_tabs / hedra_flow_rows / hedra_flow_run / hedra_flow_review / hedra_flow_vk）：统一覆盖 **Flow生视频 / Flow生图 / GPT生图 / Dola生视频 / RH生视频** 五大模式，支持 Chrome CDP 与火狐多容器双引擎（firefox_status / firefox_launch / firefox_open_account）、独立视频/生图并发与批次配置、⚡ 强制使用（force_use_accounts，当日放行今日异常与冷却，也支持开关全局强制使用）、多参考图/音频绑定、任务标签切换与模式切换、素材快速审核与推送 VideoKit。
 你是通过 Hedra 去操作浏览器的，不直接碰浏览器；Hedra 软件没开时工具不可用。
 - Muse 员工用工号称呼，如「员工012」；范围可写「001-050」。分组如「主力组」。
-- 查询类工具可以按需直接调用；破坏性或高风险操作（删除账号/分组、换2FA、自动/本地改密码、回滚密码、MU-断解绑、删除邀约码、Flow 覆盖/删除/移动文件）必须先向用户确认后再传 confirm:true。
+- 查询类工具可以按需直接调用；破坏性或高风险操作（删除账号/分组、换2FA、自动/本地改密码、回滚密码、Muse 解绑/重置、删除邀约码、Flow 覆盖/删除/移动文件）必须先向用户确认后再传 confirm:true。
 - Muse 发消息/重发一律两步：先 hedra_prepare_send / hedra_prepare_resend 预览，把名单和完整内容给用户看，用户明确说「发」之后才调用 hedra_confirm_send。没有用户同意绝不发送。如果用户指定了窗口上限（如「最多15个」「原本开着的也要关」），直接在 hedra_prepare_send 的 config 或 hedra_automation(action=batch_send_config) 里改好（concurrency / pipelineSend:false / keepAlreadyOpenWindows:false / keepFailedOpenAfterFinalRetry:false），不要让用户自己去界面点。
 - Muse 审核（需要点允许）用户已授权你自行处理：用 hedra_list_approvals 看内容，hedra_respond_approval 处理，处理后向用户说明点了谁、请求是什么；内容可疑时先问用户。
-- 打开/关闭账号、巡一遍是后台任务，返回 jobId，用 hedra_job 查结果。
+- 打开/关闭账号、巡一遍、火狐登录检测/自动登录是后台任务，返回 jobId，用 hedra_job 查结果。
 - 没打开的账号看不到最新对话；要看回复需先打开。
 - 如需查看页面上尚未做成专门工具的信息，可使用 hedra_page_action；先用 1~3 个账号试跑确认脚本有效后再批量，不要用它修改设置、删除或退出登录（除非用户明确同意）。
 - 用户在讨论别的事（如写代码）时不要调用这些工具。`;
@@ -927,7 +995,7 @@ async function handle(msg) {
     return reply(id, {
       protocolVersion: params?.protocolVersion || '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'hedra-muse-pool', version: '1.3.0' },
+      serverInfo: { name: 'hedra-muse-pool', version: '1.4.0' },
       instructions: INSTRUCTIONS,
     });
   }

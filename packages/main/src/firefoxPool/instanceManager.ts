@@ -11,7 +11,7 @@ import { protectBrowserPid } from '@main/helpers/focusGuard';
 const execFileAsync = promisify(execFile);
 
 export const FIREFOX_EXTENSION_ID = 'muse-pool-bridge@flowcue.local';
-export const FIREFOX_EXTENSION_VERSION = '1.4.2';
+export const FIREFOX_EXTENSION_VERSION = '1.5.3';
 
 export function normalizeProfilePath(p: string): string {
   const clean = String(p || '').trim().replace(/[\\/]+$/, '');
@@ -182,6 +182,12 @@ function buildFirefoxUserJsLines(extraPrefs: string[] = []): string[] {
     'user_pref("browser.aboutwelcome.enabled", false);',
     'user_pref("browser.tabs.closeWindowWithLastTab", false);',
     'user_pref("dom.popup_maximum", 40);',
+    // 支持 Flow 生图静默下载图片（不弹保存对话框、不自动展开下载面板）
+    'user_pref("browser.download.useDownloadDir", true);',
+    'user_pref("browser.download.always_ask_before_handling_new_types", false);',
+    'user_pref("browser.download.manager.showWhenStarting", false);',
+    'user_pref("browser.download.alwaysOpenPanel", false);',
+    'user_pref("browser.helperApps.neverAsk.saveToDisk", "image/jpeg,image/png,image/webp,image/gif,application/octet-stream");',
     // 禁用 HTTP/3(QUIC)、DoH 与 IPv6，防止代理环境下 muse.ai / Meta / Instagram OIDC 请求卡在等待握手
     'user_pref("network.http.http3.enable", false);',
     'user_pref("network.trr.mode", 5);',
@@ -277,6 +283,87 @@ function sendMarionettePacket(sock: net.Socket, payload: any[]): void {
   sock.write(`${Buffer.byteLength(json, 'utf8')}:${json}`);
 }
 
+export async function killMarionetteProcessesForProfile(profileDir: string): Promise<number> {
+  const normTarget = normalizeProfilePath(profileDir);
+  if (!normTarget) return 0;
+  const pids = new Set<number>();
+
+  if (process.platform === 'win32') {
+    try {
+      const psScript =
+        'Get-CimInstance Win32_Process -Filter "Name LIKE \'firefox%\'" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress';
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        { maxBuffer: 8 * 1024 * 1024, timeout: 4000 },
+      );
+      const trimmed = String(stdout || '').trim();
+      if (trimmed) {
+        const parsed = JSON.parse(trimmed);
+        const rows = Array.isArray(parsed) ? parsed : [parsed];
+        for (const row of rows) {
+          const pid = Number(row?.ProcessId);
+          const cmd = String(row?.CommandLine || '');
+          if (!pid || !cmd) continue;
+          if (/-contentproc|plugin-container|crashreporter/i.test(cmd)) continue;
+          if (!/-marionette/i.test(cmd)) continue;
+          const pm = cmd.match(/(?:-profile|--profile)\s+("[^"]+"|'[^']+'|\S+)/i);
+          if (!pm) continue;
+          const rawDir = pm[1].replace(/^['"]|['"]$/g, '');
+          if (normalizeProfilePath(rawDir) === normTarget) pids.add(pid);
+        }
+      }
+    } catch {}
+  } else {
+    try {
+      const { stdout } = await execFileAsync('ps', ['-eo', 'pid=,args='], {
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      for (const line of stdout.split('\n')) {
+        const m = line.trim().match(/^(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const args = m[2];
+        if (!/firefox/i.test(args)) continue;
+        if (/-contentproc|plugin-container|crashreporter/i.test(args)) continue;
+        if (!/-marionette/i.test(args)) continue;
+        const pm = args.match(/(?:-profile|--profile)\s+("[^"]+"|'[^']+'|.+?)(?=\s+(?:--?[\w-]+|about:|https?:\/\/)|$)/i);
+        if (!pm) continue;
+        const rawDir = pm[1].trim().replace(/^['"]|['"]$/g, '');
+        if (normalizeProfilePath(rawDir) === normTarget) pids.add(pid);
+      }
+    } catch {}
+  }
+
+  if (pids.size === 0) return 0;
+
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {}
+  }
+  const waitEnd = Date.now() + 3_000;
+  while (Date.now() < waitEnd) {
+    let anyAlive = false;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 0);
+        anyAlive = true;
+      } catch {}
+    }
+    if (!anyAlive) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 0);
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  }
+  await new Promise((r) => setTimeout(r, 250));
+  return pids.size;
+}
+
 /**
  * 首次初始化 Profile（或扩展升级）时，使用一次性无头静默进程将桥接扩展持久注册进 Profile，
  * 随后清除 marionette 端口配置并退出。后续所有正常启动均不带 -marionette（保持 navigator.webdriver === false，不影响 Google 登录）。
@@ -287,6 +374,7 @@ export async function ensureFirefoxExtensionInstalled(
   ffInstanceId: string,
   wsPort: number,
 ): Promise<void> {
+  await killMarionetteProcessesForProfile(profileDir);
   const { xpiPath } = prepareFirefoxProfile(profileDir, ffInstanceId, wsPort);
   if (isExtensionActiveInProfile(profileDir, ffInstanceId, wsPort)) {
     scrubMarionettePrefs(profileDir);
@@ -308,7 +396,7 @@ export async function ensureFirefoxExtensionInstalled(
 
   try {
     let sock: net.Socket | null = null;
-    const connectDeadline = Date.now() + 10_000;
+    const connectDeadline = Date.now() + 20_000;
     while (Date.now() < connectDeadline) {
       sock = await new Promise<net.Socket | null>((resolveSock) => {
         const client = net.createConnection({ host: '127.0.0.1', port: mPort });
@@ -331,7 +419,7 @@ export async function ensureFirefoxExtensionInstalled(
       let step = 0;
       const timeout = setTimeout(() => {
         rejectInstall(new Error('向 Firefox 写入多容器桥接扩展超时'));
-      }, 8_000);
+      }, 12_000);
 
       sock!.on('data', (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);
@@ -360,7 +448,7 @@ export async function ensureFirefoxExtensionInstalled(
             step = 3;
             clearTimeout(timeout);
             sendMarionettePacket(sock!, [0, 3, 'Marionette:Quit', { flags: ['eForceQuit'] }]);
-            resolveInstall(msg);
+            setTimeout(() => resolveInstall(msg), 350);
           }
         }
       });
@@ -415,6 +503,9 @@ export async function ensureFirefoxExtensionInstalled(
         resolveExit();
       });
     });
+
+    // macOS 首次建档时 Firefox 可能会自我 re-exec 派生新 PID（仍携带 MOZ_HEADLESS=1 和 -marionette），必须按 profileDir 彻底清理残留无头进程
+    await killMarionetteProcessesForProfile(profileDir);
 
     // 还原纯净版 user.js 并剔除 prefs.js 中的 marionette 记录，确保真实启动无自动化痕迹
     writeFileSync(join(profileDir, 'user.js'), `${buildFirefoxUserJsLines().join('\n')}\n`, 'utf8');
@@ -513,7 +604,7 @@ export function launchFirefoxProcess(
       stdio: 'ignore',
     },
   );
-  if (child.pid && opts?.background && process.platform === 'darwin') {
+  if (child.pid && opts?.background && (process.platform === 'darwin' || process.platform === 'win32')) {
     // 软保护：阻止首次拉起的火狐窗口抢夺用户当前正在工作的窗口焦点，但不隐藏网页以保证渲染正常
     protectBrowserPid(child.pid, 'soft');
   }

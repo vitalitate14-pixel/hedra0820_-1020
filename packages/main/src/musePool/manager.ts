@@ -7,13 +7,19 @@ import { basename, extname, join, resolve, sep } from 'node:path';
 import { dialog } from 'electron';
 import WebSocket from 'ws';
 import { IPC } from '@main/IPC';
+import { getMainWindowActivity } from '@main/IPC/IPCMain';
 import { db } from '@main/db/DBServer';
 import { lowDb } from '@main/lowdb';
 import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
 import { ensureBaseDataPath, getStableProfilePath } from '@main/helpers/bookmarksTemplate';
-import { closeChromeProcess, emailToPidMap, isPidAlive, spawnFallbackOpen } from '@main/helpers/chromeOperator';
+import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAlive, spawnFallbackOpen } from '@main/helpers/chromeOperator';
 import { runBrowserWindowNative } from '@main/helpers/browserWindowNative';
 import { isBrowserPidProtected, protectBrowserPid, unprotectBrowserPid } from '@main/helpers/focusGuard';
+import {
+  extractUserDataDirFromCommand,
+  listWindowsProcesses,
+  listWindowsTcpClientPidsForServerPort,
+} from '@main/helpers/win32ProcessHelper';
 import { isBackgroundLoginEnabled } from '@main/helpers/bringToFrontHelper';
 import { autoOpenBrowserSwitcher, refreshBrowserSwitcherDocks } from '@main/helpers/browserSwitcherManager';
 import { taskManager } from '@main/modules/taskManager';
@@ -89,8 +95,10 @@ function execText(cmd: string, args: string[], timeout = 8000): Promise<string> 
  * 避免 15+ 浏览器同时连入时并发启动十几个 lsof 子进程触发杀毒软件高占用与超时。
  */
 async function listClientPidsOnMusePort(): Promise<Map<number, number>> {
+  if (process.platform === 'win32') {
+    return listWindowsTcpClientPidsForServerPort(MUSE_PLUGIN_PORT);
+  }
   const map = new Map<number, number>();
-  if (process.platform === 'win32') return map;
   const out = await execText(
     '/usr/sbin/lsof',
     ['-nP', `-iTCP:${MUSE_PLUGIN_PORT}`, '-sTCP:ESTABLISHED', '-Fpn'],
@@ -1432,13 +1440,18 @@ class MusePoolManager {
 
   private scheduleEmit() {
     if (this.emitTimer) return;
+    const act = getMainWindowActivity();
+    if (!act.hasLive) return;
+    const delayMs = act.hasVisible ? 900 : 2500;
     this.emitTimer = setTimeout(async () => {
       this.emitTimer = null;
+      const liveNow = getMainWindowActivity();
+      if (!liveNow.hasLive) return;
       try {
         const st = await this.getState();
         IPC.send('musePoolStateChange', st);
       } catch {}
-    }, 260);
+    }, delayMs);
   }
 
   private parseChromesFromPsLines(lines: string[]): ChromeRunningInfo[] {
@@ -1467,7 +1480,6 @@ class MusePoolManager {
   }
 
   private async listRunningChromes(forceRefresh = false): Promise<ChromeRunningInfo[]> {
-    if (process.platform === 'win32') return [];
     const now = Date.now();
     if (!forceRefresh && this.chromesCache && now - this.chromesCache.at < 3000) {
       return this.chromesCache.list;
@@ -1476,8 +1488,30 @@ class MusePoolManager {
 
     this.chromesPending = (async () => {
       try {
-        const out = await execText('/bin/ps', ['-ax', '-o', 'pid=,command='], 6000);
-        const list = this.parseChromesFromPsLines(out.split('\n'));
+        let list: ChromeRunningInfo[];
+        if (process.platform === 'win32') {
+          const procs = await listWindowsProcesses(forceRefresh);
+          list = [];
+          for (const p of procs) {
+            if (!/^chrome(\.exe)?$/i.test(p.name)) continue;
+            const cmd = p.commandLine || '';
+            if (/\s--type=/i.test(cmd) || /chrome_crashpad_handler/i.test(cmd)) continue;
+            const userDataDir = extractUserDataDirFromCommand(cmd);
+            const portMatch = cmd.match(/--remote-debugging-port=(\d+)/i);
+            const debugPort = portMatch ? Number(portMatch[1]) || null : null;
+            if (userDataDir || debugPort) {
+              list.push({
+                pid: p.pid,
+                userDataDir,
+                folderName: userDataDir ? basename(userDataDir).toLowerCase() : '',
+                debugPort,
+              });
+            }
+          }
+        } else {
+          const out = await execText('/bin/ps', ['-ax', '-o', 'pid=,command='], 6000);
+          list = this.parseChromesFromPsLines(out.split('\n'));
+        }
         this.chromesCache = { at: Date.now(), list };
         return list;
       } finally {
@@ -1818,27 +1852,52 @@ class MusePoolManager {
           this.tryFastBindClient(c);
         }
 
-        const [portToHelperPid, psOut, lookup] = await Promise.all([
+        const [portToHelperPid, psOut, winProcs, lookup] = await Promise.all([
           listClientPidsOnMusePort(),
           process.platform === 'win32'
             ? Promise.resolve('')
             : execText('/bin/ps', ['-ax', '-o', 'pid=,ppid=,command='], 8000),
+          process.platform === 'win32'
+            ? listWindowsProcesses(true)
+            : Promise.resolve([]),
           this.buildAccountLookup(),
         ]);
 
-        const psLines = psOut ? psOut.split('\n') : [];
-        if (psLines.length > 0) {
-          this.chromesCache = { at: Date.now(), list: this.parseChromesFromPsLines(psLines) };
-        }
-
         const procMap = new Map<number, { ppid: number; cmd: string }>();
-        for (const line of psLines) {
-          const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
-          if (!m) continue;
-          const pid = Number(m[1]);
-          const ppid = Number(m[2]);
-          if (pid > 0) {
-            procMap.set(pid, { ppid, cmd: m[3] || '' });
+        if (process.platform === 'win32') {
+          const winChromes: ChromeRunningInfo[] = [];
+          for (const p of winProcs) {
+            procMap.set(p.pid, { ppid: p.ppid, cmd: p.commandLine || '' });
+            if (/^chrome(\.exe)?$/i.test(p.name) && !/\s--type=/i.test(p.commandLine || '')) {
+              const userDataDir = extractUserDataDirFromCommand(p.commandLine || '');
+              const portMatch = (p.commandLine || '').match(/--remote-debugging-port=(\d+)/i);
+              const debugPort = portMatch ? Number(portMatch[1]) || null : null;
+              if (userDataDir || debugPort) {
+                winChromes.push({
+                  pid: p.pid,
+                  userDataDir,
+                  folderName: userDataDir ? basename(userDataDir).toLowerCase() : '',
+                  debugPort,
+                });
+              }
+            }
+          }
+          if (winChromes.length > 0) {
+            this.chromesCache = { at: Date.now(), list: winChromes };
+          }
+        } else {
+          const psLines = psOut ? psOut.split('\n') : [];
+          if (psLines.length > 0) {
+            this.chromesCache = { at: Date.now(), list: this.parseChromesFromPsLines(psLines) };
+          }
+          for (const line of psLines) {
+            const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+            if (!m) continue;
+            const pid = Number(m[1]);
+            const ppid = Number(m[2]);
+            if (pid > 0) {
+              procMap.set(pid, { ppid, cmd: m[3] || '' });
+            }
           }
         }
 
@@ -1857,7 +1916,7 @@ class MusePoolManager {
             if (!info) break;
             const dirMatch = info.cmd.match(/--user-data-dir=(?:"([^"]+)"|'([^']+)'|(.+?)(?=\s+--|$))/);
             if (dirMatch && !userDataDir) {
-              userDataDir = (dirMatch[1] || dirMatch[2] || dirMatch[3] || '').trim().replace(/\/+$/, '');
+              userDataDir = (dirMatch[1] || dirMatch[2] || dirMatch[3] || '').trim().replace(/[\\/]+$/, '');
             }
             if (info.cmd && !info.cmd.includes(' --type=')) {
               mainPid = curPid;
@@ -5210,8 +5269,8 @@ class MusePoolManager {
           await cdpSend(musePage.webSocketDebuggerUrl, 'Page.bringToFront', {}, 2000).catch(() => {});
         }
       }
-      // 2. macOS 原生激活对应进程窗口到最前
-      if (process.platform === 'darwin') {
+      // 2. 原生激活对应进程窗口到最前（macOS & Windows）
+      if (process.platform === 'darwin' || process.platform === 'win32') {
         await runBrowserWindowNative(['activate-app', String(w.pid)]).catch(() => {});
       }
       return { ok: true };
@@ -5388,7 +5447,7 @@ class MusePoolManager {
                 ).catch(() => {});
               }
             }
-            if (activateOsWindow && process.platform === 'darwin') {
+            if (activateOsWindow && (process.platform === 'darwin' || process.platform === 'win32')) {
               await runBrowserWindowNative(['activate-app', String(w.pid)]).catch(() => {});
             }
             opened++;
@@ -5407,16 +5466,19 @@ class MusePoolManager {
 
       // 情况 3：外部独立 Chrome Profile 目录，直接拉起该目录并进入 muse.ai
       const userDataDir = rem?.userDataDir || (key.startsWith('dir:') ? key.slice(4) : '');
-      if (userDataDir && process.platform === 'darwin') {
+      if (userDataDir && (process.platform === 'darwin' || process.platform === 'win32')) {
         try {
-          const child = spawn(
-            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-            [`--user-data-dir=${userDataDir}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', targetUrl],
-            { detached: true, stdio: 'ignore' },
-          );
-          child.unref();
-          opened++;
-          openedKeys.push(key);
+          const chromeExe = await guessChromeExecutablePath();
+          if (chromeExe) {
+            const child = spawn(
+              chromeExe,
+              [`--user-data-dir=${userDataDir}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', targetUrl],
+              { detached: true, stdio: 'ignore' },
+            );
+            child.unref();
+            opened++;
+            openedKeys.push(key);
+          }
         } catch {}
       }
     }
@@ -6631,7 +6693,7 @@ class MusePoolManager {
               ).catch(() => {});
             }
           }
-          if (!background && process.platform === 'darwin') {
+          if (!background && (process.platform === 'darwin' || process.platform === 'win32')) {
             await runBrowserWindowNative(['activate-app', String(w.pid)]).catch(() => {});
           }
           return { opened: true };
@@ -6674,11 +6736,15 @@ class MusePoolManager {
 
     // 情况 3：外部独立 Profile 目录
     const userDataDir = rem?.userDataDir || (key.startsWith('dir:') ? key.slice(4) : '');
-    if (userDataDir && process.platform === 'darwin') {
+    if (userDataDir && (process.platform === 'darwin' || process.platform === 'win32')) {
       try {
+        const chromeExe = await guessChromeExecutablePath();
+        if (!chromeExe) {
+          return { opened: false, error: '未检测到 Chrome 可执行文件，请在设置中配置路径' };
+        }
         const port = await (await import('get-port')).default();
         const child = spawn(
-          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          chromeExe,
           [
             `--user-data-dir=${userDataDir}`,
             '--no-first-run',

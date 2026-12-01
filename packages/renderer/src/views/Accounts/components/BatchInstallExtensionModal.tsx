@@ -9,7 +9,8 @@ import type {
 const STORAGE_PATH_KEY = 'hedra_batch_install_ext_path_v1';
 const STORAGE_DIRECT_KEY = 'hedra_batch_install_ext_direct_v1';
 const STORAGE_CONCURRENCY_KEY = 'hedra_batch_install_ext_concurrency_v1';
-const DEFAULT_EXT_PATH = '/Volumes/jw/代码/FlowCue插件/FlowCue/extension';
+const IS_MAC = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '');
+const DEFAULT_EXT_PATH = IS_MAC ? '/Volumes/jw/代码/FlowCue插件/FlowCue/extension' : '';
 
 interface BatchInstallExtensionModalProps {
   open: boolean;
@@ -219,7 +220,7 @@ export const BatchInstallExtensionModal: React.FC<BatchInstallExtensionModalProp
               value={extensionPath}
               onChange={(e) => handlePathChange(e.target.value)}
               disabled={running}
-              placeholder="例如：/Volumes/jw/代码/FlowCue插件/FlowCue/extension"
+              placeholder={IS_MAC ? '例如：/Volumes/jw/代码/FlowCue插件/FlowCue/extension' : '例如：D:\\Extensions\\FlowCue\\extension'}
             />
             <Button disabled={running} onClick={handlePickDir} icon={<Icon icon="mdi:folder-open-outline" width={16} />}>
               选择目录

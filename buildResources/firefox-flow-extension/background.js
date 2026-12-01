@@ -377,13 +377,18 @@
       };
     }
 
-    // 清理初始空白页（只剩 1 个 about:blank 时留到建完新标签后再关）
-    const blankTabs = allTabs.filter((t) => (t.url === 'about:blank' || t.url === 'about:newtab') && t.cookieStoreId === 'firefox-default');
+    // 清理初始空白页（只剩空白页时切到新建的 Flow 标签页，防止火狐停留在 about:newtab / about:home 空白画面）
+    const blankTabs = allTabs.filter(
+      (t) =>
+        (t.url === 'about:blank' || t.url === 'about:newtab' || t.url === 'about:home') &&
+        t.cookieStoreId === 'firefox-default',
+    );
+    const shouldActivate = active || (blankTabs.length > 0 && allTabs.length === blankTabs.length);
     const created = await browser.tabs.create({
       windowId: win.id,
       cookieStoreId: storeId,
       url,
-      active,
+      active: shouldActivate,
     });
     await setTabAutoDiscardable(created.id, false);
     if (blankTabs.length > 0 && allTabs.length === blankTabs.length) {

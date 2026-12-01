@@ -5,16 +5,31 @@ import { homedir } from 'node:os';
 import { Notification, shell } from 'electron';
 import getPort from 'get-port';
 import { IPC } from '@main/IPC';
+import { getMainWindowActivity } from '@main/IPC/IPCMain';
 import { db } from '@main/db/DBServer';
 import { getStableProfilePath } from '@main/helpers/bookmarksTemplate';
 import { getAccountMeta, setAccountMeta } from '@main/helpers/metaStore';
 import { closeChromeProcess, emailToPidMap, guessChromeExecutablePath, isPidAlive, launchChromeWithExtensions } from '@main/helpers/chromeOperator';
+import { runBrowserWindowNative } from '@main/helpers/browserWindowNative';
+import {
+  extractUserDataDirFromCommand,
+  findCachedWindowsChromePidByUserDataDir,
+  findWindowsChromePidByUserDataDir,
+  findWindowsPidForLocalPort,
+  listWindowsProcesses,
+  normalizePathForCompare,
+} from '@main/helpers/win32ProcessHelper';
 import { taskManager } from '@main/modules/taskManager';
 import { FlowPluginServer, type FlowPluginClient } from './pluginServer';
 import { checkFlowProjectReadyExpression, claimFlowRewardCreditsExpression, classifyAuthOrBlockedUrl, clickNewProjectExpression, dismissFlowOnboardingExpression, cdpSend, evaluate, extractProjectId, inspectFlowEntryGateExpression, isFlowUrl, isGoogleAuthUrl, listPages, navigate, toChineseFlowUrl, type CdpPage } from './cdp';
 import { ensureSilentDownloadPrefs, extractSpokenScriptFromPrompt, findAssets, findDownloadedByName, findGeneratedImagePaths, flipImage, makeUploadCopy, refreshExistingImages, refreshRowImageMeta, uploadNameFor, getProfileDownloadDir, getProfileDownloadDirs, groupFolderName, hasActiveCrdownload, isGenerated, isGeneratedImage, locateDownloaded, moveToOutput, outputFileName } from './assets';
 import { clearFlowMediaOnImagePage, runFlowImageBatchOnSlot, type FlowImageTaskItem } from './imageCdpRunner';
-import { DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
+import { firefoxFlowBridge, getFlowFirefoxDownloadDir } from './firefoxFlowBridge';
+import { clearFlowMediaOnFirefoxTab, runFlowImageBatchOnFirefoxTab } from './firefoxImageRunner';
+import { runGptImageBatchOnSlot, type GptImageTaskItem } from './gptImageCdpRunner';
+import { DOLA_CHAT_URL, getDolaModelSpec, getDolaUtcDayKey, runDolaVideoBatchOnSlot, type DolaVideoTaskItem } from './dolaVideoCdpRunner';
+import { RH_START_URL, runRhVideoBatchOnSlot, type RhVideoTaskItem } from './rhVideoCdpRunner';
+import { ALL_WORKBENCH_KINDS, cloneAccountPoolConfig, DEFAULT_FLOW_POOL_SETTINGS, getFlowPoolDir, loadFlowPoolState, saveFlowPoolState, type FlowPoolPersisted } from './store';
 import { VkBridgeService, getHedraSourceId, type VkPushPayload } from './vkBridge';
 import { resolveVkReturnRows, type VkReturnRow, type VkReturnReceipt, type VkReturnMatch } from './vkReturnRouting';
 import { scanMediaCatalog, mediaKey, excludedMediaDirs } from './mediaCatalog';
@@ -26,7 +41,7 @@ import {
   upsertRowPromptVersion,
 } from './promptVersions';
 import type {
-  FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAccountSnapshot, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
+  FlowAccountPoolConfig, FlowAccountRecord, FlowAccountRunState, FlowAccountStateInfo, FlowLogItem, FlowPoolAccountSnapshot, FlowPoolAlert, FlowPoolSettings, FlowPoolState,
   FlowRow, FlowSlotPhase, FlowSlotView, FlowTaskTab, FlowTaskTabSummary, FlowWorkbenchKind,
 } from './types';
 
@@ -96,6 +111,18 @@ interface Slot {
   preferredTabId?: string;
   /** 生图模式：本账号本次累计触发「异常活动」提醒次数（累计 20+ 次才换号） */
   imageAbnormalHits?: number;
+  /** 生图运行引擎：chrome 独立窗口 / firefox 单窗多容器 */
+  browserEngine?: 'chrome' | 'firefox';
+  /** 火狐多容器标签页 ID */
+  ffTabId?: number;
+  /** 火狐容器 cookieStoreId */
+  ffCookieStoreId?: string;
+  /** 火狐容器名称 */
+  ffContainerName?: string;
+  /** 若复用了 FirefoxPool 实例，记录其 ffInstanceId（如 ff-23） */
+  ffInstanceId?: string;
+  /** 火狐容器已挂载自动登录助手（允许 Google 自动登录流程跑完） */
+  ffLoginArmed?: boolean;
 }
 
 const MAX_LOGS = 400;
@@ -118,7 +145,10 @@ function execText(cmd: string, args: string[], timeout = 5000): Promise<string> 
 
 /** 通过插件连接的本地端口，找到发起连接的进程 PID（Chrome 的网络服务子进程） */
 async function pidForRemotePort(port: number): Promise<number | null> {
-  if (!port || process.platform === 'win32') return null;
+  if (!port) return null;
+  if (process.platform === 'win32') {
+    return findWindowsPidForLocalPort(port);
+  }
   // 注意：macOS 的 lsof 加 -sTCP:ESTABLISHED 过滤时经常什么都不返回，这里不加状态过滤
   const out = await execText('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-Fpn']);
   let cur: number | null = null;
@@ -134,16 +164,28 @@ async function pidForRemotePort(port: number): Promise<number | null> {
 }
 
 async function commandOf(pid: number): Promise<string> {
+  if (process.platform === 'win32') {
+    const procs = await listWindowsProcesses();
+    return procs.find((p) => p.pid === pid)?.commandLine || '';
+  }
   return (await execText('/bin/ps', ['-ww', '-o', 'command=', '-p', String(pid)])).trim();
 }
 
 async function parentPid(pid: number): Promise<number | null> {
+  if (process.platform === 'win32') {
+    const procs = await listWindowsProcesses();
+    const ppid = procs.find((p) => p.pid === pid)?.ppid || 0;
+    return Number.isInteger(ppid) && ppid > 1 ? ppid : null;
+  }
   const out = (await execText('/bin/ps', ['-o', 'ppid=', '-p', String(pid)])).trim();
   const n = Number(out);
   return Number.isInteger(n) && n > 1 ? n : null;
 }
 
 function singletonPid(userDataDir: string): number | null {
+  if (process.platform === 'win32') {
+    return findCachedWindowsChromePidByUserDataDir(userDataDir);
+  }
   try {
     const lock = readlinkSync(join(userDataDir, 'SingletonLock'));
     const pid = Number(lock.slice(lock.lastIndexOf('-') + 1));
@@ -284,6 +326,10 @@ export class FlowPoolManager {
   private activeTargetRowIds: Set<string> | null = null;
   private vkBridge: VkBridgeService;
   private vkPushBusy = false;
+  /** auto_on_slow 弱网自动压缩窗口：最近发生过上传超时后的 20 分钟内自动对大 PNG 启用 92% JPG 上传副本 */
+  private slowUploadJpgUntil = 0;
+  private slowUploadRefStems = new Set<string>();
+  private loggedJpgCopyStems = new Set<string>();
 
   constructor() {
     this.data = loadFlowPoolState();
@@ -389,6 +435,7 @@ export class FlowPoolManager {
     this.server.on('hosted', (c: FlowPluginClient, type: string, msg: any) => this.onHosted(c, type, msg));
     this.server.on('alarm', (c: FlowPluginClient, message: string, msg?: any) => this.onAlarm(c, message, msg));
     this.vkBridge.start();
+    firefoxFlowBridge.onStateChanged = () => this.emit();
     setTimeout(() => this.vkBridge.writeExportSnapshot(), 1500);
   }
 
@@ -493,18 +540,58 @@ export class FlowPoolManager {
     return base;
   }
 
-  private getTabKind(tab?: FlowTaskTab): FlowWorkbenchKind {
-    return tab?.kind === 'image' ? 'image' : 'video';
+  private normalizeKind(k?: any): FlowWorkbenchKind {
+    return k === 'image' || k === 'gpt_image' || k === 'dola_video' || k === 'rh_video' ? k : 'video';
   }
 
-  private isRowMissingAssets(r: FlowRow, isImage: boolean): boolean {
-    if (!isImage) {
+  private getTabKind(tab?: FlowTaskTab): FlowWorkbenchKind {
+    return this.normalizeKind(tab?.kind);
+  }
+
+  private isImageOutputKind(kind: FlowWorkbenchKind): boolean {
+    return kind === 'image' || kind === 'gpt_image';
+  }
+
+  private allowsZeroRefKind(kind: FlowWorkbenchKind): boolean {
+    return kind === 'image' || kind === 'gpt_image' || kind === 'dola_video';
+  }
+
+  private isFlowKind(kind?: FlowWorkbenchKind): boolean {
+    const k = this.normalizeKind(kind);
+    return k === 'video' || k === 'image';
+  }
+
+  private isRowMissingAssets(r: FlowRow, kindOrIsImage: boolean | FlowWorkbenchKind): boolean {
+    const kind: FlowWorkbenchKind =
+      typeof kindOrIsImage === 'boolean' ? (kindOrIsImage ? 'image' : 'video') : this.normalizeKind(kindOrIsImage);
+    if (kind === 'video') {
       return !r.imagePath || (Boolean(r.endImageName) && !r.endImagePath);
     }
     const hasMain = Boolean(String(r.imageName || '').trim());
     const hasEnd = Boolean(String(r.endImageName || '').trim());
     const extras = Array.isArray(r.extraImageNames) ? r.extraImageNames.filter((n) => String(n || '').trim()) : [];
-    if (!hasMain && !hasEnd && extras.length === 0) return false; // 0 张参考图纯文生图直接就绪
+
+    if (kind === 'rh_video') {
+      // RunningHub 至少需要 1 张图片；H3 数字人 / Inf 数字人还需要音频（行音频或全局默认音频）
+      const hasAnyImg =
+        Boolean(r.imagePath && existsSync(r.imagePath)) ||
+        Boolean(r.endImagePath && existsSync(r.endImagePath)) ||
+        (Array.isArray(r.extraImagePaths) && r.extraImagePaths.some((p) => p && existsSync(p)));
+      if (!hasAnyImg) return true;
+      if (hasMain && (!r.imagePath || !existsSync(r.imagePath))) return true;
+      if (hasEnd && (!r.endImagePath || !existsSync(r.endImagePath))) return true;
+      const rhMod = this.settings.rhModule || 'multi';
+      if (rhMod === 'mv' || rhMod === 'inf') {
+        const audio = (r.audioPath && existsSync(r.audioPath))
+          ? r.audioPath
+          : (this.settings.rhDefaultAudioPath && existsSync(this.settings.rhDefaultAudioPath) ? this.settings.rhDefaultAudioPath : '');
+        if (!audio) return true;
+      }
+      return false;
+    }
+
+    // Flow 生图 / GPT 生图 / Dola 生视频均支持 0 张参考图纯文生成 + 1～N 张参考图
+    if (!hasMain && !hasEnd && extras.length === 0) return false;
     if (hasMain && (!r.imagePath || !existsSync(r.imagePath))) return true;
     if (hasEnd && (!r.endImagePath || !existsSync(r.endImagePath))) return true;
     if (extras.length > 0) {
@@ -516,11 +603,86 @@ export class FlowPoolManager {
     return false;
   }
 
-  /** 顶部切换「生视频 / 生图」工作台模式（共享同一套账号池，各自管理独立的任务标签） */
+  private getTabKindLabelPrefix(kind: FlowWorkbenchKind): string {
+    switch (kind) {
+      case 'image': return 'Flow生图';
+      case 'gpt_image': return 'GPT生图';
+      case 'dola_video': return 'Dola视频';
+      case 'rh_video': return 'RH视频';
+      default: return '任务';
+    }
+  }
+
+  private ensureAccountPoolsByKind(): Record<FlowWorkbenchKind, FlowAccountPoolConfig> {
+    const s = this.data.settings;
+    if (!s.accountPoolsByKind || typeof s.accountPoolsByKind !== 'object') {
+      s.accountPoolsByKind = {};
+    }
+    const fallback = cloneAccountPoolConfig({
+      enabledGroups: s.enabledGroups,
+      excludedGroups: s.excludedGroups,
+      accountBatches: s.accountBatches,
+      activeBatchId: s.activeBatchId,
+      accountIds: s.accountIds,
+      lastLaunchedAccountId: s.lastLaunchedAccountId,
+    });
+    for (const k of ALL_WORKBENCH_KINDS) {
+      if (!s.accountPoolsByKind[k]) {
+        s.accountPoolsByKind[k] = cloneAccountPoolConfig(fallback);
+      }
+    }
+    return s.accountPoolsByKind as Record<FlowWorkbenchKind, FlowAccountPoolConfig>;
+  }
+
+  private getPoolForKind(kind?: FlowWorkbenchKind): FlowAccountPoolConfig {
+    const k = this.normalizeKind(kind || this.settings.workbenchKind || 'video');
+    return this.ensureAccountPoolsByKind()[k];
+  }
+
+  private getAccountIdsForKind(kind?: FlowWorkbenchKind): number[] {
+    return this.getPoolForKind(kind).accountIds;
+  }
+
+  private saveTopLevelPoolToKind(kind: FlowWorkbenchKind) {
+    const k = this.normalizeKind(kind);
+    const pools = this.ensureAccountPoolsByKind();
+    pools[k] = cloneAccountPoolConfig({
+      enabledGroups: this.data.settings.enabledGroups,
+      excludedGroups: this.data.settings.excludedGroups,
+      accountBatches: this.data.settings.accountBatches,
+      activeBatchId: this.data.settings.activeBatchId,
+      accountIds: this.data.settings.accountIds,
+      lastLaunchedAccountId: this.data.settings.lastLaunchedAccountId,
+    });
+  }
+
+  private loadKindPoolToTopLevel(kind: FlowWorkbenchKind) {
+    const k = this.normalizeKind(kind);
+    const pool = cloneAccountPoolConfig(this.getPoolForKind(k));
+    this.data.settings.enabledGroups = pool.enabledGroups;
+    this.data.settings.excludedGroups = pool.excludedGroups;
+    this.data.settings.accountBatches = pool.accountBatches;
+    this.data.settings.activeBatchId = pool.activeBatchId;
+    this.data.settings.accountIds = pool.accountIds;
+    this.data.settings.lastLaunchedAccountId = pool.lastLaunchedAccountId || 0;
+    this.lastLaunchedAccountId = pool.lastLaunchedAccountId || 0;
+  }
+
+  private switchPoolKind(prevKind: FlowWorkbenchKind, nextKind: FlowWorkbenchKind) {
+    const p = this.normalizeKind(prevKind);
+    const n = this.normalizeKind(nextKind);
+    if (p === n) return;
+    this.saveTopLevelPoolToKind(p);
+    this.loadKindPoolToTopLevel(n);
+  }
+
+  /** 顶部切换工作台平台模式（Flow视频 / Flow生图 / GPT生图 / Dola视频 / RH视频，各工具独立账号组） */
   switchWorkbenchKind(kind: FlowWorkbenchKind) {
     this.syncToActiveTab();
-    const targetKind: FlowWorkbenchKind = kind === 'image' ? 'image' : 'video';
+    const prevKind = this.normalizeKind(this.data.settings.workbenchKind);
+    const targetKind = this.normalizeKind(kind);
     this.data.settings.workbenchKind = targetKind;
+    this.switchPoolKind(prevKind, targetKind);
     const tabs = this.ensureTaskTabs();
     const sameKindTabs = tabs.filter((t) => this.getTabKind(t) === targetKind);
     if (sameKindTabs.length > 0) {
@@ -532,9 +694,10 @@ export class FlowPoolManager {
       const subdir = this.buildNewBatchSubdir();
       const fixedOutputDir = subdir && this.settings.outputDir ? join(this.settings.outputDir, subdir) : undefined;
       if (fixedOutputDir) mkdirSync(fixedOutputDir, { recursive: true });
+      const prefix = this.getTabKindLabelPrefix(targetKind);
       const newTab: FlowTaskTab = {
         id: `task_tab_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-        name: targetKind === 'image' ? '生图任务 1' : '任务 1',
+        name: `${prefix} 1`,
         kind: targetKind,
         rows: [],
         materialDir: this.settings.materialDir || '',
@@ -559,8 +722,11 @@ export class FlowPoolManager {
     const tabs = this.ensureTaskTabs();
     const target = tabs.find((t) => t.id === tabId);
     if (!target) throw new Error('未找到对应的任务标签');
+    const prevKind = this.normalizeKind(this.data.settings.workbenchKind);
+    const nextKind = this.getTabKind(target);
     this.data.activeTaskTabId = target.id;
-    this.data.settings.workbenchKind = this.getTabKind(target);
+    this.data.settings.workbenchKind = nextKind;
+    this.switchPoolKind(prevKind, nextKind);
     this.syncFromActiveTab();
     this.save();
     this.emit();
@@ -570,15 +736,18 @@ export class FlowPoolManager {
   addTaskTab(customName?: string, kindOverride?: FlowWorkbenchKind) {
     this.syncToActiveTab();
     const tabs = this.ensureTaskTabs();
-    const tabKind: FlowWorkbenchKind = kindOverride || this.settings.workbenchKind || 'video';
+    const prevKind = this.normalizeKind(this.data.settings.workbenchKind);
+    const tabKind: FlowWorkbenchKind = this.normalizeKind(kindOverride || this.settings.workbenchKind || 'video');
     let idx = tabs.filter((t) => this.getTabKind(t) === tabKind).length + 1;
-    const prefix = tabKind === 'image' ? '生图任务' : '任务';
+    const prefix = this.getTabKindLabelPrefix(tabKind);
     const existingNames = new Set(tabs.map((t) => t.name));
     while (existingNames.has(`${prefix} ${idx}`)) idx++;
     const subdir = this.buildNewBatchSubdir();
     const fixedOutputDir = subdir && this.settings.outputDir ? join(this.settings.outputDir, subdir) : undefined;
     if (fixedOutputDir) mkdirSync(fixedOutputDir, { recursive: true });
-    const name = String(customName || '').trim() || (tabKind === 'image' ? `生图 · ${subdir.replaceAll('/', ' · ') || idx}` : subdir.replaceAll('/', ' · '));
+    const name =
+      String(customName || '').trim() ||
+      (tabKind === 'video' ? subdir.replaceAll('/', ' · ') : `${prefix} · ${subdir.replaceAll('/', ' · ') || idx}`);
     const newTab: FlowTaskTab = {
       id: `task_tab_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       name,
@@ -595,10 +764,22 @@ export class FlowPoolManager {
     tabs.push(newTab);
     this.data.activeTaskTabId = newTab.id;
     this.data.settings.workbenchKind = tabKind;
+    this.switchPoolKind(prevKind, tabKind);
     this.syncFromActiveTab();
     this.save(true);
     this.emit();
     return this.getState();
+  }
+
+  setRowAudio(rowId: string, audioPath: string) {
+    const row = this.rowById(rowId);
+    if (!row) throw new Error('未找到对应任务行');
+    row.audioPath = audioPath;
+    row.audioName = basename(audioPath);
+    row.updatedAt = now();
+    this.save();
+    this.emit();
+    return { ok: true, audioPath: row.audioPath, audioName: row.audioName };
   }
 
   renameTaskTab(tabId: string, name: string) {
@@ -662,20 +843,108 @@ export class FlowPoolManager {
     this.emit();
   }
 
+  private lastBroadcastTabId = '';
+  private lastBroadcastRowCount = -1;
+  private lastBroadcastRowFp = new Map<string, string>();
+  private lastBroadcastPromptFp = new Map<string, string>();
+  private lastBroadcastRecordsAt = 0;
+
+  private computeRowBroadcastFp(r: FlowRow): { rowFp: string; promptFp: string } {
+    const outLen = r.outputPaths?.length || 0;
+    const lastOut = outLen > 0 ? r.outputPaths![outLen - 1] : '';
+    const pvLen = r.promptVersions?.length || 0;
+    const lastPv = pvLen > 0 ? r.promptVersions![pvLen - 1] : undefined;
+    const vpvKeys = r.videoPromptVersions ? Object.keys(r.videoPromptVersions).length : 0;
+    const promptFp = `${r.prompt?.length || 0}:${r.prompt ? r.prompt.slice(0, 24) + r.prompt.slice(-16) : ''}|${r.spokenScript?.length || 0}|${r.activePromptVersion || 0}|${pvLen}:${lastPv?.version || 0}:${lastPv?.createdAt || 0}|${vpvKeys}`;
+    const rowFp = `${r.status}|${r.message || ''}|${r.outputPath || ''}|${outLen}:${lastOut}|${r.updatedAt || 0}|${r.roundDone || 0}/${r.roundTarget || 1}|${r.attempts || 0}/${r.uploadAttempts || 0}|${r.accountId || 0}:${r.accountEmail || ''}|${r.reviewStatus || ''}|${r.rejectedOutputPath || ''}|${r.vkReturnState || ''}|${r.vkDeliveredAt || 0}|${r.imagePath || ''}|${r.flippedPath || ''}|${r.endImagePath || ''}|${r.mode || ''}|${r.groupName || ''}|${r.forceRegenerate ? 1 : 0}|${r.pendingRegenAfterRun ? 1 : 0}|${r.replaceOld ? 1 : 0}|${r.regenCount || 0}|${promptFp}`;
+    return { rowFp, promptFp };
+  }
+
+  private buildBroadcastState(forceFull = false): FlowPoolState {
+    const full = this.getState();
+    const tabId = full.activeTaskTabId || '';
+    const allRows = full.rows || [];
+    const nowMs = now();
+
+    const canDelta =
+      !forceFull &&
+      tabId !== '' &&
+      tabId === this.lastBroadcastTabId &&
+      allRows.length === this.lastBroadcastRowCount &&
+      this.lastBroadcastRowCount > 0;
+
+    if (!canDelta) {
+      this.lastBroadcastTabId = tabId;
+      this.lastBroadcastRowCount = allRows.length;
+      this.lastBroadcastRowFp.clear();
+      this.lastBroadcastPromptFp.clear();
+      for (const r of allRows) {
+        const { rowFp, promptFp } = this.computeRowBroadcastFp(r);
+        this.lastBroadcastRowFp.set(r.id, rowFp);
+        this.lastBroadcastPromptFp.set(r.id, promptFp);
+      }
+      this.lastBroadcastRecordsAt = nowMs;
+      return full;
+    }
+
+    const deltaRows: FlowRow[] = [];
+    for (const r of allRows) {
+      const { rowFp, promptFp } = this.computeRowBroadcastFp(r);
+      if (this.lastBroadcastRowFp.get(r.id) === rowFp) continue;
+      const prevPromptFp = this.lastBroadcastPromptFp.get(r.id);
+      this.lastBroadcastRowFp.set(r.id, rowFp);
+      this.lastBroadcastPromptFp.set(r.id, promptFp);
+      if (prevPromptFp === promptFp) {
+        // 仅状态/进度/路径变化，省略大段 prompt 与 promptVersions（前端合并时自动沿用旧值），单次广播瘦身 95%+
+        const slim: any = { ...r, _promptOmitted: true };
+        delete slim.prompt;
+        delete slim.spokenScript;
+        delete slim.promptVersions;
+        delete slim.videoPromptVersions;
+        deltaRows.push(slim);
+      } else {
+        deltaRows.push(r);
+      }
+    }
+
+    const omitRecords = nowMs - this.lastBroadcastRecordsAt < 5_000;
+    if (!omitRecords) this.lastBroadcastRecordsAt = nowMs;
+
+    return {
+      ...full,
+      rows: deltaRows,
+      rowsIsDelta: true,
+      rowsTotalCount: allRows.length,
+      accountRecords: omitRecords ? {} : full.accountRecords,
+      accountRecordsOmitted: omitRecords,
+    };
+  }
+
   private emit(immediate = false) {
+    const sendNow = (forceFull: boolean) => {
+      const act = getMainWindowActivity();
+      if (!act.hasLive) return;
+      try {
+        IPC.send('flowPoolStateChange', this.buildBroadcastState(forceFull));
+      } catch {}
+    };
     if (immediate) {
       if (this.emitTimer) {
         clearTimeout(this.emitTimer);
         this.emitTimer = null;
       }
-      try { IPC.send('flowPoolStateChange', this.getState()); } catch { }
+      sendNow(false);
       return;
     }
     if (this.emitTimer) return;
+    const act = getMainWindowActivity();
+    if (!act.hasLive) return;
+    // 前台可见时 800ms 合并一次；后台/最小化时自动降频到 2500ms，彻底杜绝 IPC 队列堆积导致渲染进程 OOM
+    const delayMs = act.hasVisible ? 800 : 2500;
     this.emitTimer = setTimeout(() => {
       this.emitTimer = null;
-      try { IPC.send('flowPoolStateChange', this.getState()); } catch { }
-    }, 600);
+      sendNow(false);
+    }, delayMs);
   }
 
   private lastVkReturnReceipt: FlowPoolState['lastVkReturnReceipt'] = null;
@@ -748,10 +1017,13 @@ export class FlowPoolManager {
         accountId: s.accountId,
         email: s.email,
         kind: s.kind || 'video',
+        browserEngine: s.browserEngine || 'chrome',
+        ffTabId: s.ffTabId,
+        ffContainerName: s.ffContainerName,
         phase: s.phase,
         pid: s.pid,
         debugPort: s.port,
-        pluginConnected: !!s.clientId,
+        pluginConnected: s.browserEngine === 'firefox' ? firefoxFlowBridge.isTabConnected(s.ffTabId) : !!s.clientId,
         points: s.points,
         currentUrl: s.currentUrl,
         assignedTotal: s.assignedTotal,
@@ -770,6 +1042,7 @@ export class FlowPoolManager {
       alert: this.alert,
       logs: this.logs.slice(-200),
       strayClients: [...this.server.clients.keys()].filter((id) => !mapped.has(id)).length,
+      firefoxFlowStatus: firefoxFlowBridge.getStatus(),
       lastVkReturnReceipt: this.lastVkReturnReceipt,
     };
   }
@@ -1333,7 +1606,24 @@ export class FlowPoolManager {
   updateSettings(patch: Partial<FlowPoolSettings>) {
     const prevMaterialDir = this.settings.materialDir;
     const prevOutputDir = this.settings.outputDir;
+    const prevKind = this.normalizeKind(this.settings.workbenchKind);
+    const nextKind = patch.workbenchKind ? this.normalizeKind(patch.workbenchKind) : prevKind;
+    const hasExplicitPoolPatch =
+      patch.accountIds !== undefined ||
+      patch.enabledGroups !== undefined ||
+      patch.excludedGroups !== undefined ||
+      patch.accountBatches !== undefined ||
+      patch.activeBatchId !== undefined ||
+      patch.lastLaunchedAccountId !== undefined;
+    if (prevKind !== nextKind) {
+      this.saveTopLevelPoolToKind(prevKind);
+    }
     this.data.settings = { ...DEFAULT_FLOW_POOL_SETTINGS, ...this.settings, ...patch };
+    if (prevKind !== nextKind && !hasExplicitPoolPatch) {
+      this.loadKindPoolToTopLevel(nextKind);
+    } else {
+      this.saveTopLevelPoolToKind(nextKind);
+    }
     if ((this.data.settings.maxRetries || 0) < 3) {
       this.data.settings.maxRetries = 3;
     }
@@ -1355,12 +1645,16 @@ export class FlowPoolManager {
       this.refreshGenerated();
     }
     if (this.running && Array.isArray(patch.accountIds)) {
-      const nextSet = new Set(this.settings.accountIds);
-      for (const id of this.settings.accountIds) {
+      const curKindIds = this.getAccountIdsForKind(nextKind);
+      for (const id of curKindIds) {
         if (!this.accountStates[id]) {
-          const cd = this.getAccountCooldownStatus(id);
+          const cd = this.getAccountCooldownStatus(id, nextKind);
           if (cd.refreshedSinceExhausted) {
-            this.record(id).exhaustedAt = undefined;
+            if (nextKind === 'image') this.record(id).imageExhaustedAt = undefined;
+            else if (nextKind === 'gpt_image') { this.record(id).gptQuotaResetAt = undefined; this.record(id).gptQuotaResetHint = undefined; }
+            else if (nextKind === 'dola_video') { this.record(id).dolaExhaustedUtcDay = undefined; this.record(id).dolaPoints = null; }
+            else if (nextKind === 'rh_video') this.record(id).rhExhaustedAt = undefined;
+            else this.record(id).exhaustedAt = undefined;
           }
           if (cd.inCooldown) {
             this.accountStates[id] = { state: 'cooldown', message: cd.message };
@@ -1369,9 +1663,17 @@ export class FlowPoolManager {
           }
         }
       }
+      const activePoolUnion = new Set<number>(curKindIds);
+      for (const tab of this.ensureTaskTabs()) {
+        if (tab.running) {
+          for (const id of this.getAccountIdsForKind(this.getTabKind(tab))) {
+            activePoolUnion.add(id);
+          }
+        }
+      }
       for (const idStr of Object.keys(this.accountStates)) {
         const id = Number(idStr);
-        if (!nextSet.has(id) && !this.slots.has(id) && (this.accountStates[id]?.state === 'queued' || this.accountStates[id]?.state === 'cooldown')) {
+        if (!activePoolUnion.has(id) && !this.slots.has(id) && (this.accountStates[id]?.state === 'queued' || this.accountStates[id]?.state === 'cooldown')) {
           delete this.accountStates[id];
         }
       }
@@ -1422,8 +1724,42 @@ export class FlowPoolManager {
       this.tryAdvanceMultiRoundTabs();
       if (this.running) setTimeout(() => this.tick(), 50);
     }
+    if (patch.forceUseAccounts === true) {
+      // 开启「强制使用」：立刻解除所有已冷却/耗尽/跳过账号的锁定，运行中自动秒拉起
+      const unlockIds = new Set<number>([
+        ...this.getAccountIdsForKind(nextKind),
+        ...Object.keys(this.accountStates).map(Number),
+      ]);
+      let unlocked = 0;
+      for (const id of unlockIds) {
+        if (!Number.isFinite(id) || this.slots.has(id)) continue;
+        const st = this.accountStates[id]?.state;
+        if (st === 'cooldown' || st === 'exhausted' || st === 'skipped' || st === 'finished') {
+          this.accountStates[id] = { state: 'queued', message: '⚡ 已强制解除冷却，等待启动' };
+          unlocked++;
+        }
+      }
+      if (unlocked > 0) {
+        this.log(`⚡ 已开启「强制使用」：立即放行 ${unlocked} 个冷却/异常账号重新排队`, 'info');
+      }
+      if (this.running && !this.paused) {
+        setTimeout(() => this.tick(), 50);
+      }
+    }
+    if (patch.imageUploadCompressMode !== undefined) {
+      const m = this.data.settings.imageUploadCompressMode || 'original';
+      if (m === 'original') {
+        this.slowUploadJpgUntil = 0;
+        this.slowUploadRefStems.clear();
+        this.log('🖼 参考图上传格式已切回「原图直传」（下一批起生效）', 'info');
+      } else if (m === 'auto_on_slow') {
+        this.log('⚡ 参考图上传格式已设为「平时原图 · 慢网自动转 JPG」（遇上传超时自动对 >700KB 大 PNG 转 92% JPG 副本提速 20 分钟，源图不变）', 'info');
+      } else if (m === 'always_jpg') {
+        this.log('🗜 参考图上传格式已切换为「弱网加速 · 大图转 92% JPG」（下一批起 >700KB PNG 上传副本自动转 92% JPG，源图不变）', 'info');
+      }
+    }
     this.save();
-    this.emit();
+    this.emit(patch.forceUseAccounts !== undefined);
     return this.settings;
   }
 
@@ -1441,7 +1777,8 @@ export class FlowPoolManager {
     opts?: { keepOldVideo?: boolean; preserveSpokenScript?: boolean; promptNote?: string },
   ) {
     const activeTab = this.getActiveTab();
-    const isImageTab = this.getTabKind(activeTab) === 'image';
+    const activeKind = this.getTabKind(activeTab);
+    const allowZeroRef = this.allowsZeroRefKind(activeKind);
     if (activeTab.running && mode === 'replace') {
       throw new Error(`当前标签「${activeTab.name}」正在运行中不能覆盖表格，请先停止本标签，或点上方「+ 新建任务」在新的任务标签中粘贴`);
     }
@@ -1570,7 +1907,7 @@ export class FlowPoolManager {
     });
     this.data.rows = mode === 'replace' ? fresh : [...this.data.rows, ...fresh];
     activeTab.rows = this.data.rows;
-    findAssets(fresh, this.settings.materialDir, isImageTab);
+    findAssets(fresh, this.settings.materialDir, allowZeroRef);
     if (mode !== 'replace' || this.getBatchMode() === 'none' || this.settings.currentBatchSubdir) {
       this.refreshGenerated(fresh);
     }
@@ -1590,8 +1927,8 @@ export class FlowPoolManager {
 
   findAssets() {
     const dir = this.settings.materialDir?.trim() || '';
-    const isImageTab = this.getTabKind(this.getActiveTab()) === 'image';
-    const res = findAssets(this.data.rows, dir, isImageTab);
+    const tabKind = this.getTabKind(this.getActiveTab());
+    const res = findAssets(this.data.rows, dir, this.allowsZeroRefKind(tabKind));
     this.save();
     this.log(`🔍 查找素材（${dir || '仅刷新已匹配图片'}）：共扫描 ${res.indexed} 张图片，匹配成功 ${res.found} 行，未找到 ${res.missing} 行`, res.missing ? 'warn' : 'success');
     this.emit();
@@ -1641,7 +1978,7 @@ export class FlowPoolManager {
     for (const r of rows) {
       if (r.status === 'assigned' || r.status === 'running') continue;
       const ownerTab = r.tabId ? tabs.find((t) => t.id === r.tabId) : undefined;
-      const isImgTab = this.getTabKind(ownerTab || this.getActiveTab()) === 'image';
+      const isImgTab = this.isImageOutputKind(this.getTabKind(ownerTab || this.getActiveTab()));
       const waitingMoreRounds =
         Boolean(ownerTab?.running) &&
         (r.roundTarget || 1) > 1 &&
@@ -1977,6 +2314,8 @@ export class FlowPoolManager {
   async markProblemRowsFromPaste(
     pastedRows: Array<{
       imageName?: string;
+      endImageName?: string;
+      extraImageNames?: string[];
       groupName?: string;
       prompt?: string;
       spokenScript?: string;
@@ -1989,6 +2328,7 @@ export class FlowPoolManager {
       fromStart?: boolean;
       keepOldVideo?: boolean;
       onlyChangedPrompts?: boolean;
+      updateOnly?: boolean;
       preserveSpokenScript?: boolean;
       promptNote?: string;
     },
@@ -2034,6 +2374,21 @@ export class FlowPoolManager {
           updatedImageCount++;
           rowImgUpdated = true;
         }
+        if (opts?.updateOnly && (p.endImageName || p.extraImageNames?.length)) {
+          const nextEnd = cleanImageBase(p.endImageName || '');
+          const nextExtra = (p.extraImageNames || []).map(cleanImageBase).filter(Boolean);
+          if (nextEnd !== (matched.endImageName || '') || JSON.stringify(nextExtra) !== JSON.stringify(matched.extraImageNames || [])) {
+            matched.endImageName = nextEnd || undefined;
+            matched.endImagePath = undefined;
+            matched.endFlippedPath = undefined;
+            matched.endUploadName = undefined;
+            matched.extraImageNames = nextExtra;
+            matched.extraImagePaths = undefined;
+            matched.extraUploadNames = undefined;
+            if (!rowImgUpdated) rowsNeedAssetRefresh.push(matched);
+            if (!rowImgUpdated) updatedImageCount++;
+          }
+        }
 
         const nextGroup = String(p.groupName || '').replace(/\.(mp4|mov|mkv|webm|avi|m4v)$/i, '').trim();
         if (nextGroup && !/^任务_\d+$/.test(nextGroup) && !/\{\{counter\}\}/i.test(nextGroup) && nextGroup !== matched.groupName) {
@@ -2052,7 +2407,7 @@ export class FlowPoolManager {
         } else {
           ensureRowPromptVersions(matched);
         }
-        if (typeof opts?.keepOldVideo === 'boolean') {
+        if (!opts?.updateOnly && typeof opts?.keepOldVideo === 'boolean') {
           matched.replaceOld = !opts.keepOldVideo;
         }
         const nextSpoken = String(p.spokenScript || '').trim();
@@ -2060,6 +2415,11 @@ export class FlowPoolManager {
           matched.spokenScript = nextSpoken;
         } else if (rowPromptUpdated && !opts?.preserveSpokenScript) {
           matched.spokenScript = undefined;
+        }
+
+        if (opts?.updateOnly) {
+          matched.updatedAt = returnedAt;
+          continue;
         }
 
         const changeTags = [
@@ -2132,7 +2492,7 @@ export class FlowPoolManager {
     }
 
     const allTargetIds = [...matchedIds, ...addedIds];
-    if (allTargetIds.length > 0) {
+    if (!opts?.updateOnly && allTargetIds.length > 0) {
       this.lastVkReturnReceipt = {
         ts: returnedAt,
         matchedIds: [...allTargetIds],
@@ -2145,7 +2505,9 @@ export class FlowPoolManager {
     this.emit(true);
 
     this.log(
-      `⚠️ 问题片段匹配完成：共匹配 ${matchedIds.length} 条任务标记为「待重新生成」` +
+      (opts?.updateOnly
+        ? `🧬 已更新 ${matchedIds.length} 条匹配任务的新版内容（未标记重跑）`
+        : `⚠️ 问题片段匹配完成：共匹配 ${matchedIds.length} 条任务标记为「待重新生成」`) +
         (updatedPromptCount ? `（更新描述词 ${updatedPromptCount} 条）` : '') +
         (updatedImageCount ? `（更新图片 ${updatedImageCount} 条）` : '') +
         (addedIds.length ? `，新增 ${addedIds.length} 条` : '') +
@@ -2153,7 +2515,7 @@ export class FlowPoolManager {
       matchedIds.length || addedIds.length ? 'warn' : 'info',
     );
 
-    if (opts?.autoStart && allTargetIds.length > 0) {
+    if (!opts?.updateOnly && opts?.autoStart && allTargetIds.length > 0) {
       await this.startSelected(allTargetIds, 'regenerate', opts?.fromStart);
     }
 
@@ -3925,7 +4287,8 @@ export class FlowPoolManager {
     if (!cleanIds.length) throw new Error('请先勾选要生成的任务（默认全选）');
     const targetSet = new Set(cleanIds);
     const activeOutDir = this.ensureActiveBatchDir();
-    const isImageTab = this.getTabKind(this.getActiveTab()) === 'image';
+    const activeKind = this.getTabKind(this.getActiveTab());
+    const isImageTab = this.isImageOutputKind(activeKind);
     // regenerate 模式只需要检查目标行自身是否已有成片，无需全盘扫描所有目录
     const todayVideos = !isImageTab && mode === 'supplement' ? this.indexTodayVideos() : null;
 
@@ -4044,11 +4407,13 @@ export class FlowPoolManager {
     }
     const wasAnyTabRunning = this.ensureTaskTabs().some((t) => Boolean(t.running));
     const activeKind = this.getTabKind(activeTab);
-    const isImageTab = activeKind === 'image';
+    const isImageTab = this.isImageOutputKind(activeKind);
     const s = this.settings;
+    const kindPool = this.getPoolForKind(activeKind);
+    const kindAccountIds = kindPool.accountIds;
     if (!this.data.rows.length) throw new Error('当前任务标签表格是空的，请先粘贴任务');
     if (!s.outputDir) throw new Error(isImageTab ? '请先选择图片保存文件夹' : '请先选择视频保存文件夹');
-    if (!s.accountIds.length) throw new Error('请先勾选参与轮换的账号');
+    if (!kindAccountIds.length) throw new Error(`请先为「${this.getTabKindLabelPrefix(activeKind)}」勾选参与轮换的账号`);
     const settings = await db.Settings.getSettings().catch(() => null as any);
     const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
     if (!chrome) throw new Error('没有找到 Chrome，请在「设置」里配置浏览器路径');
@@ -4060,8 +4425,8 @@ export class FlowPoolManager {
     activeTab.currentBatchSubdir = this.settings.currentBatchSubdir || '';
 
     refreshExistingImages(this.data.rows);
-    const missingRows = this.data.rows.filter((r) => this.isRowMissingAssets(r, isImageTab));
-    if (missingRows.length && s.materialDir) findAssets(missingRows, s.materialDir, isImageTab);
+    const missingRows = this.data.rows.filter((r) => this.isRowMissingAssets(r, activeKind));
+    if (missingRows.length && s.materialDir) findAssets(missingRows, s.materialDir, this.allowsZeroRefKind(activeKind));
     for (const r of this.data.rows) {
       r.tabId = activeTab.id;
       if (r.status === 'assigned' || r.status === 'running') r.status = 'pending';
@@ -4105,7 +4470,7 @@ export class FlowPoolManager {
       for (const r of this.data.rows) {
         const inScope = !this.activeTargetRowIds || this.activeTargetRowIds.has(r.id);
         if (!inScope || r.forceRegenerate || r.status === 'failed') continue;
-        if (!this.isRowMissingAssets(r, isImageTab) && r.prompt && r.groupName && (r.roundDone || 0) < targetRounds) {
+        if (!this.isRowMissingAssets(r, activeKind) && r.prompt && r.groupName && (r.roundDone || 0) < targetRounds) {
           r.status = 'pending';
           r.attempts = 0;
           r.uploadAttempts = 0;
@@ -4120,7 +4485,7 @@ export class FlowPoolManager {
     } else {
       const scopedCandidates = this.data.rows.filter((r) => {
         const inScope = !this.activeTargetRowIds || this.activeTargetRowIds.has(r.id);
-        return inScope && r.status !== 'failed' && Boolean(!this.isRowMissingAssets(r, isImageTab) && r.prompt && r.groupName) && (r.forceRegenerate || (r.roundDone || 0) < targetRounds);
+        return inScope && r.status !== 'failed' && Boolean(!this.isRowMissingAssets(r, activeKind) && r.prompt && r.groupName) && (r.forceRegenerate || (r.roundDone || 0) < targetRounds);
       });
       const minDone = scopedCandidates.length > 0
         ? Math.min(...scopedCandidates.map((r) => (r.forceRegenerate ? 0 : (r.roundDone || 0))))
@@ -4155,8 +4520,8 @@ export class FlowPoolManager {
       throw new Error('选中的任务中没有可生成的行（都已生成 / 失败 / 未找到素材）');
     }
 
-    // 生图模式采用原生 Chrome CDP 直控，不强制依赖 FlowCue 插件 18188 端口；仅生视频标签需要启动插件通信服务
-    if (!isImageTab) {
+    // 仅 Google Flow 视频标签依赖 FlowCue 插件 18188 端口；Flow生图 / GPT生图 / Dola视频 / RH视频 均走原生 CDP 直控
+    if (activeKind === 'video') {
       const res = await this.server.start();
       if (!res.ok) {
         activeTab.running = false;
@@ -4169,22 +4534,28 @@ export class FlowPoolManager {
     }
 
     const resetToStart = fromStart !== undefined ? fromStart : s.startOrderMode === 'from_start';
-    if (!wasAnyTabRunning) {
-      if (resetToStart) {
+    if (resetToStart) {
+      kindPool.lastLaunchedAccountId = 0;
+      if (this.normalizeKind(this.data.settings.workbenchKind) === activeKind) {
         this.lastLaunchedAccountId = 0;
         this.data.settings.lastLaunchedAccountId = 0;
-      } else {
-        this.lastLaunchedAccountId = this.data.settings.lastLaunchedAccountId || this.lastLaunchedAccountId || 0;
       }
+    } else if (this.normalizeKind(this.data.settings.workbenchKind) === activeKind) {
+      this.lastLaunchedAccountId = kindPool.lastLaunchedAccountId || this.data.settings.lastLaunchedAccountId || 0;
+    }
+    if (!wasAnyTabRunning) {
       this.accountStates = {};
     }
 
-    for (const id of s.accountIds) {
+    for (const id of kindAccountIds) {
       if (this.slots.has(id)) continue;
       if (wasAnyTabRunning && (this.accountStates[id]?.state === 'error' || this.accountStates[id]?.state === 'exhausted')) continue;
       const cd = this.getAccountCooldownStatus(id, activeKind);
       if (cd.refreshedSinceExhausted) {
         if (activeKind === 'image') this.record(id).imageExhaustedAt = undefined;
+        else if (activeKind === 'gpt_image') { this.record(id).gptQuotaResetAt = undefined; this.record(id).gptQuotaResetHint = undefined; }
+        else if (activeKind === 'dola_video') { this.record(id).dolaExhaustedUtcDay = undefined; this.record(id).dolaPoints = null; }
+        else if (activeKind === 'rh_video') this.record(id).rhExhaustedAt = undefined;
         else this.record(id).exhaustedAt = undefined;
       }
       if (cd.inCooldown) {
@@ -4201,7 +4572,7 @@ export class FlowPoolManager {
     }
     this.save(true);
     const missing = this.data.rows.filter((r) => r.status === 'pending' && this.isRowMissingAssets(r, isImageTab)).length;
-    const modeLabel = resetToStart || !this.lastLaunchedAccountId ? '从第 1 个账号开始' : '接着上次选号进度继续';
+    const modeLabel = resetToStart || !kindPool.lastLaunchedAccountId ? '从第 1 个账号开始' : '接着上次选号进度继续';
     const roundLabel =
       targetRounds > 1
         ? `，多轮生成：共 ${targetRounds} 遍（${roundMode === 'by_clip' ? '单片完成直接下一遍' : `整批按轮 · 当前第 ${activeTab.currentRound || 1}/${targetRounds} 轮`}）`
@@ -4209,7 +4580,9 @@ export class FlowPoolManager {
     const imgSummary = isImageTab
       ? ` · 🖼生图(${s.imageModel || 'nano_banana_2_1'} / ${s.imageAspectRatio || '9:16'} / x${s.imageCount || 2} / ${s.imageDownloadRes || '2K'} / 单号并发${s.imagePerAccountConcurrency || 3})`
       : '';
-    this.log(`🚀 【${activeTab.name}】开始（${modeLabel}${roundLabel}${imgSummary}）：${ready} 行待生成${missing ? `（另有 ${missing} 行没找到素材，会跳过）` : ''}，共 ${s.accountIds.length} 个账号参与共享轮换（总上限同时 ${s.maxConcurrent} 个浏览器）`, 'success');
+    const activeMaxConc = this.getMaxConcurrentForKind(activeKind);
+    const activeSlotUnit = activeKind === 'image' && s.imageBrowserEngine === 'firefox' ? '个火狐容器' : '个浏览器';
+    this.log(`🚀 【${activeTab.name}】开始（${modeLabel}${roundLabel}${imgSummary}）：${ready} 行待生成${missing ? `（另有 ${missing} 行没找到素材，会跳过）` : ''}，共 ${kindAccountIds.length} 个【${this.getTabKindLabelPrefix(activeKind)}】专属账号参与轮换（同时运行上限 ${activeMaxConc} ${activeSlotUnit}）`, 'success');
     if (!this.tickTimer) this.tickTimer = setInterval(() => this.tick(), 2000);
     this.tick();
     return { ok: true };
@@ -4403,9 +4776,17 @@ export class FlowPoolManager {
         abnormalCount = rec.abnormalCount || 1;
       }
       if (uncheck) {
-        const prevLen = this.data.settings.accountIds.length;
-        this.data.settings.accountIds = this.data.settings.accountIds.filter((id) => id !== accountId);
-        unchecked = this.data.settings.accountIds.length < prevLen;
+        const targetKind = this.slots.get(accountId)?.kind || this.normalizeKind(this.data.settings.workbenchKind);
+        const targetPool = this.getPoolForKind(targetKind);
+        const prevLen = targetPool.accountIds.length;
+        targetPool.accountIds = targetPool.accountIds.filter((id) => id !== accountId);
+        targetPool.accountBatches = targetPool.accountBatches.map((b) =>
+          b.id === targetPool.activeBatchId ? { ...b, accountIds: (b.accountIds || []).filter((id) => id !== accountId) } : b,
+        );
+        unchecked = targetPool.accountIds.length < prevLen;
+        if (this.normalizeKind(this.data.settings.workbenchKind) === targetKind) {
+          this.loadKindPoolToTopLevel(targetKind);
+        }
       }
       const targetState: FlowAccountRunState = markAbn ? 'cooldown' : 'skipped';
       if (this.slots.has(accountId)) {
@@ -4450,20 +4831,65 @@ export class FlowPoolManager {
 
   clearCooldown(accountId: number | number[]) {
     const ids = Array.isArray(accountId) ? accountId : [accountId];
+    const tk = todayKey();
     for (const id of ids) {
       const numId = Number(id);
+      if (!Number.isFinite(numId)) continue;
       const rec = this.record(numId);
       rec.exhaustedAt = undefined;
       rec.imageExhaustedAt = undefined;
+      rec.gptQuotaResetAt = undefined;
+      rec.gptQuotaResetHint = undefined;
+      rec.gptUploadLimitUntil = undefined;
+      rec.dolaExhaustedUtcDay = undefined;
+      rec.rhExhaustedAt = undefined;
+      // 同步放行当日异常冷却（保留历史 abnormalCount 不抹除）
+      rec.abnormalForceBypassDay = tk;
       const cd = this.getAccountCooldownStatus(numId);
-      if (this.accountStates[numId]?.state === 'cooldown' || this.accountStates[numId]?.state === 'exhausted') {
+      if (!this.slots.has(numId) && (this.accountStates[numId]?.state === 'cooldown' || this.accountStates[numId]?.state === 'exhausted')) {
         this.accountStates[numId] = cd.inCooldown
           ? { state: 'cooldown', message: cd.message }
           : { state: 'queued' };
       }
     }
     this.save();
-    this.emit();
+    this.emit(true);
+    if (this.running && !this.paused) {
+      setTimeout(() => this.tick(), 50);
+    }
+  }
+
+  /** 单号或批量「强制使用」：清空各类额度冷却 + 当日强制放行异常拦截（不抹除历史异常次数）+ 立刻入队，运行中秒拉起 */
+  forceUseAccounts(accountId: number | number[]): { count: number } {
+    const ids = Array.isArray(accountId) ? accountId : [accountId];
+    const tk = todayKey();
+    let count = 0;
+    for (const id of ids) {
+      const numId = Number(id);
+      if (!Number.isFinite(numId)) continue;
+      const rec = this.record(numId);
+      rec.exhaustedAt = undefined;
+      rec.imageExhaustedAt = undefined;
+      rec.gptQuotaResetAt = undefined;
+      rec.gptQuotaResetHint = undefined;
+      rec.gptUploadLimitUntil = undefined;
+      rec.dolaExhaustedUtcDay = undefined;
+      rec.rhExhaustedAt = undefined;
+      rec.abnormalForceBypassDay = tk;
+      if (!this.slots.has(numId)) {
+        this.accountStates[numId] = { state: 'queued', message: '⚡ 已强制启用，等待启动' };
+      }
+      count++;
+    }
+    if (count > 0) {
+      this.log(`⚡ 已强制启用 ${count} 个账号（已解除今日异常与额度冷却，保留历史异常计数）`, 'info');
+    }
+    this.save();
+    this.emit(true);
+    if (this.running && !this.paused) {
+      setTimeout(() => this.tick(), 50);
+    }
+    return { count };
   }
 
   /** 将账号当前的异常状态同步到全局账号标签（🚨异常账号 / 🟢异常暂时缓解） */
@@ -4504,6 +4930,7 @@ export class FlowPoolManager {
           (rec.abnormalCount || 0) > 0;
         rec.abnormalRelieved = false;
         rec.abnormalRelievedAt = undefined;
+        rec.abnormalForceBypassDay = undefined;
         if (sameDay) {
           anyAlreadyToday = true;
           rec.lastAbnormalAt = now();
@@ -4520,12 +4947,20 @@ export class FlowPoolManager {
         rec.lastAbnormalDay = undefined;
         rec.abnormalRelieved = undefined;
         rec.abnormalRelievedAt = undefined;
+        rec.abnormalForceBypassDay = undefined;
+        if (!this.slots.has(numId) && this.accountStates[numId]?.state === 'cooldown') {
+          const cd = this.getAccountCooldownStatus(numId);
+          if (!cd.inCooldown) this.accountStates[numId] = { state: 'queued' };
+        }
         updated++;
       }
       this.syncAbnormalMetaTag(numId, rec, metaMap[numId]?.tags);
     }
     this.save();
-    this.emit();
+    this.emit(true);
+    if (mode === 'clear' && this.running && !this.paused) {
+      setTimeout(() => this.tick(), 50);
+    }
     return { count: updated, alreadyToday: anyAlreadyToday };
   }
 
@@ -4547,7 +4982,8 @@ export class FlowPoolManager {
     const genFailed = Array.isArray(r.failedAccountIds) && r.failedAccountIds.includes(accountId);
     if (!uploadFailed && !genFailed) return false;
     // 若用户勾选的账号池里还有其他未测过该行的账号，严格禁止重复分配给已失败过的同一账号
-    const poolIds = this.settings.accountIds || [];
+    const rowKind = this.getTabKind(this.getTabOfRow(r.id));
+    const poolIds = this.getAccountIdsForKind(rowKind);
     const hasUntestedInPool = poolIds.some(
       (id) => !r.uploadFailedAccountIds?.includes(id) && !r.failedAccountIds?.includes(id),
     );
@@ -4575,13 +5011,37 @@ export class FlowPoolManager {
       const startedMultiPass: FlowRow[] = [];
       const normalPending: FlowRow[] = [];
       const preferInProgress = t.multiRoundMode === 'by_clip';
+      const tabKind = this.getTabKind(t);
+      if (forAccountId != null && !this.getAccountIdsForKind(tabKind).includes(forAccountId)) continue;
+      const recForAcc = forAccountId != null ? this.record(forAccountId) : null;
+      const gptUploadLimited = Boolean(
+        tabKind === 'gpt_image' && recForAcc?.gptUploadLimitUntil && recForAcc.gptUploadLimitUntil > now(),
+      );
       for (const r of t.rows) {
         r.tabId = t.id;
-        const isImg = this.getTabKind(t) === 'image';
-        if (r.status !== 'pending' || this.isRowMissingAssets(r, isImg) || !r.prompt || !r.groupName) continue;
+        if (r.status !== 'pending' || this.isRowMissingAssets(r, tabKind) || !r.groupName) continue;
+        // Inf 数字人提示词选填，其他平台均需非空提示词
+        if (!(tabKind === 'rh_video' && (this.settings.rhModule || 'multi') === 'inf') && !r.prompt) continue;
         if (targetSet && !targetSet.has(r.id)) continue;
         if (inFlight.has(r.id)) continue;
         if (forAccountId != null && this.isRowBlockedForAccount(r, forAccountId)) continue;
+        // GPT 上传受限时，跳过带参考图任务，仍可承接 0 参考图纯文生图任务
+        if (gptUploadLimited) {
+          const hasRefs = Boolean(
+            (r.imagePath && existsSync(r.imagePath)) ||
+            (r.endImagePath && existsSync(r.endImagePath)) ||
+            (Array.isArray(r.extraImagePaths) && r.extraImagePaths.some((p) => p && existsSync(p))),
+          );
+          if (hasRefs) continue;
+        }
+        // RH 防重复扣费：已产生远端 taskId 的行优先回原账号查询/下载，绝不发给其他号重提
+        if (tabKind === 'rh_video' && r.rhRemoteTaskId && r.rhRemoteAccountId && forAccountId != null && r.rhRemoteAccountId !== forAccountId) {
+          continue;
+        }
+        // Dola 已有会话 ID 的行优先回原账号续查
+        if (tabKind === 'dola_video' && r.dolaConversationId && r.dolaAccountId && forAccountId != null && r.dolaAccountId !== forAccountId) {
+          continue;
+        }
         if (preferInProgress && (r.roundDone || 0) > 0 && (r.roundDone || 0) < (r.roundTarget || 1)) {
           startedMultiPass.push(r);
         } else {
@@ -4621,7 +5081,7 @@ export class FlowPoolManager {
     return String(imgPath || fallback || '').trim().toLowerCase();
   }
 
-  /** 获取某一行需要上传的全部图片标识列表（单图 1 个，双图去重后 1-2 个） */
+  /** 获取某一行需要上传的全部图片标识列表（支持单图、双图及生图多参考图 extraImagePaths，自动去重） */
   private getRowUploadKeys(r: FlowRow): string[] {
     if (r.imagePath && existsSync(r.imagePath) && !r.flippedPath && !r.uploadName) {
       try { r.uploadName = uploadNameFor(r.imagePath); } catch { }
@@ -4636,23 +5096,22 @@ export class FlowPoolManager {
       const k2 = this.getSingleImageKey(r.endImagePath, r.endFlippedPath, r.endUploadName, r.endImageName);
       if (k2 && !keys.includes(k2)) keys.push(k2);
     }
+    if (Array.isArray(r.extraImagePaths) && r.extraImagePaths.length) {
+      for (let i = 0; i < r.extraImagePaths.length; i++) {
+        const ep = r.extraImagePaths[i];
+        const eName = Array.isArray(r.extraUploadNames) ? r.extraUploadNames[i] : undefined;
+        const ke = this.getSingleImageKey(ep, undefined, eName, ep);
+        if (ke && !keys.includes(ke)) keys.push(ke);
+      }
+    }
     return keys;
   }
 
-  /** 获取某一行所对应的标准上传图片组合标识（单图返回主图 key，双图返回「主图+尾帧」组合 key） */
+  /** 获取某一行所对应的标准上传图片组合标识（单图返回主图 key，多图返回组合 key） */
   private getRowImageKey(r: FlowRow): string {
-    if (r.imagePath && existsSync(r.imagePath) && !r.flippedPath && !r.uploadName) {
-      try { r.uploadName = uploadNameFor(r.imagePath); } catch { }
-    }
-    const k1 = this.getSingleImageKey(r.imagePath, r.flippedPath, r.uploadName, r.imageName || r.groupName || r.id);
-    if (r.endImagePath || r.endImageName) {
-      if (r.endImagePath && existsSync(r.endImagePath) && !r.endFlippedPath && !r.endUploadName) {
-        try { r.endUploadName = uploadNameFor(r.endImagePath); } catch { }
-      }
-      const k2 = this.getSingleImageKey(r.endImagePath, r.endFlippedPath, r.endUploadName, r.endImageName);
-      if (k2) return `${k1}+${k2}`;
-    }
-    return k1;
+    const keys = this.getRowUploadKeys(r);
+    if (keys.length > 0) return keys.join('+');
+    return String(r.imageName || r.groupName || r.id || '').trim().toLowerCase();
   }
 
   /** 记录某账号当前 Flow 项目已成功上传的图片标识（最多保留 60 条） */
@@ -4761,6 +5220,99 @@ export class FlowPoolManager {
   }
 
   /**
+   * 为生图槽位按「同参考图尽量归给同一个账号」分包领取最多 want 条任务（例如默认每轮领 100 条）：
+   * 1. 优先复用当前账号项目里已经上传过的参考图（0 重复上传，直接复用素材库）；
+   * 2. 其次优先领取其他正在运行的生图账号尚未认领的参考图整组（避免 4 个并发号都去重复上传同一张参考图）；
+   * 3. 尽量整组吃下同一张参考图，剩余名额优先用能完整放进的小组补齐，最后才拆分大组或协助其他号正在跑的参考图。
+   */
+  private selectImageChunkForSlot(slot: Slot, sameTabPending: FlowRow[], want: number): FlowRow[] {
+    if (want <= 0 || !sameTabPending.length) return [];
+    const rec = this.record(slot.accountId);
+    const uploadedSet = new Set(
+      (rec.lastImageProjectUrl && Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : [])
+        .map((k) => String(k || '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+
+    // 收集其他正在运行的生图账号当前正在跑的参考图 key，避免多号同时抢同一张参考图重复上传
+    const claimedByOtherSlots = new Set<string>();
+    for (const other of this.slots.values()) {
+      if (other.accountId === slot.accountId || other.kind !== 'image' || other.phase === 'closing' || (other as any)._closing) continue;
+      for (const rid of other.chunkRowIds) {
+        const r = this.rowById(rid);
+        if (r) claimedByOtherSlots.add(this.getRowImageKey(r));
+      }
+    }
+
+    // 按参考图组合 key 归组（保持每张参考图内部的原始顺序）
+    const groups = new Map<string, FlowRow[]>();
+    for (const r of sameTabPending) {
+      const k = this.getRowImageKey(r);
+      const list = groups.get(k);
+      if (list) list.push(r);
+      else groups.set(k, [r]);
+    }
+
+    const picked: FlowRow[] = [];
+    const usedKeys = new Set<string>();
+
+    const takeFromGroup = (k: string, limit?: number) => {
+      const list = groups.get(k);
+      if (!list || !list.length || usedKeys.has(k)) return;
+      const need = Math.min(want - picked.length, limit ?? list.length);
+      if (need <= 0) return;
+      picked.push(...list.slice(0, need));
+      usedKeys.add(k);
+    };
+
+    // 1) 预绑定 preferredImageKey 优先
+    if (slot.preferredImageKey && groups.has(slot.preferredImageKey)) {
+      takeFromGroup(slot.preferredImageKey);
+      slot.preferredImageKey = undefined;
+    }
+
+    // 2) 当前账号项目里已经存有该参考图（0 重复上传），优先整组续领
+    if (picked.length < want && uploadedSet.size > 0) {
+      for (const [k, list] of groups) {
+        if (picked.length >= want) break;
+        if (usedKeys.has(k) || !list.length) continue;
+        const reqKeys = this.getRowUploadKeys(list[0]);
+        if (reqKeys.length > 0 && reqKeys.every((uk) => uploadedSet.has(uk))) {
+          takeFromGroup(k);
+        }
+      }
+    }
+
+    // 3) 优先领取「未被其他并发账号占用」的参考图组：先尽量整组吃下，剩余尾数优先用能放得下的整组拼满
+    const unclaimedKeys = [...groups.keys()].filter((k) => !usedKeys.has(k) && !claimedByOtherSlots.has(k));
+    const claimedKeys = [...groups.keys()].filter((k) => !usedKeys.has(k) && claimedByOtherSlots.has(k));
+
+    const packPool = (keyPool: string[]) => {
+      const remaining = [...keyPool];
+      while (picked.length < want && remaining.length > 0) {
+        const need = want - picked.length;
+        // 如果本槽位还没领任何任务，直接拿第一组（整组或吃满 want 条）；
+        // 如果已经领了一部分，优先找「整组能装进 need」的参考图组，避免把新参考图拦腰拆给两个账号！
+        let pickIdx = 0;
+        if (picked.length > 0) {
+          const fitIdx = remaining.findIndex((k) => (groups.get(k)?.length || 0) <= need);
+          if (fitIdx >= 0) pickIdx = fitIdx;
+        }
+        const [chosenKey] = remaining.splice(pickIdx, 1);
+        takeFromGroup(chosenKey);
+      }
+    };
+
+    packPool(unclaimedKeys);
+    // 4) 仅当没有未认领的参考图了，才协助其他账号一起跑同一张参考图剩下的任务
+    if (picked.length < want) {
+      packPool(claimedKeys);
+    }
+
+    return picked.slice(0, want);
+  }
+
+  /**
    * 按最大并发窗口平分当前剩余待生成任务：
    * 例如最大并发 4 时：4 条 → 4 个号各 1 条；8 条 → 4 个号各 2 条；12 条 → 4 个号各 3 条；
    * 超过并发×单号上限（如 20 条）时每个号先各领满上限（4 条），空出名额后再补开新号接力。
@@ -4773,20 +5325,22 @@ export class FlowPoolManager {
     const allTabPending = this.dispatchable(undefined, targetTabId).length;
     if (allTabPending <= 1) return 1;
 
-    const maxConc = Math.max(1, Math.min(10, this.settings.maxConcurrent || 4));
-    const activeSlots = [...this.slots.values()].filter((x) => x.phase !== 'closing');
+    const slotKind = slot.kind || 'video';
+    const maxConc = this.getMaxConcurrentForKind(slotKind);
+    const slotPoolIds = this.getAccountIdsForKind(slotKind);
+    const activeSlots = [...this.slots.values()].filter((x) => x.phase !== 'closing' && (x.kind || 'video') === slotKind);
     const unassignedSlots = activeSlots.filter(
       (x) => x.accountId === slot.accountId || (x.chunkRowIds.length === 0 && this.dispatchable(x.accountId, targetTabId).length > 0),
     ).length;
     const capacity = Math.max(0, maxConc - activeSlots.length);
     const queuedCount = capacity > 0
-      ? this.settings.accountIds.filter(
+      ? slotPoolIds.filter(
           (id) =>
             !this.slots.has(id) &&
             (this.accountStates[id]?.state === 'queued' ||
               (this.accountStates[id]?.state === 'finished' &&
-                !this.getAccountCooldownStatus(id).inCooldown &&
-                this.hasAccountEnoughPoints(id))) &&
+                !this.getAccountCooldownStatus(id, slotKind).inCooldown &&
+                this.hasAccountEnoughPoints(id, slotKind))) &&
             this.dispatchable(id, targetTabId).length > 0,
         ).length
       : 0;
@@ -4916,9 +5470,19 @@ export class FlowPoolManager {
       const done = slot.doneCount;
       const fail = slot.failCount;
       const ret = slot.returnedCount;
+      let runningNow = 0;
+      let queuedNow = 0;
+      for (const rid of slot.chunkRowIds) {
+        const r = this.rowById(rid);
+        if (!r) continue;
+        if (r.status === 'running') runningNow++;
+        else if (r.status === 'assigned') queuedNow++;
+      }
       const rem = Math.max(0, total - done - fail - ret);
       const parts = [`分配 ${total} 条：已完成 ${done}`];
-      if (rem > 0) parts.push(`生成中 ${rem}`);
+      if (runningNow > 0) parts.push(`生成中 ${runningNow}`);
+      if (queuedNow > 0) parts.push(`排队 ${queuedNow}`);
+      else if (runningNow === 0 && rem > 0) parts.push(`剩余 ${rem}`);
       if (fail > 0) parts.push(`失败 ${fail}`);
       if (ret > 0) parts.push(`未完成退回 ${ret}`);
       slot.message = parts.join('，');
@@ -4989,11 +5553,11 @@ export class FlowPoolManager {
         }
         // 1b) 按浏览器主进程的 --user-data-dir 匹配（PID 记录不准时也能认出来）
         const cmd = await commandOf(pid);
-        const m = cmd.match(/--user-data-dir=(.+?)(?:\s--|$)/);
-        if (m) {
-          const dir = m[1].trim().replace(/\/+$/, '');
+        const dir = extractUserDataDirFromCommand(cmd);
+        if (dir) {
+          const normDir = normalizePathForCompare(dir);
           for (const s of this.slots.values()) {
-            if (s.profileRoot.replace(/\/+$/, '') === dir) {
+            if (normalizePathForCompare(s.profileRoot) === normDir) {
               accountId = s.accountId;
               if (!s.pid || !isPidAlive(s.pid)) s.pid = pid;
               break;
@@ -5512,6 +6076,26 @@ export class FlowPoolManager {
 
     const accountId = Number(acc.id);
     const email = String(acc.email).trim();
+    const curSlot = this.slots.get(accountId);
+    const isFfOpen =
+      curSlot?.browserEngine === 'firefox' ||
+      (this.getTabKind(this.getActiveTab()) === 'image' && this.settings.imageBrowserEngine === 'firefox');
+    if (isFfOpen) {
+      if (curSlot?.browserEngine === 'firefox' && curSlot.ffTabId && firefoxFlowBridge.isTabConnected(curSlot.ffTabId)) {
+        await firefoxFlowBridge.focusTab(curSlot.ffTabId);
+        const msg = `已切到火狐多容器中的 ${email}（容器：${curSlot.ffContainerName || email}）`;
+        this.log(`🦊 ${msg}`, 'success');
+        return { ok: true, email, alreadyOpen: true, message: msg };
+      }
+      const res = await this.firefoxFlowOpenAccount(accountId);
+      return {
+        ok: true,
+        email: res.email,
+        alreadyOpen: false,
+        message: `已在火狐多容器中打开 ${res.email}（容器：${res.containerName}，不会清空项目内容）`,
+      };
+    }
+
     const profileRoot = getStableProfilePath(email);
     if (!existsSync(join(profileRoot, 'Default', 'Preferences'))) {
       throw new Error(`账号 ${email} 尚未创建本地浏览器配置，请先在账号管理中登录一次`);
@@ -5532,13 +6116,17 @@ export class FlowPoolManager {
       this.emit();
     }
 
-    const existingPid = singletonPid(profileRoot);
+    const existingPid = process.platform === 'win32'
+      ? await findWindowsChromePidByUserDataDir(profileRoot, true)
+      : singletonPid(profileRoot);
     if (existingPid) {
       if (process.platform === 'darwin') {
         await execText('/usr/bin/osascript', [
           '-e',
           `tell application "System Events" to set frontmost of (every process whose unix id is ${existingPid}) to true`,
         ]).catch(() => {});
+      } else if (process.platform === 'win32') {
+        await runBrowserWindowNative(['activate-app', String(existingPid)]).catch(() => {});
       }
       const msg = `账号 ${email} 的浏览器已在运行，已为您切到前台（纯查看模式，不执行任何删除或生成操作）`;
       this.log(`👀 ${msg}`);
@@ -5578,23 +6166,162 @@ export class FlowPoolManager {
     return { ok: true, email, alreadyOpen: false, message: msg };
   }
 
-  private async launchAccount(accountId: number): Promise<boolean> {
-    const recCheck = this.record(accountId);
-    const tkCheck = todayKey();
-    const isAbnormalToday =
-      (recCheck.abnormalCount || 0) > 0 &&
-      !recCheck.abnormalRelieved &&
-      (recCheck.lastAbnormalDay === tkCheck || (recCheck.lastAbnormalAt != null && todayKey(recCheck.lastAbnormalAt) === tkCheck));
-    if (isAbnormalToday) {
-      this.accountStates[accountId] = { state: 'cooldown', message: '🚨 今日已触发异常限制，当天暂停使用（次日自动复测）' };
-      return false;
-    }
+  // ───────────────────────────── 火狐多容器控制（Flow 生图专用，独立于 MusePool）
+
+  firefoxFlowStatus() {
+    return firefoxFlowBridge.getStatus();
+  }
+
+  async firefoxFlowLaunch(focus = true) {
+    await firefoxFlowBridge.ensureRunning({ background: !focus });
+    if (focus) await firefoxFlowBridge.focusTab().catch(() => {});
+    this.emit();
+    return { ok: true, status: firefoxFlowBridge.getStatus() };
+  }
+
+  async firefoxFlowClose() {
+    const ffSlots = [...this.slots.values()].filter((s) => s.browserEngine === 'firefox');
+    await Promise.all(ffSlots.map((s) => this.closeSlot(s, 'skipped', '手动关闭火狐多容器浏览器')));
+    await firefoxFlowBridge.closeBrowser();
+    this.emit();
+    return { ok: true, status: firefoxFlowBridge.getStatus() };
+  }
+
+  async firefoxFlowOpenAccount(accountId: number) {
+    const acc = await db.Account.getAccountById(accountId).catch(() => null);
+    const email = acc?.email || '';
+    if (!email) throw new Error('账号不存在');
+    await firefoxFlowBridge.ensureAccountReady(accountId, { background: false });
+    const rec = this.record(accountId);
+    // 严格隔离：生图模式只打开生图专属项目，绝不复用视频模式的 lastProjectUrl！
+    const url = toChineseFlowUrl(rec.lastImageProjectUrl);
+    const tab = await firefoxFlowBridge.openAccountFlowTab(accountId, email, url, {
+      active: true,
+      focusWindow: true,
+      forceNavigate: false,
+    });
+    await firefoxFlowBridge.armLoginHelper({
+      accountId,
+      email,
+      password: acc?.password || '',
+      hasTotp: Boolean(acc?.twoFactorCode),
+      containerName: tab.containerName,
+      cookieStoreId: tab.cookieStoreId,
+      targetFlowUrl: url,
+      tabId: tab.tabId,
+      ffInstanceId: tab.ffInstanceId,
+    });
+    const instTag = tab.instanceName ? `${tab.instanceName} / ` : '';
+    this.log(`🦊 已在火狐实例 [${instTag}${tab.containerName}] 中打开 ${email}（复用该容器已有 Google 登录态）`, 'success');
+    this.emit();
+    return { ok: true, email, containerName: tab.containerName, tabId: tab.tabId, ffInstanceId: tab.ffInstanceId };
+  }
+
+  private async launchAccount(accountId: number, forcedKind?: FlowWorkbenchKind): Promise<boolean> {
     const acc = await db.Account.getAccountById(accountId).catch(() => null);
     const email = acc?.email || '';
     if (!email) {
       this.accountStates[accountId] = { state: 'skipped', message: '账号不存在' };
       return false;
     }
+
+    const rec = this.record(accountId);
+    const firstPending = this.dispatchable(accountId)[0];
+    const slotKind: FlowWorkbenchKind =
+      forcedKind ||
+      (firstPending ? this.getTabKind(this.getTabOfRow(firstPending.id)) : (this.settings.workbenchKind || 'video'));
+
+    const tkCheck = todayKey();
+    const isAbnormalToday =
+      this.settings.forceUseAccounts !== true &&
+      this.isFlowKind(slotKind) &&
+      (rec.abnormalCount || 0) > 0 &&
+      !rec.abnormalRelieved &&
+      rec.abnormalForceBypassDay !== tkCheck &&
+      (rec.lastAbnormalDay === tkCheck || (rec.lastAbnormalAt != null && todayKey(rec.lastAbnormalAt) === tkCheck));
+    if (isAbnormalToday) {
+      this.accountStates[accountId] = { state: 'cooldown', message: '🚨 今日已触发异常限制，当天暂停使用（次日自动复测）' };
+      return false;
+    }
+    const useFirefoxImage = slotKind === 'image' && this.settings.imageBrowserEngine === 'firefox';
+
+    // 🦊 火狐多容器生图分支：优先自动复用账号在 FirefoxPool 中已绑定的火狐实例与容器（如 Firefox 23），且严格只用生图专属项目 lastImageProjectUrl
+    if (useFirefoxImage) {
+      const url = toChineseFlowUrl(rec.lastImageProjectUrl);
+      const bgLaunch = Boolean(this.settings.backgroundLaunch);
+      try {
+        await firefoxFlowBridge.ensureAccountReady(accountId, { background: bgLaunch });
+      } catch (e: any) {
+        await this.failAccountNoSlot(accountId, email, e?.message || '火狐多容器浏览器启动失败');
+        return false;
+      }
+      let tab: Awaited<ReturnType<typeof firefoxFlowBridge.openAccountFlowTab>>;
+      try {
+        tab = await firefoxFlowBridge.openAccountFlowTab(accountId, email, url, {
+          active: false,
+          focusWindow: false,
+          forceNavigate: true,
+        });
+      } catch (e: any) {
+        await this.failAccountNoSlot(accountId, email, e?.message || '火狐打开容器标签页失败');
+        return false;
+      }
+      await firefoxFlowBridge.armLoginHelper({
+        accountId,
+        email,
+        password: acc?.password || '',
+        hasTotp: Boolean(acc?.twoFactorCode),
+        containerName: tab.containerName,
+        cookieStoreId: tab.cookieStoreId,
+        targetFlowUrl: url,
+        tabId: tab.tabId,
+        ffInstanceId: tab.ffInstanceId,
+      });
+
+      const instLabel = tab.instanceName ? `${tab.instanceName} / ${tab.containerName}` : tab.containerName;
+      const slot: Slot = {
+        accountId,
+        email,
+        kind: 'image',
+        browserEngine: 'firefox',
+        ffTabId: tab.tabId,
+        ffCookieStoreId: tab.cookieStoreId,
+        ffContainerName: instLabel,
+        ffInstanceId: tab.ffInstanceId,
+        ffLoginArmed: true,
+        phase: 'probing',
+        port: 0,
+        profileRoot: tab.profileDir || firefoxFlowBridge.getStatus().profileDir,
+        downloadDir: tab.downloadDir || getFlowFirefoxDownloadDir(),
+        currentUrl: tab.url,
+        points: null,
+        doneCount: 0,
+        failCount: 0,
+        returnedCount: 0,
+        failReasons: [],
+        assignedTotal: 0,
+        chunkRowIds: [],
+        chunkPaths: {},
+        chunkEndPaths: {},
+        chunkSuccess: 0,
+        chunkFail: 0,
+        finalizing: new Map(),
+        startedAt: now(),
+        lastProgressAt: now(),
+        busy: false,
+        triedLastUrl: Boolean(rec.lastImageProjectUrl),
+        newProjectTries: 0,
+        worked: false,
+        message: `🦊 火狐 [${instLabel}] 正在打开专属生图项目页…`,
+      };
+      this.slots.set(accountId, slot);
+      this.accountStates[accountId] = { state: 'active', assignedCount: 0, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [] };
+      rec.lastRunAt = now();
+      this.log(`🦊 打开火狐实例 [${instLabel}] [🖼生图·同窗多容器]${slot.triedLastUrl ? '（打开专属生图项目）' : '（首次生图，将自动新建专属生图项目，与视频项目完全隔离）'}`);
+      this.emit();
+      return true;
+    }
+
     const profileRoot = getStableProfilePath(email);
     if (!existsSync(join(profileRoot, 'Default', 'Preferences'))) {
       this.accountStates[accountId] = { state: 'skipped', message: '没有浏览器配置（这个账号还没在 Hedra 里登录过）' };
@@ -5610,12 +6337,16 @@ export class FlowPoolManager {
     const chrome = settings?.chromeExecutablePath || (await guessChromeExecutablePath());
     if (!chrome) throw new Error('没有找到 Chrome');
 
-    const rec = this.record(accountId);
-    const firstPending = this.dispatchable(accountId)[0];
-    const slotKind: FlowWorkbenchKind = firstPending
-      ? this.getTabKind(this.getTabOfRow(firstPending.id))
-      : (this.settings.workbenchKind || 'video');
-    const url = toChineseFlowUrl(slotKind === 'image' ? (rec.lastImageProjectUrl || rec.lastProjectUrl) : rec.lastProjectUrl);
+    // 严格平台与项目隔离：Flow 视频用 lastProjectUrl，Flow 生图用 lastImageProjectUrl，GPT/Dola/RH 各自直达对应站点
+    const url =
+      slotKind === 'gpt_image'
+        ? 'https://chatgpt.com/'
+        : slotKind === 'dola_video'
+          ? DOLA_CHAT_URL
+          : slotKind === 'rh_video'
+            ? RH_START_URL
+            : toChineseFlowUrl(slotKind === 'image' ? rec.lastImageProjectUrl : rec.lastProjectUrl);
+    const isDirectCdpKind = slotKind !== 'video';
     const port = await getPort();
     const autoPopups = Boolean(this.settings.autoDismissPopups);
     const bgLaunch = Boolean(this.settings.backgroundLaunch);
@@ -5625,13 +6356,33 @@ export class FlowPoolManager {
       downloadDir: getProfileDownloadDir(profileRoot),
       points: null, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [], assignedTotal: 0, chunkRowIds: [], chunkPaths: {}, chunkEndPaths: {},
       chunkSuccess: 0, chunkFail: 0, finalizing: new Map(), startedAt: now(), lastProgressAt: now(), busy: false,
-      triedLastUrl: Boolean(slotKind === 'image' ? (rec.lastImageProjectUrl || rec.lastProjectUrl) : rec.lastProjectUrl), newProjectTries: 0, worked: false,
+      triedLastUrl: Boolean(slotKind === 'image' ? rec.lastImageProjectUrl : slotKind === 'video' ? rec.lastProjectUrl : true),
+      newProjectTries: 0, worked: false,
     };
     this.slots.set(accountId, slot);
     this.accountStates[accountId] = { state: 'active', assignedCount: 0, doneCount: 0, failCount: 0, returnedCount: 0, failReasons: [] };
     rec.lastRunAt = now();
-    const kindBadge = slotKind === 'image' ? ' [🖼生图·CDP直控]' : '';
-    this.log(`🌐 启动 ${email}${kindBadge}${slot.triedLastUrl ? '（打开上次的项目）' : (this.settings.autoCreateFirstProject ? '（首次运行，将自动新建项目）' : '（首次运行，等待手动进入项目）')}${bgLaunch ? ' [后台静默]' : ''}`);
+    const kindBadge =
+      slotKind === 'image'
+        ? ' [🖼Flow生图·CDP直控]'
+        : slotKind === 'gpt_image'
+          ? ' [🤖GPT生图·CDP直控]'
+          : slotKind === 'dola_video'
+            ? ' [🎬Dola生视频·CDP直控]'
+            : slotKind === 'rh_video'
+              ? ' [⚡RH生视频·CDP直控]'
+              : '';
+    const openHint =
+      slotKind === 'gpt_image'
+        ? '（打开 ChatGPT 生图）'
+        : slotKind === 'dola_video'
+          ? '（打开 Dola Seedance 生视频）'
+          : slotKind === 'rh_video'
+            ? '（打开 RunningHub 生视频）'
+            : slot.triedLastUrl
+              ? '（打开上次的项目）'
+              : (this.settings.autoCreateFirstProject ? '（首次运行，将自动新建项目）' : '（首次运行，等待手动进入项目）');
+    this.log(`🌐 启动 ${email}${kindBadge}${openHint}${bgLaunch ? ' [后台静默]' : ''}`);
 
     const disabledFeatures = [
       'CalculateNativeWinOcclusion',
@@ -5648,9 +6399,9 @@ export class FlowPoolManager {
       background: bgLaunch,
       extraArgs: [
         '--lang=zh-CN',
-        // 生图模式使用 CDP 原生直控，临时屏蔽扩展注入（不卸载 FlowCue，不影响视频模式），避免扩展篡改页面触发 Google Flow「异常活动」风控
-        ...(slotKind === 'image' ? ['--disable-extensions'] : []),
-        // 多个窗口互相遮挡时也要保持运行，否则插件的定时器与 Angular 渲染会被降速导致卡住
+        // 所有 CDP 直控平台均临时屏蔽扩展注入（不卸载 FlowCue，不影响 Flow 视频模式）
+        ...(isDirectCdpKind ? ['--disable-extensions'] : []),
+        // 多个窗口互相遮挡时也要保持运行，否则插件的定时器与前端渲染会被降速导致卡住
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
@@ -5672,9 +6423,16 @@ export class FlowPoolManager {
     if (this.settings.showSwitcher === true) {
       import('@main/helpers/browserSwitcherManager').then((m) => m.openBrowserSwitcher()).catch(() => { });
     }
-    if (slot.kind === 'image') {
+    if (isDirectCdpKind) {
       slot.phase = 'probing';
-      slot.message = '正在打开 Flow 生图项目页（CDP 原生直控，无需 FlowCue 插件）…';
+      slot.message =
+        slotKind === 'gpt_image'
+          ? '正在打开 ChatGPT 页面（Chrome CDP 直控）…'
+          : slotKind === 'dola_video'
+            ? '正在打开 Dola 页面并核验登录/积分…'
+            : slotKind === 'rh_video'
+              ? '正在打开 RunningHub 页面并签到读取积分…'
+              : '正在打开 Flow 生图项目页（CDP 原生直控，无需 FlowCue 插件）…';
     } else {
       slot.phase = 'waiting_plugin';
       slot.message = '等待插件连接（请确认这个浏览器已安装 FlowCue 插件）';
@@ -5730,8 +6488,8 @@ export class FlowPoolManager {
     slot.busy = true;
     const pid = slot.pid || singletonPid(slot.profileRoot) || undefined;
     const actuallyWorked = slot.worked && slot.assignedTotal > 0;
-    // 关闭浏览器前，先确保本槽位正在落盘、浏览器活动下载以及磁盘 .crdownload 临时文件全部完成（仅视频模式或非手动停止且浏览器存活时执行）
-    if (slot.kind !== 'image' && this.running && actuallyWorked && pid && isPidAlive(pid)) {
+    // 关闭浏览器前，仅对 Flow 视频（插件模式）等待浏览器内视频下载/积分回读完成
+    if ((slot.kind || 'video') === 'video' && this.running && actuallyWorked && pid && isPidAlive(pid)) {
       if (slot.finalizing.size > 0) {
         slot.message = '⏳ 正在等待视频保存完成后再关闭浏览器…';
         this.emit();
@@ -5751,8 +6509,8 @@ export class FlowPoolManager {
         }
       }
     }
-    // 关闭浏览器前，再读取一次最终剩余积分与每日更新时间（生图模式无积分可读，直接跳过）
-    if (slot.kind !== 'image' && this.running && actuallyWorked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
+    // 关闭浏览器前，再读取一次最终剩余积分与每日更新时间（仅 Flow 视频插件模式执行）
+    if ((slot.kind || 'video') === 'video' && this.running && actuallyWorked && slot.clientId && this.server.clients.has(slot.clientId) && pid && isPidAlive(pid)) {
       const freshReadAt = Number((slot as any)._freshPointsReadAt) || 0;
       if (freshReadAt > 0 && now() - freshReadAt < 8_000 && slot.points != null) {
         const rec = this.record(slot.accountId);
@@ -5800,7 +6558,7 @@ export class FlowPoolManager {
       parts.push(`本次完成 ${slot.doneCount} 个`);
     }
     if (finalPts != null) parts.push(`最终积分 ${finalPts}`);
-    parts.push('已关闭浏览器');
+    parts.push(slot.browserEngine === 'firefox' ? '已关闭火狐容器标签' : '已关闭浏览器');
     const summary = parts.join(' · ');
     this.accountStates[slot.accountId] = {
       state,
@@ -5817,6 +6575,13 @@ export class FlowPoolManager {
     if (this.running && !this.paused && !this.alert) {
       this.lastBatchLaunchAt = 0;
       void this.maybeLaunch();
+    }
+    // 🦊 火狐多容器槽位：只关闭当前账号的容器标签页，绝不强杀共享火狐窗口！
+    if (slot.browserEngine === 'firefox') {
+      if (slot.ffTabId) {
+        await firefoxFlowBridge.closeTab(slot.ffTabId).catch(() => {});
+      }
+      return;
     }
     if (closingClientId && this.server.clients.has(closingClientId)) {
       try { this.server.notify(closingClientId, 'close_browser', {}); } catch { }
@@ -5899,20 +6664,61 @@ export class FlowPoolManager {
     }
   }
 
-  /** 读取每个浏览器当前页面链接，并记住最后所在的 Flow 项目 */
+  /** 读取每个浏览器/火狐容器当前页面链接，并记住最后所在的 Flow 项目 */
   private async refreshPages() {
+    const hasFf = [...this.slots.values()].some((s) => s.browserEngine === 'firefox' && s.phase !== 'closing');
+    if (hasFf && firefoxFlowBridge.isConnected()) {
+      await firefoxFlowBridge.refreshState().catch(() => {});
+    }
     await Promise.all([...this.slots.values()].map(async (slot) => {
-      if (!slot.pid || slot.phase === 'launching' || slot.phase === 'closing') return;
+      if (slot.phase === 'launching' || slot.phase === 'closing') return;
+      if (slot.browserEngine === 'firefox') {
+        if (!slot.ffTabId || !firefoxFlowBridge.isTabConnected(slot.ffTabId)) return;
+        const tab = firefoxFlowBridge.getTabById(slot.ffTabId);
+        if (!tab) return;
+        slot.currentUrl = tab.url;
+        if (isFlowUrl(tab.url)) {
+          const claimRes = await firefoxFlowBridge.execInTab(slot.ffTabId, claimFlowRewardCreditsExpression, 3000).catch(() => null);
+          if (claimRes?.claimed) {
+            slot.lastProgressAt = now();
+            this.log(`🎁 ${slot.email} [火狐] 检测到奖励点数弹窗，已自动点击「${claimRes.text || '领取奖励点数'}」`, 'success');
+          } else if (this.settings.autoDismissPopups) {
+            await firefoxFlowBridge.execInTab(slot.ffTabId, dismissFlowOnboardingExpression, 3000).catch(() => {});
+          }
+        }
+        const pid = extractProjectId(tab.url);
+        if (pid) {
+          const rec = this.record(slot.accountId);
+          const norm = toChineseFlowUrl(tab.url);
+          if (rec.lastImageProjectUrl !== norm) {
+            const prevPid = extractProjectId(rec.lastImageProjectUrl);
+            rec.lastImageProjectUrl = norm;
+            if (prevPid && prevPid !== pid) rec.imageProjectUploadedImages = [];
+            this.save();
+          }
+        }
+        return;
+      }
+      if (!slot.pid) return;
       const pages: CdpPage[] = await listPages(slot.port);
       if (!pages.length) return;
-      const flow =
-        pages.find((p) => extractProjectId(p.url)) ||
-        pages.find((p) => isFlowUrl(p.url)) ||
-        pages.find((p) => isGoogleAuthUrl(p.url)) ||
-        pages.find((p) => /^https?:\/\//i.test(p.url || '')) ||
-        pages[0];
-      slot.currentUrl = flow.url;
-      slot.pageWsUrl = flow.webSocketDebuggerUrl;
+      const sk = this.normalizeKind(slot.kind);
+      const targetPage =
+        sk === 'gpt_image'
+          ? (pages.find((p) => /chatgpt\.com/i.test(p.url || '')) || pages.find((p) => /^https?:\/\//i.test(p.url || '')) || pages[0])
+          : sk === 'dola_video'
+            ? (pages.find((p) => /dola\.com/i.test(p.url || '')) || pages.find((p) => /^https?:\/\//i.test(p.url || '')) || pages[0])
+            : sk === 'rh_video'
+              ? (pages.find((p) => /runninghub\.ai/i.test(p.url || '')) || pages.find((p) => /^https?:\/\//i.test(p.url || '')) || pages[0])
+              : (pages.find((p) => extractProjectId(p.url)) ||
+                pages.find((p) => isFlowUrl(p.url)) ||
+                pages.find((p) => isGoogleAuthUrl(p.url)) ||
+                pages.find((p) => /^https?:\/\//i.test(p.url || '')) ||
+                pages[0]);
+      slot.currentUrl = targetPage.url;
+      slot.pageWsUrl = targetPage.webSocketDebuggerUrl;
+      if (!this.isFlowKind(sk)) return;
+      const flow = targetPage;
       if (slot.pageWsUrl && isFlowUrl(flow.url)) {
         const claimRes = await evaluate(slot.pageWsUrl, claimFlowRewardCreditsExpression, 3000).catch(() => null);
         if (claimRes?.claimed) {
@@ -5926,7 +6732,16 @@ export class FlowPoolManager {
       if (pid) {
         const rec = this.record(slot.accountId);
         const url = toChineseFlowUrl(flow.url);
-        if (rec.lastProjectUrl !== url) {
+        if (slot.kind === 'image') {
+          if (rec.lastImageProjectUrl !== url) {
+            const prevPid = extractProjectId(rec.lastImageProjectUrl);
+            rec.lastImageProjectUrl = url;
+            if (prevPid && prevPid !== pid) {
+              rec.imageProjectUploadedImages = [];
+            }
+            this.save();
+          }
+        } else if (rec.lastProjectUrl !== url) {
           const prevPid = extractProjectId(rec.lastProjectUrl);
           rec.lastProjectUrl = url;
           rec.projectGenerated = 0;
@@ -5941,7 +6756,19 @@ export class FlowPoolManager {
 
   private async checkSlotHealth(slot: Slot) {
     if (slot.phase === 'closing' || slot.phase === 'launching' || (slot as any)._closing) return;
-    if (slot.pid && !isPidAlive(slot.pid) && !singletonPid(slot.profileRoot)) {
+    if (slot.browserEngine === 'firefox') {
+      const ffAlive = Boolean(slot.ffTabId && firefoxFlowBridge.isTabConnected(slot.ffTabId) && firefoxFlowBridge.getTabById(slot.ffTabId));
+      if (!ffAlive) {
+        if (!slot.worked) {
+          this.releaseChunk(slot, '火狐容器标签页已关闭', false);
+          await this.closeSlot(slot, 'skipped', '火狐容器标签页已关闭');
+          this.log(`⏭ ${slot.email} 火狐容器标签页已关闭`, 'warn');
+        } else {
+          await this.failAccount(slot, '火狐容器标签页意外关闭或断开');
+        }
+        return;
+      }
+    } else if (slot.pid && !isPidAlive(slot.pid) && !singletonPid(slot.profileRoot)) {
       if (!slot.worked) {
         this.releaseChunk(slot, '浏览器被关闭', false);
         await this.closeSlot(slot, 'skipped', '浏览器被关闭（还没开始工作）');
@@ -5956,9 +6783,20 @@ export class FlowPoolManager {
     const ageMs = Math.max(0, nowTs - slot.startedAt);
     const url = slot.currentUrl || '';
     const hasEnteredMain = Boolean(slot.enteredMainAt || slot.worked || slot.readyProjectId);
+    const isFlowSlot = this.isFlowKind(slot.kind);
 
-    // 已经进入过主界面但在运行中途掉线跳回谷歌登录/验证页
-    if (hasEnteredMain) {
+    // 🦊 火狐多容器首次使用自动登录保护：正在 accounts.google.com 自动填账号/密码/2FA 期间不误判为失效立刻关窗，交由进主界面超时（默认90s）兜底
+    if (isFlowSlot && slot.browserEngine === 'firefox' && !hasEnteredMain && slot.ffLoginArmed && isGoogleAuthUrl(url)) {
+      slot.message = `🔐 火狐容器 [${slot.ffContainerName || slot.email}] 正在自动登录 Google（如遇人机验证可切到火狐窗口手动确认）…`;
+      const enterTimeoutSec = Math.max(60, Number(this.settings.enterFlowTimeoutSec ?? 90) || 90);
+      if (ageMs >= enterTimeoutSec * 1000) {
+        await this.closeInvalidOrTimeoutEntrySlot(slot, `火狐容器 ${enterTimeoutSec}s 内未完成 Google 登录`, 'entry_timeout');
+      }
+      return;
+    }
+
+    // 已经进入过主界面但在运行中途掉线跳回谷歌登录/验证页（仅 Google Flow 槽位适用）
+    if (isFlowSlot && hasEnteredMain) {
       const midAuthGate = classifyAuthOrBlockedUrl(url, 10_000);
       if (midAuthGate.blocked) {
         await this.closeInvalidOrTimeoutEntrySlot(
@@ -5968,7 +6806,7 @@ export class FlowPoolManager {
         );
         return;
       }
-    } else if (slot.chunkRowIds.length === 0 && slot.finalizing.size === 0) {
+    } else if (isFlowSlot && slot.chunkRowIds.length === 0 && slot.finalizing.size === 0) {
       // 尚未进入 Flow 主界面（刚打开浏览器阶段）：
       // 第 1 层：直接识别「验证账号 / 登录失效 / 停用 / 地区无资格 / 未注册 Flow 引导页」并快速关闭释放名额
       if (this.settings.autoCloseInvalidAccount !== false) {
@@ -6034,8 +6872,8 @@ export class FlowPoolManager {
         return;
       }
     }
-    // 兜底守护：如果本批所有任务都已落盘完成（无任何 running/assigned 行、finalizing 为空且无进行中下载），但插件未发回 hosted_batch_finished（例如连接闪断或页面卡在收尾），超过 12 秒自动触发收尾关窗
-    if (slot.kind !== 'image' && slot.phase === 'running' && slot.chunkRowIds.length > 0 && slot.finalizing.size === 0) {
+    // 兜底守护：仅对 Flow 视频插件模式检查 hosted_batch_finished 超时收尾
+    if ((slot.kind || 'video') === 'video' && slot.phase === 'running' && slot.chunkRowIds.length > 0 && slot.finalizing.size === 0) {
       const allSettled = slot.chunkRowIds.every((id) => {
         const r = this.rowById(id);
         return !r || (r.status !== 'running' && r.status !== 'assigned');
@@ -6110,10 +6948,15 @@ export class FlowPoolManager {
   private async waitForProjectUiReady(slot: Slot, maxWaitMs = 25_000): Promise<boolean> {
     const pid = extractProjectId(slot.currentUrl);
     if (!pid) return false;
-    if (!slot.pageWsUrl) {
-      await this.refreshPages().catch(() => { });
+    const isFf = slot.browserEngine === 'firefox';
+    if (!isFf) {
+      if (!slot.pageWsUrl) {
+        await this.refreshPages().catch(() => { });
+      }
+      if (!slot.pageWsUrl) return true;
+    } else if (!slot.ffTabId || !firefoxFlowBridge.isTabConnected(slot.ffTabId)) {
+      return false;
     }
-    if (!slot.pageWsUrl) return true;
 
     const deadline = now() + maxWaitMs;
     let firstChecked = false;
@@ -6121,7 +6964,9 @@ export class FlowPoolManager {
       if (!this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing') return false;
       let status: any = null;
       try {
-        status = await evaluate(slot.pageWsUrl, checkFlowProjectReadyExpression, 5000);
+        status = isFf
+          ? await firefoxFlowBridge.execInTab(slot.ffTabId!, checkFlowProjectReadyExpression, 5000)
+          : await evaluate(slot.pageWsUrl!, checkFlowProjectReadyExpression, 5000);
       } catch {
         await this.refreshPages().catch(() => { });
       }
@@ -6173,6 +7018,18 @@ export class FlowPoolManager {
 
     if (slot.kind === 'image') {
       await this.advanceImageSlot(slot);
+      return;
+    }
+    if (slot.kind === 'gpt_image') {
+      await this.advanceGptImageSlot(slot);
+      return;
+    }
+    if (slot.kind === 'dola_video') {
+      await this.advanceDolaVideoSlot(slot);
+      return;
+    }
+    if (slot.kind === 'rh_video') {
+      await this.advanceRhVideoSlot(slot);
       return;
     }
 
@@ -6824,22 +7681,64 @@ export class FlowPoolManager {
     );
   }
 
-  /** 让浏览器进入一个 Flow 项目页 */
+  /** 让浏览器/火狐容器进入一个 Flow 项目页 */
   private async ensureProject(slot: Slot) {
     const rec = this.record(slot.accountId);
+    const isFf = slot.browserEngine === 'firefox';
+    if (isFf) {
+      if (!slot.ffTabId || !firefoxFlowBridge.isTabConnected(slot.ffTabId)) {
+        slot.phase = 'need_project';
+        slot.message = '火狐容器连接未就绪，请检查火狐开发版窗口';
+        return;
+      }
+      // 生图严格只用专属生图项目，绝不复用视频项目 URL；若无专属生图项目则自动新建干净生图项目
+      const lastUrl = rec.lastImageProjectUrl;
+      if (lastUrl && !slot.triedLastUrl) {
+        slot.triedLastUrl = true;
+        slot.message = '打开专属生图项目…';
+        await firefoxFlowBridge.navigateTab(slot.ffTabId, toChineseFlowUrl(lastUrl)).catch(() => {});
+        return;
+      }
+      if (!this.settings.autoCreateFirstProject && !lastUrl && !rec.lastProjectUrl && !slot.worked) {
+        slot.phase = 'need_project';
+        slot.message = '首次打开：请在火狐容器标签页点击进入项目页（或开启「首次自动建项目」开关）';
+        return;
+      }
+      if (slot.newProjectTries < 3) {
+        slot.newProjectTries++;
+        slot.message = '🦊 火狐容器自动新建专属生图项目…';
+        const url = slot.currentUrl || '';
+        if (!isFlowUrl(url) || !/[?&]hl=zh-CN/.test(url)) {
+          await firefoxFlowBridge.navigateTab(slot.ffTabId, toChineseFlowUrl()).catch(() => {});
+          await new Promise((r) => setTimeout(r, 5500));
+        }
+        try {
+          const r = await firefoxFlowBridge.execInTab(slot.ffTabId, clickNewProjectExpression, 25_000);
+          if (r === 'clicked') this.log(`🆕 ${slot.email} [火狐] 已自动点击「新建项目」（生图专属）`);
+          else if (r === 'not_found') this.log(`⚠️ ${slot.email} [火狐] 没找到「新建项目」按钮`, 'warn');
+        } catch (e: any) {
+          this.log(`⚠️ ${slot.email} [火狐] 自动新建项目失败：${e?.message || e}`, 'warn');
+        }
+        return;
+      }
+      slot.phase = 'need_project';
+      slot.message = '请在火狐容器里手动点「新建项目」或打开一个项目，进入后会自动继续';
+      return;
+    }
     if (!slot.pageWsUrl) {
       slot.phase = 'need_project';
       slot.message = '读不到浏览器页面，请手动打开 Flow 项目';
       return;
     }
-    if (rec.lastProjectUrl && !slot.triedLastUrl) {
+    const targetLastUrl = slot.kind === 'image' ? rec.lastImageProjectUrl : rec.lastProjectUrl;
+    if (targetLastUrl && !slot.triedLastUrl) {
       slot.triedLastUrl = true;
-      slot.message = '打开上次的项目…';
-      await navigate(slot.pageWsUrl, toChineseFlowUrl(rec.lastProjectUrl)).catch(() => { });
+      slot.message = slot.kind === 'image' ? '打开专属生图项目…' : '打开上次的项目…';
+      await navigate(slot.pageWsUrl, toChineseFlowUrl(targetLastUrl)).catch(() => { });
       return;
     }
-    // 首次打开（没有记住的项目链接，且本次还未开始工作过）时，如果关闭了「首次自动建项目」开关，则停在首页等用户手动点
-    if (!this.settings.autoCreateFirstProject && !rec.lastProjectUrl && !slot.worked) {
+    // 首次打开（没有记住的项目链接，且本次还未开始工作过）时，如果关闭了「首次自动建项目」开关，则停在首页等用户手动点（若已有视频项目且首次切到生图，自动新建独立生图项目避免混用）
+    if (!this.settings.autoCreateFirstProject && !targetLastUrl && !(slot.kind === 'image' && rec.lastProjectUrl) && !slot.worked) {
       slot.phase = 'need_project';
       slot.message = '首次打开：请手动在浏览器里点击并进入项目页（或开启「首次自动建项目」开关），进入后会自动继续';
       return;
@@ -6912,19 +7811,38 @@ export class FlowPoolManager {
       return;
     }
 
-    // 1) 必须拿到 pageWsUrl 并进入 Flow 项目页
-    if (!slot.pageWsUrl) {
-      await this.refreshPages().catch(() => {});
-    }
-    if (!slot.pageWsUrl) {
-      slot.phase = 'probing';
-      slot.message = '等待 Chrome 页面就绪…';
-      return;
-    }
-    if (slot.currentUrl && !isFlowUrl(slot.currentUrl) && !isGoogleAuthUrl(slot.currentUrl) && now() - slot.startedAt > 12_000) {
-      const recNav = this.record(slot.accountId);
-      await navigate(slot.pageWsUrl, toChineseFlowUrl(recNav.lastImageProjectUrl || recNav.lastProjectUrl)).catch(() => {});
-      return;
+    const isFf = slot.browserEngine === 'firefox';
+    // 1) 必须拿到 pageWsUrl（Chrome）或 ffTabId（火狐容器）并进入 Flow 项目页
+    if (isFf) {
+      if (!slot.ffTabId || !firefoxFlowBridge.isTabConnected(slot.ffTabId)) {
+        slot.phase = 'probing';
+        slot.message = '等待火狐多容器标签页就绪…';
+        return;
+      }
+      if (slot.currentUrl && isGoogleAuthUrl(slot.currentUrl)) {
+        slot.phase = 'probing';
+        slot.message = `🔐 火狐容器 [${slot.ffContainerName || slot.email}] 等待完成 Google 登录…`;
+        return;
+      }
+      if (slot.currentUrl && !isFlowUrl(slot.currentUrl) && !isGoogleAuthUrl(slot.currentUrl) && now() - slot.startedAt > 12_000) {
+        const recNav = this.record(slot.accountId);
+        await firefoxFlowBridge.navigateTab(slot.ffTabId, toChineseFlowUrl(recNav.lastImageProjectUrl)).catch(() => {});
+        return;
+      }
+    } else {
+      if (!slot.pageWsUrl) {
+        await this.refreshPages().catch(() => {});
+      }
+      if (!slot.pageWsUrl) {
+        slot.phase = 'probing';
+        slot.message = '等待 Chrome 页面就绪…';
+        return;
+      }
+      if (slot.currentUrl && !isFlowUrl(slot.currentUrl) && !isGoogleAuthUrl(slot.currentUrl) && now() - slot.startedAt > 12_000) {
+        const recNav = this.record(slot.accountId);
+        await navigate(slot.pageWsUrl, toChineseFlowUrl(recNav.lastImageProjectUrl)).catch(() => {});
+        return;
+      }
     }
     if (!this.onProjectPage(slot)) {
       await this.ensureProject(slot);
@@ -6950,10 +7868,11 @@ export class FlowPoolManager {
       }
     }
 
-    // 2) 预选本批生图任务（先检查是否可以复用已上传参考图，否则按「每批前清空项目旧内容」先清旧媒体；清空后再重算最终 chunk，杜绝多窗口并发抢同一行）
-    const inPageConc = Math.max(1, Math.min(6, Math.floor(Number(s.imagePerAccountConcurrency) || 3)));
-    const roundBatchSize = Math.max(4, inPageConc * 3);
-    const remainCap = perAccCap > 0 ? Math.max(0, perAccCap - slot.assignedTotal) : roundBatchSize;
+    // 2) 预选本批生图任务（默认每轮领 imageRoundBatchSize=100 条，并按「同参考图尽量归给同一个账号」分包；
+    // 若本批所需参考图已全部存在于当前项目内，智能跳过清空直接复用；否则进入项目先清空旧媒体，清空后再实时重领杜绝多号抢同一行）
+    const inPageConc = Math.max(1, Math.min(6, Math.floor(Number(s.imagePerAccountConcurrency) || 2)));
+    const roundBatchSize = Math.max(1, Math.min(1000, Math.floor(Number(s.imageRoundBatchSize ?? 100) || 100)));
+    const remainCap = perAccCap > 0 ? Math.max(0, perAccCap - (slot.assignedTotal + slot.failCount)) : roundBatchSize;
     const targetTabId = pendingForSlot[0].tabId;
     const preSameTab = pendingForSlot.filter((r) => r.tabId === targetTabId);
     const preIdleSlots = [...this.slots.values()].filter(
@@ -6965,26 +7884,31 @@ export class FlowPoolManager {
       slot.phase = 'idle';
       return;
     }
-    const preChunk = preSameTab.slice(0, preWant);
+    const preChunk = this.selectImageChunkForSlot(slot, preSameTab, preWant);
 
     // 2.5) 照搬视频模式「每批前清空项目旧内容（clearBeforeBatch）」：
-    // 若本批任务所需的参考图已全部存在于当前项目内，智能跳过清空直接复用；否则进入项目先清空旧媒体，防止老项目堆满旧图变卡
-    const imgUploadedSet = new Set(
-      (Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : [])
-        .map((k) => String(k || '').trim().toLowerCase())
-        .filter(Boolean),
-    );
+    // 只要本批任务中有任意参考图已存在于当前项目内（尤其按同图优先唤醒该号时，preChunk 可能溢出带入第 2 组图），
+    // 就跳过清空直接复用已有图，避免把自己刚上传的同图删掉又被迫重传！
+    const refStemOf = (k: string) => String(k || '').trim().toLowerCase().replace(/\.[^.]+$/, '');
+    const imgUploadedList = (Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : [])
+      .map((k) => String(k || '').trim().toLowerCase())
+      .filter(Boolean);
+    const imgUploadedSet = new Set(imgUploadedList);
+    const imgUploadedStemSet = new Set(imgUploadedList.map(refStemOf));
     const chunkRefKeys = [...new Set(preChunk.flatMap((r) => this.getRowUploadKeys(r)))];
-    const canReuseImgRefs = chunkRefKeys.length > 0 && chunkRefKeys.every((k) => imgUploadedSet.has(k));
+    const reusableRefKeys = chunkRefKeys.filter((k) => imgUploadedSet.has(k) || imgUploadedStemSet.has(refStemOf(k)));
+    const canReuseImgRefs = reusableRefKeys.length > 0;
     if (canReuseImgRefs) {
-      this.log(`♻️ ${slot.email} 当前项目已存有本批参考图（${chunkRefKeys.join('、')}），跳过清空项目直接复用！`, 'info');
+      this.log(`♻️ ${slot.email} 当前项目已存有本批参考图（${reusableRefKeys.join('、')}），跳过清空项目直接复用！`, 'info');
     } else if (this.settings.clearBeforeBatch) {
       slot.phase = 'probing';
       slot.message = '🧹 正在清空项目里的旧图片/旧媒体…';
       this.emit();
       let clearRemain = 0;
       try {
-        const cr = await clearFlowMediaOnImagePage(slot.pageWsUrl);
+        const cr = isFf
+          ? await clearFlowMediaOnFirefoxTab(firefoxFlowBridge, slot.ffTabId!)
+          : await clearFlowMediaOnImagePage(slot.pageWsUrl!);
         clearRemain = cr.after;
         if (cr.before > 0) {
           this.log(
@@ -7029,7 +7953,7 @@ export class FlowPoolManager {
       slot.phase = 'idle';
       return;
     }
-    const chunk = sameTabPending.slice(0, want);
+    const chunk = this.selectImageChunkForSlot(slot, sameTabPending, want);
     const ownerTab = (finalTabId ? this.ensureTaskTabs().find((t) => t.id === finalTabId) : undefined) || this.getActiveTab();
     const outDir = this.getEffectiveOutputDirForTab(ownerTab, true) || this.ensureActiveBatchDir();
 
@@ -7047,7 +7971,7 @@ export class FlowPoolManager {
 
     const taskItems: FlowImageTaskItem[] = [];
     for (const r of chunk) {
-      r.status = 'running';
+      r.status = 'assigned';
       r.accountId = slot.accountId;
       r.accountEmail = slot.email;
       r.dispatchedPrompt = r.prompt;
@@ -7057,11 +7981,30 @@ export class FlowPoolManager {
         findAssets([r], mDir, true);
       }
       const refPaths: string[] = [];
+      const compressMode = s.imageUploadCompressMode || 'original';
       const addRef = (p?: string, flipped?: string): string | undefined => {
         const src = flipped && existsSync(flipped) ? flipped : p;
         if (!src || !existsSync(src)) return undefined;
         try {
-          const copy = makeUploadCopy(src, getFlowPoolDir());
+          const stem = uploadNameFor(src).toLowerCase().replace(/\.[^.]+$/, '');
+          const useJpgCopy =
+            compressMode === 'always_jpg' ||
+            (compressMode === 'auto_on_slow' && (now() < this.slowUploadJpgUntil || this.slowUploadRefStems.has(stem)));
+          const copy = makeUploadCopy(src, getFlowPoolDir(), '', {
+            compressToJpg: useJpgCopy,
+            jpgQuality: 92,
+          });
+          if (useJpgCopy && /\.jpg$/i.test(copy) && !/\.jpe?g$/i.test(src) && !this.loggedJpgCopyStems.has(stem)) {
+            this.loggedJpgCopyStems.add(stem);
+            try {
+              const origKb = Math.round(statSync(src).size / 1024);
+              const jpgKb = Math.round(statSync(copy).size / 1024);
+              this.log(
+                `🗜 弱网加速副本：${basename(src)} → ${basename(copy)}（${(origKb / 1024).toFixed(2)}MB → ${jpgKb}KB，源图未改动）`,
+                'info',
+              );
+            } catch {}
+          }
           refPaths.push(copy);
           return copy;
         } catch {
@@ -7097,123 +8040,129 @@ export class FlowPoolManager {
     this.save();
     this.emit(true);
 
-    const knownUploaded = new Set<string>(
-      (Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : [])
-        .map((k) => String(k || '').trim().toLowerCase())
-        .filter(Boolean),
-    );
-    const slotDownloadDir = join(getFlowPoolDir(), 'image_downloads', `acc_${slot.accountId}`);
+    const knownUploaded = new Set<string>();
+    for (const rawName of Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : []) {
+      const k = String(rawName || '').trim().toLowerCase();
+      if (!k) continue;
+      knownUploaded.add(k);
+      knownUploaded.add(k.replace(/\.[^.]+$/, ''));
+    }
+    const slotDownloadDir = isFf
+      ? (slot.downloadDir || getFlowFirefoxDownloadDir())
+      : join(getFlowPoolDir(), 'image_downloads', `acc_${slot.accountId}`);
 
-    const batchRes = await runFlowImageBatchOnSlot(
-      slot.pageWsUrl,
-      taskItems,
-      {
-        model: s.imageModel || 'nano_banana_2_1',
-        thinkingLevel: s.imageThinkingLevel || 'low',
-        aspectRatio: s.imageAspectRatio || '9:16',
-        count: (s.imageCount || 1) as 1 | 2 | 3 | 4,
-        downloadRes: s.imageDownloadRes || '2K',
-        fallback1k: Boolean(s.imageFallback1k ?? false),
-        perAccountConcurrency: inPageConc,
-        submitDelaySec: s.imageSubmitDelaySec ?? 20,
-        autoFlipOnReject: Boolean(s.autoFlipOnReject),
+    const imgGenCfg = {
+      model: s.imageModel || 'nano_banana_2_1',
+      thinkingLevel: s.imageThinkingLevel || 'low',
+      aspectRatio: s.imageAspectRatio || '9:16',
+      count: (s.imageCount || 1) as 1 | 2 | 3 | 4,
+      downloadRes: s.imageDownloadRes || '2K',
+      fallback1k: Boolean(s.imageFallback1k ?? false),
+      perAccountConcurrency: inPageConc,
+      submitDelaySec: s.imageSubmitDelaySec ?? 20,
+      autoFlipOnReject: Boolean(s.autoFlipOnReject),
+    };
+    const imgGenCbs = {
+      accountEmail: slot.email,
+      projectUrl: toChineseFlowUrl(slot.currentUrl || rec.lastImageProjectUrl),
+      slotDownloadDir,
+      knownUploadedNames: knownUploaded,
+      initialAbnormalHits: slot.imageAbnormalHits || 0,
+      abnormalSwitchThreshold: 20,
+      onAbnormalHit: (hits: number) => {
+        slot.imageAbnormalHits = hits;
       },
-      {
-        accountEmail: slot.email,
-        projectUrl: toChineseFlowUrl(slot.currentUrl || rec.lastImageProjectUrl),
-        slotDownloadDir,
-        knownUploadedNames: knownUploaded,
-        initialAbnormalHits: slot.imageAbnormalHits || 0,
-        abnormalSwitchThreshold: 20,
-        onAbnormalHit: (hits) => {
-          slot.imageAbnormalHits = hits;
-        },
-        isAborted: () => !this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || Boolean((slot as any)._closing),
-        onLog: (msg, level) => this.log(msg, level || 'info'),
-        onProgress: (msg) => {
-          slot.message = msg;
+      isAborted: () => !this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || Boolean((slot as any)._closing),
+      onLog: (msg: string, level?: 'info' | 'warn' | 'error' | 'success') => this.log(msg, level || 'info'),
+      onProgress: (msg: string) => {
+        slot.message = msg;
+        slot.lastProgressAt = now();
+        this.emit();
+      },
+      onUploadedNames: (names: string[]) => {
+        const cur = Array.isArray(rec.imageProjectUploadedImages) ? [...rec.imageProjectUploadedImages] : [];
+        for (const n of names) {
+          const k = n.toLowerCase();
+          if (!cur.includes(k)) cur.push(k);
+        }
+        rec.imageProjectUploadedImages = cur.slice(-80);
+        this.save();
+      },
+      onRowStarted: (rowId: string, msg: string) => {
+        const r = this.rowById(rowId);
+        if (r) {
+          r.status = 'running';
+          r.message = msg;
           slot.lastProgressAt = now();
-          this.emit();
-        },
-        onUploadedNames: (names) => {
-          const cur = Array.isArray(rec.imageProjectUploadedImages) ? [...rec.imageProjectUploadedImages] : [];
-          for (const n of names) {
-            const k = n.toLowerCase();
-            if (!cur.includes(k)) cur.push(k);
-          }
-          rec.imageProjectUploadedImages = cur.slice(-80);
-          this.save();
-        },
-        onRowStarted: (rowId, msg) => {
-          const r = this.rowById(rowId);
-          if (r) {
-            r.message = msg;
-            slot.lastProgressAt = now();
-            this.emit();
-          }
-        },
-        onRowProgress: (rowId, msg) => {
-          const r = this.rowById(rowId);
-          if (r) {
-            r.message = msg;
-            slot.lastProgressAt = now();
-            this.emit();
-          }
-        },
-        onRowSettled: (res) => {
-          const r = this.rowById(res.rowId);
-          slot.lastProgressAt = now();
-          if (!r) return;
-          if (res.ok && res.savedPaths.length > 0) {
-            slot.doneCount++;
-            slot.chunkSuccess++;
-            this.consecutiveFailures = 0;
-            const tk = todayKey();
-            if (rec.imageDayKey !== tk) {
-              rec.imageDayKey = tk;
-              rec.imageDayGenerated = 0;
-            }
-            rec.imageDayGenerated = (rec.imageDayGenerated || 0) + 1;
-            rec.imageTotalGenerated = (rec.imageTotalGenerated || 0) + 1;
-
-            const allImgs = findGeneratedImagePaths(outDir, r.groupName);
-            r.status = 'done';
-            r.outputPath = res.savedPaths[0];
-            r.outputPaths = allImgs.length ? allImgs : res.savedPaths;
-            r.forceRegenerate = false;
-            r.dispatchedPrompt = undefined;
-            r.roundDone = (r.roundDone || 0) + 1;
-            r.updatedAt = now();
-            r.message = `✅ 已保存 ${res.savedPaths.length} 张（${s.imageDownloadRes || '2K'} · ${slot.email}）`;
-            this.log(`✅ ${r.groupName} 生图完成：已保存 ${res.savedPaths.length} 张（${slot.email} · 今日累计 ${rec.imageDayGenerated} 条）`, 'success');
-          } else if (res.notSubmitted) {
-            // 账号限额/异常/中断导致未提交，无损退回队列换号重试
-            slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
-            r.status = 'pending';
-            r.accountId = undefined;
-            r.accountEmail = undefined;
-            r.dispatchedPrompt = undefined;
-            r.message = res.error ? `🔄 ${res.error}（正自动换号继续）` : '🔄 正自动换号继续…';
-          } else if (res.errorKind === 'upload_policy') {
-            slot.failCount++;
-            slot.chunkFail++;
-            if (s.autoFlipOnReject && r.imagePath && !r.flippedPath) {
-              flipImage(r.imagePath, getFlowPoolDir())
-                .then((fp) => { if (fp) r.flippedPath = fp; })
-                .catch(() => {});
-            }
-            this.failUploadRow(r, slot.accountId, res.error || '参考图上传被拒');
-          } else {
-            slot.failCount++;
-            slot.chunkFail++;
-            this.failRow(r, res.error || '生图失败', true, slot.accountId);
-          }
           this.syncSlotProgress(slot);
-          this.save();
           this.emit();
-        },
+        }
       },
-    );
+      onRowProgress: (rowId: string, msg: string) => {
+        const r = this.rowById(rowId);
+        if (r) {
+          r.message = msg;
+          slot.lastProgressAt = now();
+          this.emit();
+        }
+      },
+      onRowSettled: (res: any) => {
+        const r = this.rowById(res.rowId);
+        slot.lastProgressAt = now();
+        if (!r) return;
+        if (res.ok && res.savedPaths.length > 0) {
+          slot.doneCount++;
+          slot.chunkSuccess++;
+          this.consecutiveFailures = 0;
+          const tk = todayKey();
+          if (rec.imageDayKey !== tk) {
+            rec.imageDayKey = tk;
+            rec.imageDayGenerated = 0;
+          }
+          rec.imageDayGenerated = (rec.imageDayGenerated || 0) + 1;
+          rec.imageTotalGenerated = (rec.imageTotalGenerated || 0) + 1;
+
+          const allImgs = findGeneratedImagePaths(outDir, r.groupName);
+          r.status = 'done';
+          r.outputPath = res.savedPaths[0];
+          r.outputPaths = allImgs.length ? allImgs : res.savedPaths;
+          r.forceRegenerate = false;
+          r.dispatchedPrompt = undefined;
+          r.roundDone = (r.roundDone || 0) + 1;
+          r.updatedAt = now();
+          r.message = `✅ 已保存 ${res.savedPaths.length} 张（${s.imageDownloadRes || '2K'} · ${isFf ? '🦊' : ''}${slot.email}）`;
+          this.log(`✅ ${r.groupName} 生图完成：已保存 ${res.savedPaths.length} 张（${isFf ? '🦊火狐·' : ''}${slot.email} · 今日累计 ${rec.imageDayGenerated} 条）`, 'success');
+        } else if (res.notSubmitted) {
+          slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+          r.status = 'pending';
+          r.accountId = undefined;
+          r.accountEmail = undefined;
+          r.dispatchedPrompt = undefined;
+          r.message = res.error ? `🔄 ${res.error}（正自动换号继续）` : '🔄 正自动换号继续…';
+        } else if (res.errorKind === 'upload_policy') {
+          slot.failCount++;
+          slot.chunkFail++;
+          if (s.autoFlipOnReject && r.imagePath && !r.flippedPath) {
+            flipImage(r.imagePath, getFlowPoolDir())
+              .then((fp) => { if (fp) r.flippedPath = fp; })
+              .catch(() => {});
+          }
+          this.failUploadRow(r, slot.accountId, res.error || '参考图上传被拒');
+        } else {
+          slot.failCount++;
+          slot.chunkFail++;
+          this.maybeActivateSlowUploadJpg([r], res.error || '');
+          this.failRow(r, res.error || '生图失败', true, slot.accountId);
+        }
+        this.syncSlotProgress(slot);
+        this.save();
+        this.emit();
+      },
+    };
+
+    const batchRes = isFf
+      ? await runFlowImageBatchOnFirefoxTab(firefoxFlowBridge, slot.ffTabId!, slot.ffCookieStoreId || 'firefox-default', taskItems, imgGenCfg, imgGenCbs)
+      : await runFlowImageBatchOnSlot(slot.pageWsUrl!, taskItems, imgGenCfg, imgGenCbs);
 
     // 兜底防卡死：若本批仍有尚未结算的 running/assigned 行（例如设置面板或 CDP 提前报错中断），立即无损退回 pending 队列
     for (const r of chunk) {
@@ -7262,7 +8211,9 @@ export class FlowPoolManager {
       return;
     }
     if (batchRes.stopReason === 'cdp_lost') {
-      await this.failAccount(slot, batchRes.stopMessage || '生图页面连接中断');
+      const stopMsg = batchRes.stopMessage || '生图页面连接中断';
+      this.maybeActivateSlowUploadJpg(chunk, stopMsg);
+      await this.failAccount(slot, stopMsg);
       return;
     }
 
@@ -7273,6 +8224,605 @@ export class FlowPoolManager {
     }
   }
 
+  /** 在「平时原图 · 慢网自动转 JPG」模式下，一旦命中参考图上传超时，自动开启 20 分钟 92% JPG 上传副本提速 */
+  private maybeActivateSlowUploadJpg(rows: FlowRow[], reasonMsg: string): void {
+    if (this.settings.imageUploadCompressMode !== 'auto_on_slow') return;
+    if (!/上传参考图.*超时|持续转圈超时|未就绪/.test(reasonMsg)) return;
+    const wasActive = now() < this.slowUploadJpgUntil;
+    this.slowUploadJpgUntil = now() + 20 * 60 * 1000;
+    for (const r of rows) {
+      for (const k of this.getRowUploadKeys(r)) {
+        this.slowUploadRefStems.add(k.replace(/\.[^.]+$/, ''));
+      }
+    }
+    if (!wasActive) {
+      this.log(
+        '🗜 检测到弱网上传超时，已自动为后续大 PNG 切换 92% 高质量 JPG 上传副本提速（20 分钟后自动恢复原图，源图文件不受影响）',
+        'warn',
+      );
+    }
+  }
+
+  private collectRowRefPaths(r: FlowRow): string[] {
+    const out: string[] = [];
+    const add = (p?: string, flipped?: string) => {
+      const src = flipped && existsSync(flipped) ? flipped : p;
+      if (src && existsSync(src)) out.push(src);
+    };
+    add(r.imagePath, r.flippedPath);
+    add(r.endImagePath, r.endFlippedPath);
+    if (Array.isArray(r.extraImagePaths)) {
+      for (const ep of r.extraImagePaths) add(ep);
+    }
+    return out;
+  }
+
+  /** GPT 生图 Chrome CDP 执行通道（对标 G生图 v1.1.1） */
+  private async advanceGptImageSlot(slot: Slot) {
+    if (!this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || (slot as any)._closing) return;
+    if (slot.chunkRowIds.length > 0) return;
+
+    const s = this.settings;
+    const rec = this.record(slot.accountId);
+    const perAccCap = Math.max(0, Math.floor(Number(s.gptMaxPerAccount ?? 0) || 0));
+    const remainCap = perAccCap > 0 ? Math.max(0, perAccCap - (slot.assignedTotal + slot.failCount)) : Number.MAX_SAFE_INTEGER;
+    const pendingForSlot = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'gpt_image');
+    if (!pendingForSlot.length || remainCap <= 0) {
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', pendingForSlot.length ? `已达单号上限 ${perAccCap} 条` : 'GPT 生图任务已全部完成');
+      return;
+    }
+
+    if (!slot.pageWsUrl) {
+      await this.refreshPages().catch(() => {});
+      if (!slot.pageWsUrl) {
+        slot.phase = 'probing';
+        slot.message = '正在等待 ChatGPT 浏览器页面就绪…';
+        return;
+      }
+    }
+
+    const firstTabId = pendingForSlot[0].tabId;
+    const sameTabPending = pendingForSlot.filter((r) => r.tabId === firstTabId);
+    const idleSlots = [...this.slots.values()].filter(
+      (x) => x.kind === 'gpt_image' && x.phase !== 'closing' && !(x as any)._closing && !x.chunkRowIds.length,
+    ).length;
+    const batchCap = Math.max(1, Math.min(s.gptPerChat || 15, remainCap));
+    const fairCap = idleSlots > 1 ? Math.max(1, Math.ceil(sameTabPending.length / idleSlots)) : batchCap;
+    const chunk = sameTabPending.slice(0, Math.min(batchCap, fairCap));
+    const ownerTab = (firstTabId ? this.ensureTaskTabs().find((t) => t.id === firstTabId) : undefined) || this.getActiveTab();
+    const outDir = this.getEffectiveOutputDirForTab(ownerTab, true) || this.ensureActiveBatchDir();
+
+    slot.chunkId = `hgpt_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    slot.chunkRowIds = chunk.map((r) => r.id);
+    slot.chunkSuccess = 0;
+    slot.chunkFail = 0;
+    slot.worked = true;
+    slot.enteredMainAt = slot.enteredMainAt || now();
+    slot.assignedTotal += chunk.length;
+    slot.phase = 'running';
+    slot.lastProgressAt = now();
+
+    const taskItems: GptImageTaskItem[] = chunk.map((r) => {
+      r.status = 'running';
+      r.accountId = slot.accountId;
+      r.accountEmail = slot.email;
+      r.dispatchedPrompt = r.prompt;
+      r.dispatchedPromptVersion = r.activePromptVersion || 1;
+      const refs = this.collectRowRefPaths(r);
+      r.message = refs.length ? `🤖 GPT 排队生图（${refs.length} 张参考图 · ${slot.email}）…` : `🤖 GPT 排队纯文生图（${slot.email}）…`;
+      return { row: r, refPaths: refs, outputDir: outDir, keepOld: r.replaceOld === false };
+    });
+    this.syncSlotProgress(slot);
+    this.save();
+    this.emit(true);
+
+    const batchRes = await runGptImageBatchOnSlot(
+      slot.pageWsUrl,
+      taskItems,
+      {
+        perChat: s.gptPerChat || 15,
+        actionPauseSec: s.gptActionPauseSec ?? 2,
+        preSendDelaySec: s.gptPreSendDelaySec ?? 5,
+        taskIntervalSec: s.gptTaskIntervalSec ?? 5,
+        maxMessageChars: s.gptMaxMessageChars ?? 8500,
+        nudgeTextOnly: s.gptNudgeTextOnly !== false,
+        useLibraryFirst: s.gptUseLibraryFirst !== false,
+        collageMode: s.gptCollageMode || 'smart',
+        webSearch: Boolean(s.gptWebSearch),
+        searchHint: s.gptSearchHint || '',
+        aspectRatio: s.gptAspectRatio || 'auto',
+        tmpDir: join(getFlowPoolDir(), 'gpt_tmp'),
+      },
+      {
+        accountEmail: slot.email,
+        debugPort: slot.port,
+        knownLibraryFiles: rec.gptLibraryFiles || [],
+        isAborted: () => !this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || Boolean((slot as any)._closing),
+        onLog: (msg, level) => this.log(msg, level || 'info'),
+        onProgress: (msg) => { slot.message = msg; slot.lastProgressAt = now(); this.emit(); },
+        onLibraryUpdated: (files) => { rec.gptLibraryFiles = files.slice(-120); this.save(); },
+        onRowStarted: (rowId, msg) => { const r = this.rowById(rowId); if (r) { r.message = msg; slot.lastProgressAt = now(); this.emit(); } },
+        onRowProgress: (rowId, msg) => { const r = this.rowById(rowId); if (r) { r.message = msg; slot.lastProgressAt = now(); this.emit(); } },
+        onRowSettled: (res) => {
+          const r = this.rowById(res.rowId);
+          slot.lastProgressAt = now();
+          if (!r) return;
+          if (res.ok && res.savedPaths.length > 0) {
+            slot.doneCount++;
+            slot.chunkSuccess++;
+            this.consecutiveFailures = 0;
+            const tk = todayKey();
+            if (rec.gptDayKey !== tk) { rec.gptDayKey = tk; rec.gptDayGenerated = 0; }
+            rec.gptDayGenerated = (rec.gptDayGenerated || 0) + 1;
+            rec.gptTotalGenerated = (rec.gptTotalGenerated || 0) + 1;
+            const allImgs = findGeneratedImagePaths(outDir, r.groupName);
+            r.status = 'done';
+            r.outputPath = res.savedPaths[0];
+            r.outputPaths = allImgs.length ? allImgs : res.savedPaths;
+            r.forceRegenerate = false;
+            r.dispatchedPrompt = undefined;
+            r.roundDone = (r.roundDone || 0) + 1;
+            r.updatedAt = now();
+            r.message = `✅ GPT 已保存 ${res.savedPaths.length} 张（${slot.email}）`;
+            this.log(`✅ [GPT生图] ${r.groupName} 完成：已保存 ${res.savedPaths.length} 张（${slot.email} · 今日 ${rec.gptDayGenerated} 张）`, 'success');
+          } else if (res.notSubmitted) {
+            slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+            r.status = 'pending';
+            r.accountId = undefined;
+            r.accountEmail = undefined;
+            r.dispatchedPrompt = undefined;
+            r.message = res.error ? `🔄 ${res.error}（正自动换号继续）` : '🔄 正自动换号继续…';
+          } else if (res.errorKind === 'too_long' || res.errorKind === 'refused') {
+            slot.failCount++;
+            slot.chunkFail++;
+            r.status = 'failed';
+            r.message = res.error || 'GPT 拒绝生成';
+          } else {
+            slot.failCount++;
+            slot.chunkFail++;
+            this.failRow(r, res.error || 'GPT 生图失败', true, slot.accountId);
+          }
+          this.syncSlotProgress(slot);
+          this.save();
+          this.emit();
+        },
+      },
+    );
+
+    for (const r of chunk) {
+      if (r.status === 'running' || r.status === 'assigned') {
+        slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+        r.status = 'pending';
+        r.accountId = undefined;
+        r.accountEmail = undefined;
+        r.dispatchedPrompt = undefined;
+        r.message = batchRes.stopMessage ? `🔄 ${batchRes.stopMessage}（正自动换号）` : '🔄 已退回队列换号重试';
+      }
+    }
+    slot.chunkRowIds = [];
+    slot.chunkId = undefined;
+    slot.phase = 'idle';
+    slot.busy = false;
+    slot.lastProgressAt = now();
+    this.syncSlotProgress(slot);
+    this.save();
+
+    if (!this.slots.has(slot.accountId) || !this.running) return;
+    if (batchRes.stopReason === 'quota_exhausted') {
+      rec.gptQuotaResetAt = batchRes.quotaResetAt || (now() + 24 * 3600_000);
+      rec.gptQuotaResetHint = batchRes.quotaResetHint || '24 小时后';
+      this.save(true);
+      this.log(`🪫 ${slot.email} ChatGPT 生图额度用完（预计 ${rec.gptQuotaResetHint} 恢复），切换下一账号`, 'warn');
+      await this.closeSlot(slot, 'exhausted', `GPT 额度用完（预计 ${rec.gptQuotaResetHint} 恢复）`);
+      return;
+    }
+    if (batchRes.stopReason === 'upload_limited') {
+      rec.gptUploadLimitUntil = now() + 24 * 3600_000;
+      this.save(true);
+      this.log(`📎 ${slot.email} ChatGPT 今日上传受限（24h 内不再分配带参考图任务，仍可接纯文生图）`, 'warn');
+      await this.closeSlot(slot, 'skipped', 'GPT 上传受限（仍可接纯文生图）');
+      return;
+    }
+    if (batchRes.stopReason === 'human_check' || batchRes.stopReason === 'not_logged_in') {
+      await this.closeSlot(slot, 'skipped', batchRes.stopMessage || 'ChatGPT 需要登录或人机验证');
+      return;
+    }
+    if (batchRes.stopReason === 'cdp_lost') {
+      await this.failAccount(slot, batchRes.stopMessage || 'ChatGPT 页面连接断开');
+      return;
+    }
+
+    const nextPending = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'gpt_image');
+    if (!nextPending.length || (perAccCap > 0 && slot.assignedTotal + slot.failCount >= perAccCap)) {
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', nextPending.length ? `已达单号上限 ${perAccCap} 条` : 'GPT 生图任务已全部完成');
+    }
+  }
+
+  /** Dola 生视频 Chrome CDP 执行通道（对标火狐多账户管理 v1.6.9.2） */
+  private async advanceDolaVideoSlot(slot: Slot) {
+    if (!this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || (slot as any)._closing) return;
+    if (slot.chunkRowIds.length > 0) return;
+
+    const s = this.settings;
+    const rec = this.record(slot.accountId);
+    const perAccCap = Math.max(0, Math.floor(Number(s.dolaMaxPerAccount ?? 0) || 0));
+    const remainCap = perAccCap > 0 ? Math.max(0, perAccCap - (slot.assignedTotal + slot.failCount)) : Number.MAX_SAFE_INTEGER;
+    const pendingForSlot = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'dola_video');
+    if (!pendingForSlot.length || remainCap <= 0) {
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', pendingForSlot.length ? `已达单号上限 ${perAccCap} 条` : 'Dola 视频任务已全部完成');
+      return;
+    }
+
+    if (!slot.pageWsUrl) {
+      await this.refreshPages().catch(() => {});
+      if (!slot.pageWsUrl) {
+        slot.phase = 'probing';
+        slot.message = '正在等待 Dola 页面就绪…';
+        return;
+      }
+    }
+
+    const firstTabId = pendingForSlot[0].tabId;
+    const sameTabPending = pendingForSlot.filter((r) => r.tabId === firstTabId);
+    const modelSpec = getDolaModelSpec(s.dolaModel || 'Seedance 2.0 Fast');
+    const maxByDaily = Math.max(1, Math.ceil(4 / Math.max(1, modelSpec.costForDuration(s.dolaDuration || 5))));
+    const batchCap = Math.max(1, Math.min(maxByDaily, remainCap));
+    const chunk = sameTabPending.slice(0, batchCap);
+    const ownerTab = (firstTabId ? this.ensureTaskTabs().find((t) => t.id === firstTabId) : undefined) || this.getActiveTab();
+    const outDir = this.getEffectiveOutputDirForTab(ownerTab, true) || this.ensureActiveBatchDir();
+
+    slot.chunkId = `hdola_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    slot.chunkRowIds = chunk.map((r) => r.id);
+    slot.chunkSuccess = 0;
+    slot.chunkFail = 0;
+    slot.worked = true;
+    slot.enteredMainAt = slot.enteredMainAt || now();
+    slot.assignedTotal += chunk.length;
+    slot.phase = 'running';
+    slot.lastProgressAt = now();
+
+    const taskItems: DolaVideoTaskItem[] = chunk.map((r) => {
+      r.status = 'running';
+      r.accountId = slot.accountId;
+      r.accountEmail = slot.email;
+      r.dispatchedPrompt = r.prompt;
+      r.dispatchedPromptVersion = r.activePromptVersion || 1;
+      const refs = this.collectRowRefPaths(r);
+      r.message = `🎬 Dola 排队生成（${s.dolaModel || 'Seedance 2.0 Fast'} · ${s.dolaDuration || 5}s · ${slot.email}）…`;
+      return { row: r, refPaths: refs, outputDir: outDir, keepOld: r.replaceOld === false };
+    });
+    this.syncSlotProgress(slot);
+    this.save();
+    this.emit(true);
+
+    const batchRes = await runDolaVideoBatchOnSlot(
+      slot.pageWsUrl,
+      taskItems,
+      {
+        model: s.dolaModel || 'Seedance 2.0 Fast',
+        durationSec: s.dolaDuration || 5,
+        aspectRatio: s.dolaAspectRatio || '9:16',
+        submitDelaySec: s.dolaSubmitDelaySec ?? 3,
+      },
+      {
+        accountEmail: slot.email,
+        accountId: slot.accountId,
+        debugPort: slot.port,
+        isAborted: () => !this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || Boolean((slot as any)._closing),
+        onLog: (msg, level) => this.log(msg, level || 'info'),
+        onProgress: (msg) => { slot.message = msg; slot.lastProgressAt = now(); this.emit(); },
+        onPointsUpdated: (pts) => {
+          slot.points = pts;
+          rec.dolaPoints = pts;
+          rec.dolaPointsUpdatedAt = now();
+          this.save();
+          this.emit();
+        },
+        onConversationCreated: (rowId, convId) => {
+          const r = this.rowById(rowId);
+          if (r) {
+            r.dolaConversationId = convId;
+            r.dolaAccountId = slot.accountId;
+            this.save(true);
+          }
+        },
+        onRowStarted: (rowId, msg) => { const r = this.rowById(rowId); if (r) { r.message = msg; slot.lastProgressAt = now(); this.emit(); } },
+        onRowProgress: (rowId, msg) => { const r = this.rowById(rowId); if (r) { r.message = msg; slot.lastProgressAt = now(); this.emit(); } },
+        onRowSettled: (res) => {
+          const r = this.rowById(res.rowId);
+          slot.lastProgressAt = now();
+          if (!r) return;
+          if (res.ok && res.savedPath) {
+            slot.doneCount++;
+            slot.chunkSuccess++;
+            this.consecutiveFailures = 0;
+            const tk = todayKey();
+            if (rec.dolaDayKey !== tk) { rec.dolaDayKey = tk; rec.dolaDayGenerated = 0; }
+            rec.dolaDayGenerated = (rec.dolaDayGenerated || 0) + 1;
+            rec.dolaTotalGenerated = (rec.dolaTotalGenerated || 0) + 1;
+            r.status = 'done';
+            r.outputPath = res.savedPath;
+            r.outputPaths = this.getValidRowOutputPaths(r, outDir);
+            if (!r.outputPaths.includes(res.savedPath)) r.outputPaths.push(res.savedPath);
+            r.dolaConversationId = undefined;
+            r.dolaAccountId = undefined;
+            r.forceRegenerate = false;
+            r.dispatchedPrompt = undefined;
+            r.roundDone = (r.roundDone || 0) + 1;
+            r.updatedAt = now();
+            recordVideoPromptVersion(r, res.savedPath, r.dispatchedPromptVersion || r.activePromptVersion || 1, r.dispatchedPrompt || r.prompt || '');
+            r.message = `✅ Dola 成片已保存（${slot.email}）`;
+            this.log(`✅ [Dola视频] ${r.groupName} 完成：${basename(res.savedPath)}（${slot.email}）`, 'success');
+          } else if (res.notSubmitted) {
+            slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+            r.status = 'pending';
+            r.dolaConversationId = undefined;
+            r.dolaAccountId = undefined;
+            r.accountId = undefined;
+            r.accountEmail = undefined;
+            r.dispatchedPrompt = undefined;
+            r.message = res.error ? `🔄 ${res.error}（正自动换号）` : '🔄 正自动换号…';
+          } else if (res.errorKind === 'portrait_refusal' || res.errorKind === 'content_refusal') {
+            slot.failCount++;
+            slot.chunkFail++;
+            r.dolaConversationId = undefined;
+            r.dolaAccountId = undefined;
+            r.status = 'failed';
+            r.message = res.error || 'Dola 审核拒绝';
+          } else {
+            slot.failCount++;
+            slot.chunkFail++;
+            if (res.errorKind !== 'download') {
+              r.dolaConversationId = undefined;
+              r.dolaAccountId = undefined;
+            }
+            this.failRow(r, res.error || 'Dola 视频生成失败', true, slot.accountId);
+          }
+          this.syncSlotProgress(slot);
+          this.save();
+          this.emit();
+        },
+      },
+    );
+
+    for (const r of chunk) {
+      if (r.status === 'running' || r.status === 'assigned') {
+        slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+        r.status = 'pending';
+        r.accountId = undefined;
+        r.accountEmail = undefined;
+        r.dispatchedPrompt = undefined;
+        r.message = batchRes.stopMessage ? `🔄 ${batchRes.stopMessage}（正自动换号）` : '🔄 已退回队列换号重试';
+      }
+    }
+    slot.chunkRowIds = [];
+    slot.chunkId = undefined;
+    slot.phase = 'idle';
+    slot.busy = false;
+    slot.lastProgressAt = now();
+    this.syncSlotProgress(slot);
+    this.save();
+
+    if (!this.slots.has(slot.accountId) || !this.running) return;
+    if (batchRes.stopReason === 'quota_exhausted') {
+      rec.dolaExhaustedUtcDay = getDolaUtcDayKey();
+      rec.dolaPoints = batchRes.points ?? 0;
+      rec.dolaPointsUpdatedAt = now();
+      this.save(true);
+      this.log(`🪫 ${slot.email} Dola 今日积分已用完（UTC 00:00 / 北京 08:00 自动重置），自动换号`, 'warn');
+      await this.closeSlot(slot, 'exhausted', 'Dola 今日积分已用完（北京 08:00 重置）');
+      return;
+    }
+    if (batchRes.stopReason === 'captcha_required' || batchRes.stopReason === 'login_expired' || batchRes.stopReason === 'region_restricted' || batchRes.stopReason === 'rate_limited') {
+      await this.closeSlot(slot, 'skipped', batchRes.stopMessage || `Dola 停止（${batchRes.stopReason}）`);
+      return;
+    }
+    if (batchRes.stopReason === 'cdp_lost') {
+      await this.failAccount(slot, batchRes.stopMessage || 'Dola 页面连接断开');
+      return;
+    }
+
+    const nextPending = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'dola_video');
+    if (!nextPending.length || (perAccCap > 0 && slot.assignedTotal + slot.failCount >= perAccCap)) {
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', nextPending.length ? `已达单号上限 ${perAccCap} 条` : 'Dola 视频任务已全部完成');
+    }
+  }
+
+  /** RunningHub (RH) 生视频 Chrome CDP 执行通道（对标火狐多账户管理 v1.6.9.2） */
+  private async advanceRhVideoSlot(slot: Slot) {
+    if (!this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || (slot as any)._closing) return;
+    if (slot.chunkRowIds.length > 0) return;
+
+    const s = this.settings;
+    const rec = this.record(slot.accountId);
+    const perAccCap = Math.max(0, Math.floor(Number(s.rhMaxPerAccount ?? 0) || 0));
+    const remainCap = perAccCap > 0 ? Math.max(0, perAccCap - (slot.assignedTotal + slot.failCount)) : Number.MAX_SAFE_INTEGER;
+    const pendingForSlot = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'rh_video');
+    if (!pendingForSlot.length || remainCap <= 0) {
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', pendingForSlot.length ? `已达单号上限 ${perAccCap} 条` : 'RH 视频任务已全部完成');
+      return;
+    }
+
+    if (!slot.pageWsUrl) {
+      await this.refreshPages().catch(() => {});
+      if (!slot.pageWsUrl) {
+        slot.phase = 'probing';
+        slot.message = '正在等待 RunningHub 页面就绪…';
+        return;
+      }
+    }
+
+    const firstTabId = pendingForSlot[0].tabId;
+    const sameTabPending = pendingForSlot.filter((r) => r.tabId === firstTabId);
+    // RH 免费/普通号远端通常 1~2 并发，串行逐条最稳且支持断点续查
+    const batchCap = Math.max(1, Math.min(3, remainCap));
+    const chunk = sameTabPending.slice(0, batchCap);
+    const ownerTab = (firstTabId ? this.ensureTaskTabs().find((t) => t.id === firstTabId) : undefined) || this.getActiveTab();
+    const outDir = this.getEffectiveOutputDirForTab(ownerTab, true) || this.ensureActiveBatchDir();
+
+    slot.chunkId = `hrh_${now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    slot.chunkRowIds = chunk.map((r) => r.id);
+    slot.chunkSuccess = 0;
+    slot.chunkFail = 0;
+    slot.worked = true;
+    slot.enteredMainAt = slot.enteredMainAt || now();
+    slot.assignedTotal += chunk.length;
+    slot.phase = 'running';
+    slot.lastProgressAt = now();
+
+    const taskItems: RhVideoTaskItem[] = chunk.map((r) => {
+      r.status = 'running';
+      r.accountId = slot.accountId;
+      r.accountEmail = slot.email;
+      r.dispatchedPrompt = r.prompt;
+      r.dispatchedPromptVersion = r.activePromptVersion || 1;
+      const refs = this.collectRowRefPaths(r);
+      const audioPath = (r.audioPath && existsSync(r.audioPath)) ? r.audioPath : (s.rhDefaultAudioPath || undefined);
+      r.message = `⚡ RunningHub 排队生成（${slot.email}）…`;
+      return { row: r, refPaths: refs, audioPath, outputDir: outDir, keepOld: r.replaceOld === false };
+    });
+    this.syncSlotProgress(slot);
+    this.save();
+    this.emit(true);
+
+    const batchRes = await runRhVideoBatchOnSlot(
+      slot.pageWsUrl,
+      taskItems,
+      {
+        module: s.rhModule || 'multi',
+        durationSec: s.rhDuration || 10,
+        resolutionMp: s.rhResolutionMp || 1.5,
+        aspectRatio: s.rhAspectRatio || '9:16',
+        plus: Boolean(s.rhPlus),
+      },
+      {
+        accountEmail: slot.email,
+        accountId: slot.accountId,
+        debugPort: slot.port,
+        isAborted: () => !this.running || !this.slots.has(slot.accountId) || slot.phase === 'closing' || Boolean((slot as any)._closing),
+        onLog: (msg, level) => this.log(msg, level || 'info'),
+        onProgress: (msg) => { slot.message = msg; slot.lastProgressAt = now(); this.emit(); },
+        onPointsUpdated: (pts) => {
+          slot.points = pts;
+          rec.rhPoints = pts;
+          rec.rhPointsUpdatedAt = now();
+          this.save();
+          this.emit();
+        },
+        onRemoteTaskCreated: (rowId, taskId, webappId) => {
+          const r = this.rowById(rowId);
+          if (r) {
+            r.rhRemoteTaskId = taskId;
+            r.rhRemoteAccountId = slot.accountId;
+            r.rhRemoteAppId = webappId;
+            this.save(true);
+          }
+        },
+        onRowStarted: (rowId, msg) => { const r = this.rowById(rowId); if (r) { r.message = msg; slot.lastProgressAt = now(); this.emit(); } },
+        onRowProgress: (rowId, msg) => { const r = this.rowById(rowId); if (r) { r.message = msg; slot.lastProgressAt = now(); this.emit(); } },
+        onRowSettled: (res) => {
+          const r = this.rowById(res.rowId);
+          slot.lastProgressAt = now();
+          if (!r) return;
+          if (res.ok && res.savedPath) {
+            slot.doneCount++;
+            slot.chunkSuccess++;
+            this.consecutiveFailures = 0;
+            const tk = todayKey();
+            if (rec.rhDayKey !== tk) { rec.rhDayKey = tk; rec.rhDayGenerated = 0; }
+            rec.rhDayGenerated = (rec.rhDayGenerated || 0) + 1;
+            rec.rhTotalGenerated = (rec.rhTotalGenerated || 0) + 1;
+            r.status = 'done';
+            r.outputPath = res.savedPath;
+            r.outputPaths = this.getValidRowOutputPaths(r, outDir);
+            if (!r.outputPaths.includes(res.savedPath)) r.outputPaths.push(res.savedPath);
+            r.rhRemoteTaskId = undefined;
+            r.rhRemoteAccountId = undefined;
+            r.rhRemoteAppId = undefined;
+            r.forceRegenerate = false;
+            r.dispatchedPrompt = undefined;
+            r.roundDone = (r.roundDone || 0) + 1;
+            r.updatedAt = now();
+            recordVideoPromptVersion(r, res.savedPath, r.dispatchedPromptVersion || r.activePromptVersion || 1, r.dispatchedPrompt || r.prompt || '');
+            r.message = `✅ RH 成片已保存（${slot.email}）`;
+            this.log(`✅ [RH视频] ${r.groupName} 完成：${basename(res.savedPath)}（${slot.email}）`, 'success');
+          } else if (res.notSubmitted) {
+            slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+            r.status = 'pending';
+            r.accountId = undefined;
+            r.accountEmail = undefined;
+            r.dispatchedPrompt = undefined;
+            r.message = res.error ? `🔄 ${res.error}（正自动换号）` : '🔄 正自动换号…';
+          } else if (res.errorKind === 'policy') {
+            slot.failCount++;
+            slot.chunkFail++;
+            r.rhRemoteTaskId = undefined;
+            r.rhRemoteAccountId = undefined;
+            r.status = 'failed';
+            r.message = res.error || 'RunningHub 审核拦截';
+          } else if (res.errorKind === 'download') {
+            // 下载失败保留 rhRemoteTaskId，下次重试直接补下载不重复扣分！
+            slot.failCount++;
+            slot.chunkFail++;
+            r.status = 'failed';
+            r.message = `${res.error || '下载失败'}（已保留任务 ID，重试不会重复扣积分）`;
+          } else {
+            slot.failCount++;
+            slot.chunkFail++;
+            r.rhRemoteTaskId = undefined;
+            r.rhRemoteAccountId = undefined;
+            this.failRow(r, res.error || 'RunningHub 生成失败', true, slot.accountId);
+          }
+          this.syncSlotProgress(slot);
+          this.save();
+          this.emit();
+        },
+      },
+    );
+
+    for (const r of chunk) {
+      if (r.status === 'running' || r.status === 'assigned') {
+        slot.assignedTotal = Math.max(slot.doneCount + slot.failCount, slot.assignedTotal - 1);
+        r.status = 'pending';
+        r.accountId = undefined;
+        r.accountEmail = undefined;
+        r.dispatchedPrompt = undefined;
+        r.message = batchRes.stopMessage ? `🔄 ${batchRes.stopMessage}（正自动换号）` : '🔄 已退回队列';
+      }
+    }
+    slot.chunkRowIds = [];
+    slot.chunkId = undefined;
+    slot.phase = 'idle';
+    slot.busy = false;
+    slot.lastProgressAt = now();
+    this.syncSlotProgress(slot);
+    this.save();
+
+    if (!this.slots.has(slot.accountId) || !this.running) return;
+    if (batchRes.stopReason === 'quota_exhausted') {
+      rec.rhExhaustedAt = now();
+      rec.rhPoints = 0;
+      rec.rhPointsUpdatedAt = now();
+      this.save(true);
+      this.log(`🪫 ${slot.email} RunningHub 积分不足，自动切换下一账号`, 'warn');
+      await this.closeSlot(slot, 'exhausted', 'RunningHub 积分不足');
+      return;
+    }
+    if (batchRes.stopReason === 'login_expired' || batchRes.stopReason === 'remote_busy' || batchRes.stopReason === 'plus_required') {
+      await this.closeSlot(slot, 'skipped', batchRes.stopMessage || `RunningHub 暂停（${batchRes.stopReason}）`);
+      return;
+    }
+    if (batchRes.stopReason === 'cdp_lost') {
+      await this.failAccount(slot, batchRes.stopMessage || 'RunningHub 页面连接断开');
+      return;
+    }
+
+    const nextPending = this.dispatchable(slot.accountId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === 'rh_video');
+    if (!nextPending.length || (perAccCap > 0 && slot.assignedTotal + slot.failCount >= perAccCap)) {
+      await this.closeSlot(slot, slot.doneCount > 0 ? 'finished' : 'skipped', nextPending.length ? `已达单号上限 ${perAccCap} 条` : 'RH 视频任务已全部完成');
+    }
+  }
+
   private getActiveDispatchKind(onlyTabId?: string): FlowWorkbenchKind {
     if (onlyTabId) {
       const t = this.ensureTaskTabs().find((x) => x.id === onlyTabId);
@@ -7280,14 +8830,14 @@ export class FlowPoolManager {
     }
     const runningTabs = this.ensureTaskTabs().filter((t) => t.running && !t.paused);
     if (runningTabs.length > 0) {
-      if (runningTabs.every((t) => this.getTabKind(t) === 'image')) return 'image';
-      if (runningTabs.every((t) => this.getTabKind(t) === 'video')) return 'video';
+      const firstKind = this.getTabKind(runningTabs[0]);
+      if (runningTabs.every((t) => this.getTabKind(t) === firstKind)) return firstKind;
     }
-    return this.settings.workbenchKind === 'image' ? 'image' : 'video';
+    return this.normalizeKind(this.settings.workbenchKind);
   }
 
   /**
-   * 账号冷却与刷新状态判定（视频按积分/重置时间；生图无积分，按 imageExhaustedAt 冷却时间）
+   * 账号冷却与刷新状态判定（按平台独立判定，互不干扰）
    */
   private getAccountCooldownStatus(id: number, forKind?: FlowWorkbenchKind): {
     inCooldown: boolean;
@@ -7298,13 +8848,19 @@ export class FlowPoolManager {
     message: string;
   } {
     const kind = forKind || this.getActiveDispatchKind();
+    // 全局「强制使用」开启时：直接放行今日异常与额度/积分冷却
+    if (this.settings.forceUseAccounts === true) {
+      return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: false, message: '' };
+    }
     const rec = this.record(id);
     const nowTs = now();
     const tk = todayKey(nowTs);
-    // 0) 如果今天被标记了异常（且尚未手动清除），当天不再继续使用该账号，次日自动恢复复测
+    // 0) Google Flow 异常限制仅拦截 Flow 视频/Flow 生图，不影响 GPT / Dola / RH（若当日已点强制使用则放行）
     const isAbnormalToday =
+      this.isFlowKind(kind) &&
       (rec.abnormalCount || 0) > 0 &&
       !rec.abnormalRelieved &&
+      rec.abnormalForceBypassDay !== tk &&
       (rec.lastAbnormalDay === tk || (rec.lastAbnormalAt != null && todayKey(rec.lastAbnormalAt) === tk));
     if (isAbnormalToday) {
       const d = new Date(nowTs);
@@ -7318,7 +8874,74 @@ export class FlowPoolManager {
       };
     }
 
-    // 生图模式：不受视频积分耗尽影响，只看该号专属的 imageExhaustedAt 冷却
+    // GPT 生图：按解析出的精确恢复时间戳冷却
+    if (kind === 'gpt_image') {
+      const resetAt = rec.gptQuotaResetAt || 0;
+      if (resetAt > nowTs) {
+        const leftMs = resetAt - nowTs;
+        const leftH = Math.floor(leftMs / 3600_000);
+        const leftM = Math.max(1, Math.ceil((leftMs % 3600_000) / 60_000));
+        return {
+          inCooldown: true,
+          untilTs: resetAt,
+          leftMs,
+          refreshedSinceExhausted: false,
+          message: `GPT 生图额度已用完（${rec.gptQuotaResetHint || (leftH > 0 ? `约 ${leftH}小时${leftM}分后恢复` : `约 ${leftM} 分钟后恢复`)}）`,
+        };
+      }
+      if (resetAt > 0) {
+        return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: true, message: 'GPT 生图额度已恢复' };
+      }
+      return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: false, message: '' };
+    }
+
+    // Dola 生视频：每日 4 积分按 UTC 00:00（北京时间 08:00）自动重置
+    if (kind === 'dola_video') {
+      const utcToday = getDolaUtcDayKey(nowTs);
+      if (rec.dolaExhaustedUtcDay && rec.dolaExhaustedUtcDay === utcToday) {
+        const d = new Date(nowTs);
+        const nextUtcMidnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+        const leftMs = Math.max(0, nextUtcMidnight - nowTs);
+        const leftH = Math.floor(leftMs / 3600_000);
+        const leftM = Math.max(1, Math.ceil((leftMs % 3600_000) / 60_000));
+        return {
+          inCooldown: true,
+          untilTs: nextUtcMidnight,
+          leftMs,
+          refreshedSinceExhausted: false,
+          message: `Dola 今日积分已用完（北京 08:00 重置，约 ${leftH}小时${leftM}分后）`,
+        };
+      }
+      if (rec.dolaExhaustedUtcDay && rec.dolaExhaustedUtcDay !== utcToday) {
+        return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: true, message: 'Dola 每日积分已重置' };
+      }
+      return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: false, message: '' };
+    }
+
+    // RunningHub 生视频：按 rhExhaustedAt 冷却（默认跟随 exhaustedCooldownHours）
+    if (kind === 'rh_video') {
+      const rhExh = rec.rhExhaustedAt || 0;
+      const cooldownMs = Math.max(0, this.settings.exhaustedCooldownHours) * 3600_000;
+      if (rhExh > 0 && cooldownMs > 0) {
+        if (nowTs - rhExh < cooldownMs) {
+          const untilTs = rhExh + cooldownMs;
+          const leftMs = untilTs - nowTs;
+          const leftH = Math.floor(leftMs / 3600_000);
+          const leftM = Math.max(1, Math.ceil((leftMs % 3600_000) / 60_000));
+          return {
+            inCooldown: true,
+            untilTs,
+            leftMs,
+            refreshedSinceExhausted: false,
+            message: `RH 积分不足，约 ${leftH > 0 ? `${leftH}小时${leftM}分` : `${leftM} 分钟`}后再试`,
+          };
+        }
+        return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: true, message: 'RH 冷却已结束' };
+      }
+      return { inCooldown: false, untilTs: 0, leftMs: 0, refreshedSinceExhausted: false, message: '' };
+    }
+
+    // Flow 生图模式：不受视频积分耗尽影响，只看该号专属的 imageExhaustedAt 冷却
     if (kind === 'image') {
       const imgExhaustTs = rec.imageExhaustedAt || 0;
       const cooldownMs = Math.max(0, this.settings.exhaustedCooldownHours) * 3600_000;
@@ -7434,18 +9057,27 @@ export class FlowPoolManager {
 
   /** 运行过程中实时检查冷却中的账号是否已跨过每日更新时间或冷却到期，自动转回 queued */
   private refreshCooldownAccounts() {
-    const kind = this.getActiveDispatchKind();
-    for (const id of this.settings.accountIds) {
-      if (this.accountStates[id]?.state === 'cooldown') {
-        const cd = this.getAccountCooldownStatus(id, kind);
-        if (!cd.inCooldown) {
-          if (cd.refreshedSinceExhausted) {
-            if (kind === 'image') this.record(id).imageExhaustedAt = undefined;
-            else this.record(id).exhaustedAt = undefined;
+    const runningKinds = new Set<FlowWorkbenchKind>();
+    for (const tab of this.ensureTaskTabs()) {
+      if (tab.running && !tab.paused) runningKinds.add(this.getTabKind(tab));
+    }
+    if (!runningKinds.size) runningKinds.add(this.getActiveDispatchKind());
+    for (const kind of runningKinds) {
+      for (const id of this.getAccountIdsForKind(kind)) {
+        if (this.accountStates[id]?.state === 'cooldown') {
+          const cd = this.getAccountCooldownStatus(id, kind);
+          if (!cd.inCooldown) {
+            if (cd.refreshedSinceExhausted) {
+              if (kind === 'image') this.record(id).imageExhaustedAt = undefined;
+              else if (kind === 'gpt_image') { this.record(id).gptQuotaResetAt = undefined; this.record(id).gptQuotaResetHint = undefined; }
+              else if (kind === 'dola_video') { this.record(id).dolaExhaustedUtcDay = undefined; this.record(id).dolaPoints = null; }
+              else if (kind === 'rh_video') this.record(id).rhExhaustedAt = undefined;
+              else this.record(id).exhaustedAt = undefined;
+            }
+            this.accountStates[id] = { state: 'queued', message: cd.message || undefined };
+          } else {
+            this.accountStates[id].message = cd.message;
           }
-          this.accountStates[id] = { state: 'queued', message: cd.message || undefined };
-        } else {
-          this.accountStates[id].message = cd.message;
         }
       }
     }
@@ -7454,8 +9086,8 @@ export class FlowPoolManager {
   private hasAccountEnoughPoints(id: number, forKind?: FlowWorkbenchKind): boolean {
     const kind = forKind || this.getActiveDispatchKind();
     const rec = this.record(id);
-    if (kind === 'image') {
-      return !this.getAccountCooldownStatus(id, 'image').inCooldown;
+    if (kind === 'image' || kind === 'gpt_image' || kind === 'dola_video' || kind === 'rh_video') {
+      return !this.getAccountCooldownStatus(id, kind).inCooldown;
     }
     const cost = Math.max(1, this.settings.costPerTask || 12);
     if (rec.lastPoints != null) return rec.lastPoints >= cost;
@@ -7466,25 +9098,27 @@ export class FlowPoolManager {
    * 当本圈排队账号已全部跑完（没有 queued 状态账号能继续接单），
    * 将池内「已完成本轮上限（finished）但未冷却、仍有充足积分」的账号重新放回 queued 继续轮换。
    */
-  private recycleFinishedAccountsWithPoints(onlyTabId?: string): number {
-    const s = this.settings;
-    const hasQueued = s.accountIds.some(
+  private recycleFinishedAccountsWithPoints(onlyTabId?: string, forKind?: FlowWorkbenchKind): number {
+    const tabObj = onlyTabId ? this.ensureTaskTabs().find((t) => t.id === onlyTabId) : undefined;
+    const kind = forKind || (tabObj ? this.getTabKind(tabObj) : this.getActiveDispatchKind());
+    const poolIds = this.getAccountIdsForKind(kind);
+    const hasQueued = poolIds.some(
       (id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id) && this.dispatchable(id, onlyTabId).length > 0,
     );
     if (hasQueued) return 0;
 
     let recycled = 0;
-    for (const id of s.accountIds) {
+    for (const id of poolIds) {
       if (this.slots.has(id)) continue;
       if (this.accountStates[id]?.state !== 'finished') continue;
-      if (this.getAccountCooldownStatus(id).inCooldown) continue;
-      if (!this.hasAccountEnoughPoints(id)) continue;
+      if (this.getAccountCooldownStatus(id, kind).inCooldown) continue;
+      if (!this.hasAccountEnoughPoints(id, kind)) continue;
       if (!this.dispatchable(id, onlyTabId).length) continue;
       this.accountStates[id] = { state: 'queued', message: '仍有积分，继续下一轮轮换' };
       recycled++;
     }
     if (recycled > 0) {
-      this.log(`♻️ 当前轮换圈已完成，自动启用 ${recycled} 个仍有积分的账号继续下一轮生成`, 'info');
+      this.log(`♻️ 【${this.getTabKindLabelPrefix(kind)}】当前轮换圈已完成，自动启用 ${recycled} 个可用账号继续下一轮生成`, 'info');
     }
     return recycled;
   }
@@ -7515,10 +9149,11 @@ export class FlowPoolManager {
         Array.isArray(t.activeTargetRowIds) && t.activeTargetRowIds.length > 0
           ? new Set(t.activeTargetRowIds)
           : null;
-      const isImg = this.getTabKind(t) === 'image';
+      const tabKind = this.getTabKind(t);
       const candidates = t.rows.filter((r) => {
         if (targetSet && !targetSet.has(r.id)) return false;
-        if (this.isRowMissingAssets(r, isImg) || !r.prompt || !r.groupName) return false;
+        if (this.isRowMissingAssets(r, tabKind) || !r.groupName) return false;
+        if (!(tabKind === 'rh_video' && (this.settings.rhModule || 'multi') === 'inf') && !r.prompt) return false;
         if (((r.uploadAttempts || 0) >= 5 || (r.uploadTimeoutAttempts || 0) >= 5) && (r.roundDone || 0) === 0) return false;
         return (r.roundDone || 0) < nextRound;
       });
@@ -7542,8 +9177,10 @@ export class FlowPoolManager {
         r.message = `等待第 ${nextRound}/${targetRounds} 轮生成…`;
       }
 
-      this.recycleFinishedAccountsWithPoints(t.id);
-      const tabQueueAfter = this.settings.accountIds.filter(
+      const tabKindForRound = this.getTabKind(t);
+      const tabPoolIdsForRound = this.getAccountIdsForKind(tabKindForRound);
+      this.recycleFinishedAccountsWithPoints(t.id, tabKindForRound);
+      const tabQueueAfter = tabPoolIdsForRound.filter(
         (id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id) && this.dispatchable(id, t.id).length > 0,
       );
       const activeSlotsCanServe = [...this.slots.values()].some(
@@ -7582,192 +9219,245 @@ export class FlowPoolManager {
     try {
       this.refreshCooldownAccounts();
       this.tryAdvanceMultiRoundTabs();
-      const s = this.settings;
-      const pendingRows = this.dispatchable();
-      const pendingCount = pendingRows.length;
-      if (!pendingCount) return;
-      const activeSlots = [...this.slots.values()].filter((x) => x.phase !== 'closing');
-      const active = activeSlots.length;
-      const capacity = Math.max(0, Math.min(10, s.maxConcurrent) - active);
-      if (!capacity) return;
-      if (activeSlots.some((x) => x.phase === 'launching')) return;
+      // 5 个平台车道各自独立调度并发名额，支持跨平台多标签同时并行；同一时刻同一账号因 slots.has(id) 互斥绝不冲突！
+      await this.maybeLaunchForKind('video');
+      await this.maybeLaunchForKind('image');
+      await this.maybeLaunchForKind('gpt_image');
+      await this.maybeLaunchForKind('dola_video');
+      await this.maybeLaunchForKind('rh_video');
+    } finally {
+      this.launching = false;
+    }
+  }
 
-      // 已开但还没领到任务的浏览器：仅当该浏览器能执行当前待生成任务时，才算能分担一批
-      const idleSlots = activeSlots.filter(
-        (x) => !x.chunkRowIds.length && this.dispatchable(x.accountId).length > 0,
-      ).length;
-      const hasRetryWaitingForNewAccount =
-        idleSlots === 0 && pendingRows.some((r) => (r.uploadAttempts || 0) > 0 || (r.uploadTimeoutAttempts || 0) > 0 || (r.attempts || 0) > 0);
-      // 当场上没有任何运行中浏览器（active === 0），或有重试任务正等待换新号且当前无可用空闲浏览器时，不等待 batchIntervalSec，立即开启新浏览器！
-      if (
-        active > 0 &&
-        !hasRetryWaitingForNewAccount &&
-        this.lastBatchLaunchAt &&
-        now() - this.lastBatchLaunchAt < Math.max(5, s.batchIntervalSec) * 1000
-      ) {
-        return;
-      }
+  private getMaxConcurrentForKind(kind: FlowWorkbenchKind): number {
+    const s = this.settings;
+    if (kind === 'image') {
+      const cap = s.imageBrowserEngine === 'firefox' ? 20 : 10;
+      const raw = s.imageMaxConcurrent ?? s.maxConcurrent ?? 4;
+      return Math.min(cap, Math.max(1, Math.floor(Number(raw) || 4)));
+    }
+    return Math.min(10, Math.max(1, Math.floor(Number(s.maxConcurrent) || 4)));
+  }
 
-      // 尽量开满最大并发窗口让多个账号平分任务（如并发 4：4 条开 4 个号各 1 条、8 条开 4 个号各 2 条、12 条开 4 个号各 3 条）
-      const needed = Math.max(0, pendingCount - idleSlots);
-      const want = Math.min(Math.max(1, s.batchSize), capacity, needed);
-      if (want <= 0) return;
+  private getBatchSizeForKind(kind: FlowWorkbenchKind): number {
+    const s = this.settings;
+    if (kind === 'image') {
+      const cap = s.imageBrowserEngine === 'firefox' ? 20 : 10;
+      const raw = s.imageBatchSize ?? s.imageMaxConcurrent ?? s.batchSize ?? 4;
+      return Math.min(cap, Math.max(1, Math.floor(Number(raw) || 4)));
+    }
+    return Math.min(10, Math.max(1, Math.floor(Number(s.batchSize) || 4)));
+  }
 
-      const hasEnoughPoints = (id: number) => this.hasAccountEnoughPoints(id);
-      const accountHasImage = (id: number, imgKey: string, rowsOfImg: FlowRow[]) => {
-        const rec = this.record(id);
-        if (!rec.lastProjectUrl) return false;
-        const uploaded = Array.isArray(rec.projectUploadedImages) ? rec.projectUploadedImages : [];
-        if (uploaded.some((k) => String(k || '').trim().toLowerCase() === imgKey)) return true;
-        return rowsOfImg.some((r) => r.lastSuccessAccountId === id);
-      };
+  private async maybeLaunchForKind(laneKind: FlowWorkbenchKind) {
+    const s = this.settings;
+    const pendingRows = this.dispatchable().filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === laneKind);
+    const pendingCount = pendingRows.length;
+    if (!pendingCount) return;
 
-      let rawQueue = s.accountIds.filter(
-        (id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id) && this.dispatchable(id).length > 0,
+    const activeSlots = [...this.slots.values()].filter((x) => x.phase !== 'closing' && (x.kind || 'video') === laneKind);
+    const active = activeSlots.length;
+    const maxConc = this.getMaxConcurrentForKind(laneKind);
+    const capacity = Math.max(0, maxConc - active);
+    if (!capacity) return;
+    if (activeSlots.some((x) => x.phase === 'launching')) return;
+
+    const dispatchableInLane = (accId: number) =>
+      this.dispatchable(accId).filter((r) => this.getTabKind(this.getTabOfRow(r.id)) === laneKind);
+
+    const idleSlots = activeSlots.filter(
+      (x) => !x.chunkRowIds.length && dispatchableInLane(x.accountId).length > 0,
+    ).length;
+    const hasRetryWaitingForNewAccount =
+      idleSlots === 0 && pendingRows.some((r) => (r.uploadAttempts || 0) > 0 || (r.uploadTimeoutAttempts || 0) > 0 || (r.attempts || 0) > 0);
+    if (
+      active > 0 &&
+      !hasRetryWaitingForNewAccount &&
+      this.lastBatchLaunchAt &&
+      now() - this.lastBatchLaunchAt < Math.max(5, s.batchIntervalSec) * 1000
+    ) {
+      return;
+    }
+
+    const needed = Math.max(0, pendingCount - idleSlots);
+    const want = Math.min(this.getBatchSizeForKind(laneKind), capacity, needed);
+    if (want <= 0) return;
+
+    const hasEnoughPoints = (id: number) =>
+      laneKind === 'video' ? this.hasAccountEnoughPoints(id, 'video') : this.hasAccountEnoughPoints(id, laneKind);
+    const accountHasImage = (id: number, imgKey: string, rowsOfImg: FlowRow[]) => {
+      const rec = this.record(id);
+      const projUrl = laneKind === 'image' ? rec.lastImageProjectUrl : rec.lastProjectUrl;
+      if (!projUrl) return false;
+      const uploaded = laneKind === 'image'
+        ? (Array.isArray(rec.imageProjectUploadedImages) ? rec.imageProjectUploadedImages : [])
+        : (Array.isArray(rec.projectUploadedImages) ? rec.projectUploadedImages : []);
+      if (uploaded.some((k) => String(k || '').trim().toLowerCase() === imgKey)) return true;
+      return rowsOfImg.some((r) => r.lastSuccessAccountId === id);
+    };
+
+    const lanePool = this.getPoolForKind(laneKind);
+    const laneAccountIds = lanePool.accountIds;
+    if (!laneAccountIds.length) return;
+
+    let rawQueue = laneAccountIds.filter(
+      (id) =>
+        this.accountStates[id]?.state === 'queued' &&
+        !this.slots.has(id) &&
+        !this.getAccountCooldownStatus(id, laneKind).inCooldown &&
+        dispatchableInLane(id).length > 0,
+    );
+    if (!rawQueue.length) {
+      this.recycleFinishedAccountsWithPoints(undefined, laneKind);
+      rawQueue = laneAccountIds.filter(
+        (id) =>
+          this.accountStates[id]?.state === 'queued' &&
+          !this.slots.has(id) &&
+          !this.getAccountCooldownStatus(id, laneKind).inCooldown &&
+          dispatchableInLane(id).length > 0,
       );
-      if (!rawQueue.length) {
-        this.recycleFinishedAccountsWithPoints();
-        rawQueue = s.accountIds.filter(
-          (id) => this.accountStates[id]?.state === 'queued' && !this.slots.has(id) && this.dispatchable(id).length > 0,
-        );
-      }
-      // 候选可复用旧图的账号：常规生成仅从本圈尚未跑完的 queued 账号中选，严防同一账号刚关窗又马上被重复唤醒；仅「坏片重跑(forceRegenerate)」允许直接唤醒刚 finished 的原账号
-      const reusableCandidates = s.accountIds.filter((id) => {
-        if (this.slots.has(id)) return false;
-        const st = this.accountStates[id]?.state;
-        if (st !== 'queued' && st !== 'finished') return false;
-        if (this.getAccountCooldownStatus(id).inCooldown) return false;
-        return hasEnoughPoints(id) && this.dispatchable(id).length > 0;
-      });
-      if (!rawQueue.length && !reusableCandidates.length) return;
-      // 如果上一轮/刚才已经轮换到了某个账号，接着上次的位置往后选，到底部后再折返开头
-      let baseQueue = rawQueue;
-      if (this.lastLaunchedAccountId) {
-        const lastIdxInAll = s.accountIds.indexOf(this.lastLaunchedAccountId);
-        if (lastIdxInAll >= 0) {
-          const afterIds = new Set(s.accountIds.slice(lastIdxInAll + 1));
-          const after = rawQueue.filter((id) => afterIds.has(id));
-          const before = rawQueue.filter((id) => !afterIds.has(id));
-          baseQueue = [...after, ...before];
-        }
-      }
+    }
+    const reusableCandidates = laneAccountIds.filter((id) => {
+      if (this.slots.has(id)) return false;
+      const st = this.accountStates[id]?.state;
+      if (st !== 'queued' && st !== 'finished') return false;
+      if (this.getAccountCooldownStatus(id, laneKind).inCooldown) return false;
+      return hasEnoughPoints(id) && dispatchableInLane(id).length > 0;
+    });
+    if (!rawQueue.length && !reusableCandidates.length) return;
 
-      // 统计当前已经在运行中浏览器所预绑定的图片，避免多个新开浏览器抢同一张只有少量片段的图
-      const inUseImageCount = new Map<string, number>();
-      for (const actSlot of activeSlots) {
-        if (actSlot.preferredImageKey) {
-          inUseImageCount.set(actSlot.preferredImageKey, (inUseImageCount.get(actSlot.preferredImageKey) || 0) + 1);
-        }
+    let baseQueue = rawQueue;
+    const laneLastLaunchedId = lanePool.lastLaunchedAccountId || 0;
+    if (laneLastLaunchedId) {
+      const lastIdxInAll = laneAccountIds.indexOf(laneLastLaunchedId);
+      if (lastIdxInAll >= 0) {
+        const afterIds = new Set(laneAccountIds.slice(lastIdxInAll + 1));
+        const after = rawQueue.filter((id) => afterIds.has(id));
+        const before = rawQueue.filter((id) => !afterIds.has(id));
+        baseQueue = [...after, ...before];
       }
+    }
 
-      const imageGroups = new Map<string, FlowRow[]>();
-      for (const r of pendingRows) {
-        const k = this.getRowImageKey(r);
-        const list = imageGroups.get(k);
-        if (list) list.push(r);
-        else imageGroups.set(k, [r]);
+    const inUseImageCount = new Map<string, number>();
+    for (const actSlot of activeSlots) {
+      if (actSlot.preferredImageKey) {
+        inUseImageCount.set(actSlot.preferredImageKey, (inUseImageCount.get(actSlot.preferredImageKey) || 0) + 1);
       }
+    }
 
-      // 生成待分配的「同图任务包」列表：按并发窗口平分后的目标每号条数切分，保证同图多片段也能平分到多个并发窗口
-      const targetSlots = Math.max(1, Math.min(pendingCount, idleSlots + want));
-      const chunkCap = Math.max(1, Math.min(s.maxPerChunk || 4, Math.ceil(pendingCount / targetSlots)));
-      const imagePacks: Array<{ imgKey: string; tabId?: string; rows: FlowRow[] }> = [];
-      for (const [imgKey, rowsOfImg] of imageGroups) {
-        const alreadyAssignedBrowsers = inUseImageCount.get(imgKey) || 0;
-        const startIdx = alreadyAssignedBrowsers * chunkCap;
-        for (let i = startIdx; i < rowsOfImg.length; i += chunkCap) {
-          const slice = rowsOfImg.slice(i, i + chunkCap);
-          imagePacks.push({ imgKey, tabId: slice[0]?.tabId, rows: slice });
-        }
+    const imageGroups = new Map<string, FlowRow[]>();
+    for (const r of pendingRows) {
+      const k = this.getRowImageKey(r);
+      const list = imageGroups.get(k);
+      if (list) list.push(r);
+      else imageGroups.set(k, [r]);
+    }
+
+    const targetSlots = Math.max(1, Math.min(pendingCount, idleSlots + want));
+    const roundCap = laneKind === 'image'
+      ? Math.max(1, Math.min(1000, Math.floor(s.imageRoundBatchSize || 100)))
+      : Math.max(1, Math.min(s.maxPerChunk || 4, Math.ceil(pendingCount / targetSlots)));
+    const chunkCap = roundCap;
+    const imagePacks: Array<{ imgKey: string; tabId?: string; rows: FlowRow[] }> = [];
+    for (const [imgKey, rowsOfImg] of imageGroups) {
+      const alreadyAssignedBrowsers = inUseImageCount.get(imgKey) || 0;
+      const startIdx = alreadyAssignedBrowsers * chunkCap;
+      for (let i = startIdx; i < rowsOfImg.length; i += chunkCap) {
+        const slice = rowsOfImg.slice(i, i + chunkCap);
+        imagePacks.push({ imgKey, tabId: slice[0]?.tabId, rows: slice });
       }
+    }
+    const effectiveWant = laneKind === 'image' && imagePacks.length > 0 ? Math.min(want, imagePacks.length) : want;
 
-      const preferredQueue: number[] = [];
-      const preferredBinding = new Map<number, { imgKey: string; tabId?: string; reused: boolean }>();
-      const usedAccountSet = new Set<number>();
-      const matchedPackIndices = new Set<number>();
+    const preferredQueue: number[] = [];
+    const preferredBinding = new Map<number, { imgKey: string; tabId?: string; reused: boolean }>();
+    const usedAccountSet = new Set<number>();
+    const matchedPackIndices = new Set<number>();
 
-      // 第一轮：优先为每个图片包寻找「已存有该图片且还有积分」的账号（常规任务仅限 queued 账号；显式标记 forceRegenerate 坏片重跑才允许唤醒刚 finished 的原账号）
-      for (let packIdx = 0; packIdx < imagePacks.length; packIdx++) {
-        const pack = imagePacks[packIdx];
-        const allowFinishedReuse = pack.rows.length > 0 && pack.rows.every((r) => Boolean(r.forceRegenerate));
-        const matchedAcc = reusableCandidates.find(
-          (id) =>
-            !usedAccountSet.has(id) &&
-            (allowFinishedReuse || this.accountStates[id]?.state === 'queued') &&
-            hasEnoughPoints(id) &&
-            accountHasImage(id, pack.imgKey, pack.rows) &&
-            pack.rows.some((r) => !this.isRowBlockedForAccount(r, id)),
-        );
-        if (matchedAcc != null) {
-          matchedPackIndices.add(packIdx);
-          usedAccountSet.add(matchedAcc);
-          preferredQueue.push(matchedAcc);
-          preferredBinding.set(matchedAcc, { imgKey: pack.imgKey, tabId: pack.tabId, reused: true });
-        }
-      }
-
-      // 第二轮：对其余尚未匹配旧账号的图片包，按顺序分配有积分的新账号并预绑定图片包（保证多窗口并发且每窗口专跑同图）
-      const unbindPacks = imagePacks.filter((_, idx) => !matchedPackIndices.has(idx));
-      let packCursor = 0;
-      for (const id of baseQueue) {
-        if (usedAccountSet.has(id)) continue;
-        usedAccountSet.add(id);
-        preferredQueue.push(id);
-        if (packCursor < unbindPacks.length) {
-          const p = unbindPacks[packCursor++];
-          preferredBinding.set(id, { imgKey: p.imgKey, tabId: p.tabId, reused: false });
-        }
-      }
-
-      const tabOrder = new Map(this.ensureTaskTabs().map((tab, index) => [tab.id, index]));
-      const queue = preferredQueue.sort((a, b) =>
-        (tabOrder.get(preferredBinding.get(a)?.tabId || '') ?? Number.MAX_SAFE_INTEGER) -
-        (tabOrder.get(preferredBinding.get(b)?.tabId || '') ?? Number.MAX_SAFE_INTEGER),
+    for (let packIdx = 0; packIdx < imagePacks.length; packIdx++) {
+      const pack = imagePacks[packIdx];
+      const allowFinishedReuse = pack.rows.length > 0 && pack.rows.every((r) => Boolean(r.forceRegenerate));
+      const matchedAcc = reusableCandidates.find(
+        (id) =>
+          !usedAccountSet.has(id) &&
+          (allowFinishedReuse || this.accountStates[id]?.state === 'queued') &&
+          hasEnoughPoints(id) &&
+          accountHasImage(id, pack.imgKey, pack.rows) &&
+          pack.rows.some((r) => !this.isRowBlockedForAccount(r, id)),
       );
-      this.lastBatchLaunchAt = now();
-      let launched = 0;
-      for (const id of queue) {
-        if (launched >= want || !this.running) break;
-        try {
-          const binding = preferredBinding.get(id);
-          if (await this.launchAccount(id)) {
-            if (!binding?.reused) {
+      if (matchedAcc != null) {
+        matchedPackIndices.add(packIdx);
+        usedAccountSet.add(matchedAcc);
+        preferredQueue.push(matchedAcc);
+        preferredBinding.set(matchedAcc, { imgKey: pack.imgKey, tabId: pack.tabId, reused: true });
+      }
+    }
+
+    const unbindPacks = imagePacks.filter((_, idx) => !matchedPackIndices.has(idx));
+    let packCursor = 0;
+    for (const id of baseQueue) {
+      if (usedAccountSet.has(id)) continue;
+      usedAccountSet.add(id);
+      preferredQueue.push(id);
+      if (packCursor < unbindPacks.length) {
+        const p = unbindPacks[packCursor++];
+        preferredBinding.set(id, { imgKey: p.imgKey, tabId: p.tabId, reused: false });
+      }
+    }
+
+    const tabOrder = new Map(this.ensureTaskTabs().map((tab, index) => [tab.id, index]));
+    const queue = preferredQueue.sort((a, b) =>
+      (tabOrder.get(preferredBinding.get(a)?.tabId || '') ?? Number.MAX_SAFE_INTEGER) -
+      (tabOrder.get(preferredBinding.get(b)?.tabId || '') ?? Number.MAX_SAFE_INTEGER),
+    );
+    this.lastBatchLaunchAt = now();
+    let launched = 0;
+    for (const id of queue) {
+      if (launched >= effectiveWant || !this.running) break;
+      try {
+        const binding = preferredBinding.get(id);
+        if (await this.launchAccount(id, laneKind)) {
+          if (!binding?.reused) {
+            lanePool.lastLaunchedAccountId = id;
+            if (this.normalizeKind(this.data.settings.workbenchKind) === laneKind) {
               this.lastLaunchedAccountId = id;
               this.data.settings.lastLaunchedAccountId = id;
             }
-            const launchedSlot = this.slots.get(id);
-            if (launchedSlot) {
-              if (binding) {
-                launchedSlot.preferredImageKey = binding.imgKey;
-                launchedSlot.preferredTabId = binding.tabId;
-                if (binding.reused) {
-                  this.log(`♻️ 优先唤醒存有同图（${binding.imgKey}）且有积分的账号 ${launchedSlot.email} 直接复用图片生成！`, 'info');
-                }
-              }
-              // 让等待换号重试的行立刻在表格中显示已启动的新账号，不再看起来像卡住
-              const waitingRetry = this.dispatchable(id).slice(0, Math.max(1, s.maxPerChunk));
-              for (const r of waitingRetry) {
-                if ((r.uploadAttempts || 0) > 0) {
-                  r.message = `图片上传失败/被拒（已测 ${r.uploadAttempts}/5 个号，已启动新浏览器 ${launchedSlot.email} 准备第 ${(r.uploadAttempts || 0) + 1}/5 次测试…）`;
-                } else if ((r.uploadTimeoutAttempts || 0) > 0) {
-                  r.message = `⏳ 网络较慢上传超时（已试 ${r.uploadTimeoutAttempts}/5 个号，已启动新浏览器 ${launchedSlot.email} 准备第 ${(r.uploadTimeoutAttempts || 0) + 1}/5 次补传…）`;
-                } else if ((r.attempts || 0) > 0) {
-                  const minRetries = Math.max(3, s.maxRetries || 3);
-                  r.message = `第 ${r.attempts}/${minRetries} 次重试：已启动新浏览器 ${launchedSlot.email} 准备生成…`;
-                }
+          }
+          const launchedSlot = this.slots.get(id);
+          if (launchedSlot) {
+            if (binding) {
+              launchedSlot.preferredImageKey = binding.imgKey;
+              launchedSlot.preferredTabId = binding.tabId;
+              if (binding.reused) {
+                this.log(`♻️ 优先唤醒存有同图（${binding.imgKey}）的账号 ${launchedSlot.email} 直接复用图片生成！`, 'info');
               }
             }
-            this.save();
-            this.emit();
-            launched++;
+            const waitingRetry = dispatchableInLane(id).slice(0, Math.max(1, s.maxPerChunk));
+            for (const r of waitingRetry) {
+              if ((r.uploadAttempts || 0) > 0) {
+                r.message = `图片上传失败/被拒（已测 ${r.uploadAttempts}/5 个号，已启动新浏览器 ${launchedSlot.email} 准备第 ${(r.uploadAttempts || 0) + 1}/5 次测试…）`;
+              } else if ((r.uploadTimeoutAttempts || 0) > 0) {
+                r.message = `⏳ 网络较慢上传超时（已试 ${r.uploadTimeoutAttempts}/5 个号，已启动新浏览器 ${launchedSlot.email} 准备第 ${(r.uploadTimeoutAttempts || 0) + 1}/5 次补传…）`;
+              } else if ((r.attempts || 0) > 0) {
+                const minRetries = Math.max(3, s.maxRetries || 3);
+                r.message = `第 ${r.attempts}/${minRetries} 次重试：已启动新浏览器 ${launchedSlot.email} 准备生成…`;
+              }
+            }
           }
-        } catch (e: any) {
-          this.log(`❌ 启动账号 #${id} 失败：${e?.message || e}`, 'error');
+          this.save();
+          this.emit();
+          launched++;
         }
+      } catch (e: any) {
+        this.log(`❌ 启动账号 #${id} 失败：${e?.message || e}`, 'error');
       }
-      if (launched) this.log(`🚀 本批启动 ${launched} 个浏览器（运行中 ${this.slots.size}/${Math.min(10, s.maxConcurrent)}）`);
-    } finally {
-      this.launching = false;
+    }
+    if (launched) {
+      const laneSlotsNow = [...this.slots.values()].filter((x) => x.phase !== 'closing' && (x.kind || 'video') === laneKind).length;
+      const laneTag = laneKind === 'image' ? (s.imageBrowserEngine === 'firefox' ? '🦊火狐生图容器' : '🖼Chrome生图') : '🎬视频';
+      this.log(`🚀 [${laneTag}] 本批启动 ${launched} 个（本车道运行中 ${laneSlotsNow}/${maxConc}）`);
     }
   }
 
@@ -7785,17 +9475,19 @@ export class FlowPoolManager {
       );
       if (tabHasInFlight) continue;
 
+      const tabKind = this.getTabKind(t);
+      const tabPoolIds = this.getAccountIdsForKind(tabKind);
       const tabPending = this.dispatchable(undefined, t.id).length;
-      let tabQueue = this.settings.accountIds.filter(
+      let tabQueue = tabPoolIds.filter(
         (id) => this.accountStates[id]?.state === 'queued' && this.dispatchable(id, t.id).length > 0,
       );
       const activeSlotsCanServeTab = [...this.slots.values()].some(
-        (s) => s.phase !== 'closing' && this.dispatchable(s.accountId, t.id).length > 0,
+        (s) => s.phase !== 'closing' && (s.kind || 'video') === tabKind && this.dispatchable(s.accountId, t.id).length > 0,
       );
 
       if (tabPending > 0 && !tabQueue.length && !activeSlotsCanServeTab) {
-        if (this.recycleFinishedAccountsWithPoints(t.id) > 0) {
-          tabQueue = this.settings.accountIds.filter(
+        if (this.recycleFinishedAccountsWithPoints(t.id, tabKind) > 0) {
+          tabQueue = tabPoolIds.filter(
             (id) => this.accountStates[id]?.state === 'queued' && this.dispatchable(id, t.id).length > 0,
           );
           this.lastBatchLaunchAt = 0;
